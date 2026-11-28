@@ -16,10 +16,10 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 from starlette.concurrency import run_in_threadpool
 
+from projects import AccountID, ProjectID, access_mode, router
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
 MAX_BYTES = 8 * 1024 * 1024
-LOCAL_RUN_SCOPE = "local"
 DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
@@ -109,11 +109,21 @@ class Submission(BaseModel):
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    app.state.shared_access = access_mode()
     app.state.build = BUILD
     yield
 
 
-app = FastAPI(title="QBT local platform", lifespan=lifespan)
+app = FastAPI(title="QBT platform", lifespan=lifespan)
+app.include_router(router)
+
+
+@app.middleware("http")
+async def private_responses(request, call_next):
+    response = await call_next(request)
+    if request.app.state.shared_access:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -121,7 +131,7 @@ app.mount("/ui", StaticFiles(directory=WEB), name="ui")
 
 
 @app.get("/", include_in_schema=False)
-def workspace():
+def workspace(_account_id: AccountID):
     return FileResponse(WEB / "index.html")
 
 
@@ -161,10 +171,11 @@ def dataset_metadata(row):
     return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
 
 
-def store_dataset(content, file_format, symbol, quote_currency):
+def store_dataset(project_id, content, file_format, symbol, quote_currency):
     dataset_id = hashlib.sha256(content).hexdigest()
     with connect() as db:
-        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE id = %s", (dataset_id,)).fetchone()
+        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
+                         (project_id, dataset_id)).fetchone()
     if row and row["format"] == file_format and row["validation"] is not None:
         if symbol is None and quote_currency is None:
             return dataset_metadata(row)
@@ -175,9 +186,9 @@ def store_dataset(content, file_format, symbol, quote_currency):
     with connect() as db:
         # Backfill missing metadata even if a concurrent upload recorded the hash.
         row = db.execute(f"""
-            INSERT INTO qbt_datasets (id, csv, format, symbol, quote_currency, validation)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (id) DO UPDATE SET
+            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (project_id, id) DO UPDATE SET
                 format = EXCLUDED.format,
                 symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
                 quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
@@ -188,14 +199,14 @@ def store_dataset(content, file_format, symbol, quote_currency):
                 AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
                      OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
             RETURNING {DATASET_FIELDS}
-        """, (dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation))).fetchone()
+        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation))).fetchone()
         if row is None:
             raise HTTPException(409, "Conflicting metadata for this dataset")
     return dataset_metadata(row)
 
 
 @app.post("/v1/datasets", status_code=201)
-async def upload(request: Request, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None):
+async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None):
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     file_format = DATASET_FORMATS.get(media_type)
     if file_format is None:
@@ -207,20 +218,22 @@ async def upload(request: Request, symbol: DatasetLabel = None, quote_currency: 
         content.extend(chunk)
     if not content:
         raise HTTPException(422, "Empty dataset")
-    return await run_in_threadpool(store_dataset, bytes(content), file_format, symbol, quote_currency)
+    return await run_in_threadpool(store_dataset, project_id, bytes(content), file_format, symbol, quote_currency)
 
 
 @app.get("/v1/datasets")
-def list_datasets():
+def list_datasets(project_id: ProjectID):
     with connect() as db:
-        rows = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets ORDER BY id").fetchall()
+        rows = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s ORDER BY id",
+                          (project_id,)).fetchall()
     return {"datasets": [dataset_metadata(row) for row in rows]}
 
 
 @app.get("/v1/datasets/{dataset_id}")
-def get_dataset(dataset_id: DatasetID):
+def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
     with connect() as db:
-        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE id = %s", (dataset_id,)).fetchone()
+        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
+                         (project_id, dataset_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Unknown dataset")
     return dataset_metadata(row)
@@ -259,7 +272,7 @@ def freeze_run(dataset, options):
 
 
 @app.post("/v1/runs", status_code=202)
-def submit(submission: Submission, idempotency_key: Annotated[list[str] | None, Header()] = None):
+def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
     key = None
     if idempotency_key is not None:
         if len(idempotency_key) != 1:
@@ -273,38 +286,38 @@ def submit(submission: Submission, idempotency_key: Annotated[list[str] | None, 
     if submission.windows is not None:
         options["windows"] = explicit_options["windows"] = submission.windows.model_dump()
     explicit = Jsonb(explicit_options)
-    scope = LOCAL_RUN_SCOPE if key is not None else None
     with connect() as db:
         if key is not None:
             # Serialize submissions for this key before resolving defaults or reading input bytes.
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (scope, key))
+            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
             existing = db.execute("""
                 SELECT id, state, dataset = %s AND (request_options = %s OR options = %s) AS matches
-                FROM qbt_runs WHERE idempotency_scope = %s AND idempotency_key = %s
-            """, (submission.dataset, explicit, Jsonb(options), scope, key)).fetchone()
+                FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
+            """, (submission.dataset, explicit, Jsonb(options), project_id, key)).fetchone()
             if existing:
                 if not existing["matches"]:
                     raise HTTPException(409, "Idempotency-Key already used for a different run request")
                 return {"id": existing["id"], "state": existing["state"]}
 
-        dataset = db.execute(f"SELECT {DATASET_FIELDS}, csv FROM qbt_datasets WHERE id = %s",
-                             (submission.dataset,)).fetchone()
+        dataset = db.execute(f"SELECT {DATASET_FIELDS}, csv FROM qbt_datasets WHERE project_id = %s AND id = %s",
+                             (project_id, submission.dataset)).fetchone()
         if dataset is None:
             raise HTTPException(404, "Unknown dataset")
         snapshot = freeze_run(dataset, options)
         row = db.execute("""
-            INSERT INTO qbt_runs (id, dataset, options, build, idempotency_scope, idempotency_key,
+            INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
                                   resolved_spec, request_options)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
-        """, (uuid4(), submission.dataset, Jsonb(options), app.state.build, scope, key, snapshot, explicit)).fetchone()
+        """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit)).fetchone()
     return {"id": row["id"], "state": row["state"]}
 
 
 @app.post("/v1/runs/{run_id}/repeat", status_code=202)
-def repeat(run_id: UUID):
+def repeat(run_id: UUID, project_id: ProjectID):
     with connect() as db:
-        source = db.execute("SELECT build, resolved_spec IS NOT NULL AS frozen FROM qbt_runs WHERE id = %s",
-                            (run_id,)).fetchone()
+        source = db.execute("""
+            SELECT build, resolved_spec IS NOT NULL AS frozen FROM qbt_runs WHERE project_id = %s AND id = %s
+        """, (project_id, run_id)).fetchone()
         if source is None:
             raise HTTPException(404, "Unknown run")
         if not source["frozen"]:
@@ -312,34 +325,35 @@ def repeat(run_id: UUID):
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
         return db.execute("""
-            INSERT INTO qbt_runs (id, dataset, options, build, resolved_spec)
-            SELECT %s, dataset, options, build, resolved_spec FROM qbt_runs WHERE id = %s
+            INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec)
+            SELECT %s, project_id, dataset, options, build, resolved_spec FROM qbt_runs WHERE project_id = %s AND id = %s
             RETURNING id, state
-        """, (uuid4(), run_id)).fetchone()
+        """, (uuid4(), project_id, run_id)).fetchone()
 
 
 @app.get("/v1/runs")
-def list_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20, before: UUID | None = None):
+def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] = 20, before: UUID | None = None):
     with connect() as db:
-        params = []
-        where = ""
+        params = [project_id]
+        cursor = ""
         if before is not None:
-            anchor = db.execute("SELECT created_at FROM qbt_runs WHERE id = %s", (before,)).fetchone()
+            anchor = db.execute("SELECT created_at FROM qbt_runs WHERE project_id = %s AND id = %s",
+                                (project_id, before)).fetchone()
             if anchor is None:
                 raise HTTPException(404, "Unknown history cursor")
-            where = "WHERE (created_at, id) < (%s, %s)"
+            cursor = "AND (created_at, id) < (%s, %s)"
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
             SELECT id, created_at, state, options->>'strategy' AS strategy, options->'windows' AS windows,
                    options->'capital' AS capital, options->'daily_limit' AS daily_limit
-            FROM qbt_runs {where}
+            FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()
     return {"runs": rows[:limit], "next": rows[limit - 1]["id"] if len(rows) > limit else None}
 
 
 @app.get("/v1/runs/{run_id}")
-def status(run_id: UUID):
+def status(run_id: UUID, project_id: ProjectID, request: Request):
     with connect() as db:
         row = db.execute("""
             SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec,
@@ -353,8 +367,9 @@ def status(run_id: UUID):
                        - r.attempt_started_at))::float8 AS execution_seconds,
                    CASE WHEN r.resolved_spec IS NULL THEN d.symbol ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
                    CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
-            FROM qbt_runs r JOIN qbt_datasets d ON d.id = r.dataset WHERE r.id = %s
-        """, (run_id,)).fetchone()
+            FROM qbt_runs r JOIN qbt_datasets d ON (d.project_id, d.id) = (r.project_id, r.dataset)
+            WHERE r.project_id = %s AND r.id = %s
+        """, (project_id, run_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Unknown run")
         links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
@@ -369,33 +384,38 @@ def status(run_id: UUID):
     elif state != "running" or snapshot is None:
         snapshot = {"stage": "published" if state == "succeeded" else state}
     row["progress"] = {"unit": None, "completed": None, "total": None, **snapshot}
-    row["artifacts"] = {item["name"]: f"/v1/runs/{run_id}/artifacts/{item['name']}" for item in links}
+    selector = f"?project={project_id}" if request.app.state.shared_access else ""
+    row["artifacts"] = {item["name"]: f"/v1/runs/{run_id}/artifacts/{item['name']}{selector}" for item in links}
     return row
 
 
 @app.post("/v1/runs/{run_id}/cancel")
-def cancel(run_id: UUID):
+def cancel(run_id: UUID, project_id: ProjectID):
     with connect() as db:
-        row = db.execute("SELECT state FROM qbt_runs WHERE id = %s FOR UPDATE", (run_id,)).fetchone()
+        row = db.execute("SELECT state FROM qbt_runs WHERE project_id = %s AND id = %s FOR UPDATE",
+                         (project_id, run_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Unknown run")
         if row["state"] in ("queued", "running"):
             db.execute("""
-                UPDATE qbt_runs SET state = 'cancelled', attempt = NULL, expires_at = NULL, run_progress = NULL,
-                    finished_at = LEAST(expires_at, clock_timestamp())
-                WHERE id = %s
-            """, (run_id,))
+                UPDATE qbt_runs SET state = 'cancelled', attempt = NULL, expires_at = NULL,
+                    run_progress = NULL, finished_at = LEAST(expires_at, clock_timestamp())
+                WHERE project_id = %s AND id = %s
+            """, (project_id, run_id))
         elif row["state"] != "cancelled":
             raise HTTPException(409, "Run already finished")
     return {"id": run_id, "state": "cancelled"}
 
 
 @app.get("/v1/runs/{run_id}/artifacts/{name}")
-def download(run_id: UUID, name: str):
+def download(run_id: UUID, name: str, project_id: ProjectID):
     if name not in ARTIFACTS:
         raise HTTPException(404, "Unknown artifact")
     with connect() as db:
-        row = db.execute("SELECT content FROM qbt_artifacts WHERE run_id = %s AND name = %s", (run_id, name)).fetchone()
+        row = db.execute("""
+            SELECT a.content FROM qbt_artifacts a JOIN qbt_runs r ON r.id = a.run_id
+            WHERE r.project_id = %s AND a.run_id = %s AND a.name = %s AND r.state = 'succeeded'
+        """, (project_id, run_id, name)).fetchone()
     if row is None:
         raise HTTPException(404, "Artifact unavailable")
     return Response(row["content"], media_type=ARTIFACTS[name], headers={"Content-Disposition": f'attachment; filename="{name}"'})

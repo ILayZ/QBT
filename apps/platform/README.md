@@ -8,7 +8,7 @@ docker compose up --build --wait
 
 The first build compiles the Rust release CLI and may take several minutes. The API and worker share the resulting image and use the same read-only CLI. Compose waits for PostgreSQL to accept connections and for the API to finish initializing the schema and answer `GET /healthz`. The worker starts after the API becomes healthy. Use `docker compose ps` and `docker compose logs -f api worker postgres` to check the services.
 
-HTTP is published on `127.0.0.1:8765`. Set `QBT_PORT` before starting the stack to use another host port. PostgreSQL has an internal network and no published port. The workspace assumes a single trusted user. The default database password is for local development. To set your own, set `QBT_DB_PASSWORD` to a URL-safe value before the volume is created and keep using that setting on subsequent starts. Changing the setting alone does not alter an existing PostgreSQL role.
+HTTP is published on `127.0.0.1:8765`. Set `QBT_PORT` before starting the stack to use another host port. PostgreSQL has an internal network and no published port. By default, the workspace uses one trusted local project. The default database password is for local development. To set your own, set `QBT_DB_PASSWORD` to a URL-safe value before the volume is created and keep using that setting on subsequent starts. Changing the setting alone does not alter an existing PostgreSQL role.
 
 The worker executes one simulation at a time with two CPUs, 1 GiB of memory, and 128 MiB of temporary storage. A simulation has a five-minute execution timeout. The API runs one process on one CPU with a 512 MiB memory limit and a Uvicorn concurrency limit of 32. PostgreSQL has one CPU, 512 MiB of memory, and at most 64 connections. Dataset, run, and artifact tables share the `qbt_postgres-data` volume. Plan disk space for the build cache, database, and backups.
 
@@ -29,17 +29,17 @@ curl -fsS "$base/v1/runs/$run/artifacts/manifest.json" -o manifest.json
 
 Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `POST /v1/datasets` with `Content-Type: text/csv` or `application/vnd.apache.parquet`. QBT validates the bars before saving them. Invalid data returns HTTP 422 with a diagnostic. Failed simulations expose their errors through the run status endpoint.
 
-The catalog uses the SHA-256 of the uploaded bytes as the dataset ID. Uploading the same bytes returns the existing ID. Changing the bytes creates a new entry. Optional `symbol` and `quote_currency` query parameters can fill missing metadata. Changing a recorded value for the same ID returns HTTP 409. Values must start with an ASCII letter or digit and may include periods, underscores, colons, slashes and hyphens, up to 64 characters.
+The catalog uses the SHA-256 of the uploaded bytes as the dataset ID. Uploading the same bytes to the same project returns the existing ID. Changing the bytes creates a new entry. Optional `symbol` and `quote_currency` query parameters can fill missing metadata. Changing a recorded value for the same ID within a project returns HTTP 409. Values must start with an ASCII letter or digit and may include periods, underscores, colons, slashes and hyphens, up to 64 characters.
 
 Use `GET /v1/datasets` to list saved datasets and `GET /v1/datasets/{id}` for one entry. The response includes format, symbol, quote currency, validation schema version, timeframe, row count and inclusive UTC start and end. Datasets saved before validation have null validation fields and their IDs remain usable. Reuploading their original bytes records validation metadata if the bars pass.
 
-To retry a submission safely, send an optional `Idempotency-Key` header with `POST /v1/runs`. Use one case-sensitive key of 1 to 128 visible ASCII characters without commas, such as a UUID. The key applies across the local service. A retry with the same dataset ID and validated options, including defaults, returns HTTP 202 with the original run ID and its current state, even after completion. Reusing a key with a different dataset or options returns HTTP 409. Each request without the header creates a new run. Keys are retained with their runs.
+To retry a submission safely, send an optional `Idempotency-Key` header with `POST /v1/runs`. Use one case-sensitive key of 1 to 128 visible ASCII characters without commas, such as a UUID. The key applies within the selected project. A retry with the same dataset ID and validated options, including defaults, returns HTTP 202 with the original run ID and its current state, even after completion. Reusing a key with a different dataset or options returns HTTP 409. Each request without the header creates a new run. Keys are retained with their runs.
 
 For validated datasets, submission resolves the CLI manifest before returning 202. Run details expose `resolved_spec` with its schema version, binary SHA-256, dataset metadata at submission, and engine manifest. The worker replays that manifest against the saved bytes. Repeating the original validated request with the same key returns its existing run even if defaults changed, provided the request still passes validation.
 
 Use **Repeat exactly** or `POST /v1/runs/{id}/repeat` to enqueue a new run with the original snapshot. A different active build or missing snapshot returns 409. **Edit a copy** loads the saved options into the current form for a new submission. Historical jobs and submissions against unvalidated legacy datasets use the original execution path and expose a null snapshot. Reupload the dataset to validate it before creating a new reproducible run.
 
-This first deployment stores inputs, job state and artifacts together in PostgreSQL. Workers claim jobs for their binary's SHA-256. Keep the binary immutable while either process runs and restart both when upgrading. While the CLI is running, the worker renews its lease every second. Another worker of the same build can reclaim the job after the lease expires. Three expired attempts mark a job failed. On Linux, the kernel also stops the CLI subprocess if the worker dies abruptly. Only the current attempt with an active lease can publish, and all artifacts become visible in one transaction. The API supports single, comparison and fixed-parameter walk-forward runs. Project authentication and external object storage are planned.
+The default deployment stores inputs, job state and artifacts together in PostgreSQL. Workers claim jobs for their binary's SHA-256. Keep the binary immutable while either process runs and restart both when upgrading. While the CLI is running, the worker renews its lease every second. Another worker of the same build can reclaim the job after the lease expires. Three expired attempts mark a job failed. On Linux, the kernel also stops the CLI subprocess if the worker dies abruptly. Only the current attempt with an active lease can publish, and all artifacts become visible in one transaction. The API supports single, comparison and fixed-parameter walk-forward runs.
 
 Choose **Walk-forward** under Evaluation, or submit one strategy and a top-level `"windows": {"train_months": 1, "test_months": 2, "step_months": 1}` with the usual dataset and options. The API requires a validated dataset covering at least one complete window. The worker replays the saved manifest and publishes the HTML report, window metrics in `summary.json`, and replay manifest. The results table shows inclusive UTC test boundaries. Each row starts with fresh capital, budget and indicators. The aggregate return is the arithmetic mean of those independent returns. Use exact repeat, editable copy, cancellation and history as for other runs.
 
@@ -67,6 +67,49 @@ The worker accepts these environment variables, in seconds.
 Use a heartbeat shorter than the lease. Increase the timeout for simulations that need more than five minutes. For Compose, set these variables in the shell or the project's `.env` file before starting the stack.
 
 Use **Cancel run** in the workspace or `POST /v1/runs/{id}/cancel` to cancel a queued or running job. A successful cancellation immediately revokes the attempt and prevents artifact publication. The worker checks ownership at each heartbeat during execution. Repeating a cancellation succeeds. If completion won the race, the API returns HTTP 409 and preserves the result.
+
+## Project access
+
+Local mode requires no credentials and keeps the existing URLs. The schema upgrade assigns existing datasets and runs to the reserved **Local** project in one transaction, keeping their IDs, links, idempotency keys, options, saved manifests, windows and artifact bytes. The CLI build requirement for an exact repeat still applies.
+
+Shared mode uses HTTP Basic authentication with an account UUID as the username and an operator-issued token as the password. `GET /v1/projects` returns the account's project IDs and roles. Add `?project=<id>` to dataset, run and membership requests. Run details return artifact URLs with the project already selected. Include `X-QBT-Request: 1` on shared requests that write data. The workspace handles project selection and this write header automatically. Authentication is required by the shared workspace and private APIs. `/healthz`, `/v1/run-options` and the API schema expose service and catalog information publicly.
+
+| Resource and action within the selected project | Owner | Member | Account outside project |
+| --- | --- | --- | --- |
+| List, read and upload datasets | Allowed | Allowed | 404 |
+| Submit runs or retry by idempotency key | Allowed | Allowed | 404 |
+| Read run status, options, history and history cursors | Allowed | Allowed | 404 |
+| Cancel a run, repeat exactly or use Edit a copy | Allowed | Allowed | 404 |
+| Download any published artifact | Allowed | Allowed | 404 |
+| List members, grant membership or revoke membership | Allowed | 403 | 404 |
+
+Invalid or missing shared credentials return 401. An omitted, malformed or duplicate project selector returns 422 on project-scoped routes. A known foreign resource ID or history cursor returns the same 404 as an unknown one. An owner can grant project membership to an existing account. Revocation applies to subsequent requests. Each project has one owner, whose access stays in place. The database verifies that every run references a dataset in its own project.
+
+To enable sharing, follow the upgrade and backup procedure below, and keep the old backup and application image until the upgraded installation passes the checks. Stop the API and worker before provisioning the Local owner. Build the new image and start only PostgreSQL if needed.
+
+```bash
+docker compose up -d --wait postgres
+docker compose build api
+docker compose run --rm --no-deps api python apps/platform/manage_projects.py create-account
+docker compose run --rm --no-deps api python apps/platform/manage_projects.py bootstrap-owner "$OWNER_ACCOUNT_ID"
+docker compose run --rm --no-deps api python apps/platform/manage_projects.py create-project "Research" "$OWNER_ACCOUNT_ID"
+QBT_SHARED_ACCESS=1 docker compose up --wait
+```
+
+`create-account` prints an `account_id` and token once. Use the returned ID for `OWNER_ACCOUNT_ID`, and deliver each account's token privately. The database stores token digests. Use `rotate-token ACCOUNT_ID` to issue replacement credentials and invalidate the previous token. Set `QBT_SHARED_ACCESS=1` persistently in your deployment environment. Shared startup requires the Local owner. After bootstrap, startup requires shared mode, so losing the setting cannot expose Local project history. Keep the API bound to loopback and terminate HTTPS on a reverse proxy before accepting remote connections. Preserve the `Authorization` header and project query parameter, and use the same origin for the workspace and API.
+
+Use the project's owner credentials to manage membership. Curl prompts for the token when only the account UUID is passed to `--user`.
+
+```bash
+curl -fsS --user "$OWNER_ACCOUNT_ID" "$base/v1/projects"
+curl -fsS --user "$OWNER_ACCOUNT_ID" "$base/v1/project/members?project=$PROJECT_ID"
+curl -fsS --user "$OWNER_ACCOUNT_ID" -X PUT -H 'X-QBT-Request: 1' \
+  "$base/v1/project/members/$MEMBER_ACCOUNT_ID?project=$PROJECT_ID"
+curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
+  "$base/v1/project/members/$MEMBER_ACCOUNT_ID?project=$PROJECT_ID"
+```
+
+`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. For rollback before shared writes, restore the pre-upgrade backup into a fresh database and start the previous image against it, following the restore procedure below.
 
 ## Stop, back up, and restore
 

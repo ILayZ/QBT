@@ -20,6 +20,7 @@ services:
     environment:
       <<: *app-env
       POLARS_MAX_THREADS: "1"
+      QBT_SHARED_ACCESS: ${QBT_SHARED_ACCESS:-0}
     tmpfs:
       - /tmp:size=128m,mode=1777
     command:
