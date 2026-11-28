@@ -386,7 +386,7 @@ class S3AdapterTest(unittest.TestCase):
             provider.assert_no_pending_responses()
 
     @unittest.skipUnless(os.getenv("QBT_TEST_OBJECT_ENDPOINT"), "requires an S3 test endpoint")
-    def test_provider_rejects_expired_and_unsigned_links(self):
+    def test_private_provider_preserves_immutable_objects_and_expires_links(self):
         endpoint = os.environ["QBT_TEST_OBJECT_ENDPOINT"]
         bucket = os.environ["QBT_TEST_OBJECT_BUCKET"]
         store = storage._s3_store(bucket, endpoint)
@@ -394,19 +394,24 @@ class S3AdapterTest(unittest.TestCase):
         content = b"private bytes"
         store.put(key, content, "text/plain", "test.txt")
         self.addCleanup(store.delete, key)
+        with self.assertRaises(storage.StorageError) as conflict:
+            store.put(key, b"replacement", "text/plain", "test.txt")
+        self.assertEqual(conflict.exception.__cause__.response["ResponseMetadata"]["HTTPStatusCode"], 412)
         url = store.signed_url(key)
         with urlopen(url, timeout=5) as response:
             self.assertEqual(response.read(), content)
         with self.assertRaises(HTTPError) as unsigned:
             urlopen(url.split("?")[0], timeout=5)
-        self.assertEqual(unsigned.exception.code, 403)
+        with unsigned.exception as response:
+            self.assertEqual(response.code, 403)
         with patch("botocore.auth.get_current_datetime",
                    return_value=get_current_datetime() - timedelta(seconds=storage.LINK_SECONDS + 5)):
             expired_url = store.signed_url(key)
         with self.assertRaises(HTTPError) as expired:
             urlopen(expired_url, timeout=5)
-        self.assertEqual(expired.exception.code, 403)
-        self.assertIn(b"expired", expired.exception.read())
+        with expired.exception as response:
+            self.assertEqual(response.code, 403)
+            self.assertIn(b"expired", response.read())
 
 
 if __name__ == "__main__":
