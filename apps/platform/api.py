@@ -343,6 +343,14 @@ def status(run_id: UUID):
     with connect() as db:
         row = db.execute("""
             SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec,
+                   r.attempts AS attempt, r.error_class, r.run_progress,
+                   r.state = 'running' AND r.expires_at <= statement_timestamp() AS lease_expired,
+                   EXTRACT(EPOCH FROM (COALESCE(r.first_started_at,
+                       CASE WHEN r.attempts = 0
+                           THEN COALESCE(r.finished_at, CASE WHEN r.state = 'queued' THEN statement_timestamp() END)
+                       END) - r.created_at))::float8 AS queue_seconds,
+                   EXTRACT(EPOCH FROM (LEAST(r.finished_at, r.expires_at, statement_timestamp())
+                       - r.attempt_started_at))::float8 AS execution_seconds,
                    CASE WHEN r.resolved_spec IS NULL THEN d.symbol ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
                    CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
             FROM qbt_runs r JOIN qbt_datasets d ON d.id = r.dataset WHERE r.id = %s
@@ -352,6 +360,15 @@ def status(run_id: UUID):
         links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
     if row["resolved_spec"] is not None:
         row["resolved_spec"]["manifest"] = json.loads(row["resolved_spec"]["manifest"])
+    snapshot = row.pop("run_progress")
+    lease_expired = row.pop("lease_expired")
+    state = row["state"]
+    if lease_expired:
+        snapshot = {"stage": "retrying"}
+        row["error_class"] = "lease_expired"
+    elif state != "running" or snapshot is None:
+        snapshot = {"stage": "published" if state == "succeeded" else state}
+    row["progress"] = {"unit": None, "completed": None, "total": None, **snapshot}
     row["artifacts"] = {item["name"]: f"/v1/runs/{run_id}/artifacts/{item['name']}" for item in links}
     return row
 
@@ -364,7 +381,8 @@ def cancel(run_id: UUID):
             raise HTTPException(404, "Unknown run")
         if row["state"] in ("queued", "running"):
             db.execute("""
-                UPDATE qbt_runs SET state = 'cancelled', attempt = NULL, expires_at = NULL
+                UPDATE qbt_runs SET state = 'cancelled', attempt = NULL, expires_at = NULL, run_progress = NULL,
+                    finished_at = LEAST(expires_at, clock_timestamp())
                 WHERE id = %s
             """, (run_id,))
         elif row["state"] != "cancelled":

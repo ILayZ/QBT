@@ -58,6 +58,8 @@ with sync_playwright() as playwright:
     page.get_by_role("spinbutton", name="Minimum order", exact=True).fill("1")
     page.get_by_role("button", name="Start backtest").click()
     expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+    expect(page.get_by_text("Attempt 1 · Artifacts published")).to_be_visible()
+    expect(page.get_by_role("progressbar", name="Run progress")).to_be_hidden()
     assert "?run=" in page.url
     successful_url = page.url
     page.reload()

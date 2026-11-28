@@ -11,6 +11,7 @@ let selectedRun;
 let optionsReady = false;
 let working = false;
 const formDefaults = new Map();
+const POLL_INTERVAL_MS = 1000;
 
 async function request(url, options) {
   const response = await fetch(url, options);
@@ -63,6 +64,65 @@ el("history-refresh").onclick = () => loadHistory();
 el("older").onclick = () => loadHistory(true);
 loadHistory();
 
+const stageLabels = {
+  queued: "Waiting for a worker",
+  loading: "Loading dataset and run settings",
+  running: "Executing",
+  simulating: "Executing simulation",
+  rendering: "Generating reports",
+  publishing: "Publishing artifacts",
+  retrying: "Worker lease expired · waiting for another attempt",
+  published: "Artifacts published",
+  failed: "Run failed",
+  cancelled: "Run cancelled",
+};
+const errorLabels = {
+  engine_error: "Simulation error",
+  execution_timeout: "Execution timed out",
+  publication: "Artifact publication failed",
+  retry_limit: "Worker retry limit reached",
+  worker_io: "Worker input/output error",
+};
+const unitLabels = {bars: "bars", portfolios: "portfolios", windows: "windows"};
+
+function duration(seconds) {
+  if (seconds < 1) return "<1 s";
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  return minutes ? minutes + " min " + whole % 60 + " s" : whole + " s";
+}
+
+function renderProgress(run) {
+  const progress = run.progress;
+  el("run-progress").hidden = !progress;
+  if (!progress) return;
+
+  const stage = stageLabels[progress.stage] || stageLabels.running;
+  const attempt = run.attempt > 0 ? "Attempt " + run.attempt + " · " : "";
+  const takeover = run.attempt > 1 ? " · previous attempt expired" : "";
+  const stageText = attempt + stage + takeover;
+  if (el("progress-stage").textContent !== stageText) el("progress-stage").textContent = stageText;
+  const active = run.state === "queued" || run.state === "running";
+  const measured = active && progress.unit && progress.total > 0 && progress.completed < progress.total;
+  const meter = el("progress-meter");
+  const count = el("progress-count");
+  meter.hidden = !active;
+  count.hidden = !measured;
+  if (measured) {
+    if (meter.max !== progress.total) meter.max = progress.total;
+    if (!meter.hasAttribute("value") || meter.value !== progress.completed) meter.value = progress.completed;
+    count.textContent = progress.completed + " of " + progress.total + " " + unitLabels[progress.unit];
+  } else {
+    meter.removeAttribute("value");
+    meter.removeAttribute("max");
+  }
+  const times = [];
+  if (run.queue_seconds != null) times.push("Queue time " + duration(run.queue_seconds));
+  if (run.execution_seconds != null) times.push("Attempt time " + duration(run.execution_seconds));
+  el("progress-timing").textContent = times.join(" · ");
+  el("error-class").textContent = errorLabels[run.error_class] || "";
+}
+
 async function refresh() {
   const current = ++generation;
   clearTimeout(timer);
@@ -70,11 +130,19 @@ async function refresh() {
   try {
     const run = await request("/v1/runs/" + encodeURIComponent(active));
     if (current !== generation) return;
+    const cancellable = run.state === "queued" || run.state === "running";
+    const sameActiveState = cancellable && selectedRun?.id === run.id && selectedRun?.state === run.state;
     selectedRun = run;
     updateRunActions();
-    el("state").textContent = run.state;
+    if (el("state").textContent !== run.state) el("state").textContent = run.state;
+    renderProgress(run);
     const rowState = el("past-runs").querySelector(`[data-id="${run.id}"] .run-state`);
-    if (rowState) rowState.textContent = run.state;
+    if (rowState && rowState.textContent !== run.state) rowState.textContent = run.state;
+    el("diagnostic").textContent = run.error || "";
+    el("cancel-run").hidden = !cancellable;
+    if (cancellable) timer = setTimeout(refresh, POLL_INTERVAL_MS);
+    if (sameActiveState) return;
+
     el("metadata").replaceChildren();
     for (const [label, value] of [["Run ID",run.id], ["Dataset ID",run.dataset],
       ["Symbol",run.symbol], ["Quote currency",run.quote_currency],
@@ -85,7 +153,6 @@ async function refresh() {
       item.textContent = value;
       el("metadata").append(key, item);
     }
-    el("diagnostic").textContent = run.error || "";
     el("artifacts").replaceChildren();
     for (const [name, url] of Object.entries(run.artifacts)) {
       const link = document.createElement("a");
@@ -115,9 +182,6 @@ async function refresh() {
     } else {
       void comparison.show(run);
     }
-    const cancellable = ["queued","running"].includes(run.state);
-    el("cancel-run").hidden = !cancellable;
-    if (cancellable) timer = setTimeout(refresh, 1000);
   } catch (err) {
     if (current !== generation) return;
     el("diagnostic").textContent = err.message;
@@ -155,6 +219,7 @@ function openRun(run) {
   el("artifacts").replaceChildren();
   el("diagnostic").textContent = "";
   el("state").textContent = run.state;
+  renderProgress(run);
   return refresh();
 }
 

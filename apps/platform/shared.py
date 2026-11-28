@@ -56,6 +56,12 @@ def initialize():
                 ADD COLUMN IF NOT EXISTS request_options jsonb,
                 ADD COLUMN IF NOT EXISTS idempotency_scope text,
                 ADD COLUMN IF NOT EXISTS idempotency_key text;
+            ALTER TABLE qbt_runs
+                ADD COLUMN IF NOT EXISTS run_progress jsonb,
+                ADD COLUMN IF NOT EXISTS first_started_at timestamptz,
+                ADD COLUMN IF NOT EXISTS attempt_started_at timestamptz,
+                ADD COLUMN IF NOT EXISTS finished_at timestamptz,
+                ADD COLUMN IF NOT EXISTS error_class text;
             CREATE UNIQUE INDEX IF NOT EXISTS qbt_runs_idempotency
                 ON qbt_runs (idempotency_scope, idempotency_key);
             CREATE INDEX IF NOT EXISTS qbt_runs_history ON qbt_runs (created_at DESC, id DESC);

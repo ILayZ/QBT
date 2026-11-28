@@ -1,5 +1,6 @@
 use crate::data::PriceSeries;
 use crate::metrics::PerformanceMetrics;
+use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{Signal, Strategy};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -149,7 +150,18 @@ impl Backtester {
         series: &PriceSeries,
         strategy: &Strategy,
         budget: &BuyBudget,
+        record: impl FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<BacktestResult> {
+        self.run_with_bar_progress(series, strategy, budget, record, |_| {})
+    }
+
+    pub(crate) fn run_with_bar_progress(
+        &self,
+        series: &PriceSeries,
+        strategy: &Strategy,
+        budget: &BuyBudget,
         mut record: impl FnMut(OrderEvent) -> Result<()>,
+        mut progress: impl FnMut(usize),
     ) -> Result<BacktestResult> {
         for value in [budget.daily_limit, budget.entry_amount, budget.min_notional]
             .into_iter()
@@ -201,6 +213,10 @@ impl Backtester {
             .min(self.config.initial_capital);
         let mut waiting = 0;
         let mut max_waiting = 0;
+        let total = series.len();
+        let interval = total.div_ceil(100);
+        let mut next_report = interval;
+        progress(0);
         let signals = strategy.generate_signals(series);
         let single_position = matches!(
             strategy,
@@ -402,6 +418,10 @@ impl Backtester {
             let value = cash + asset_value;
             weight_sum += asset_value / value;
             equity.push(value);
+            if equity.len() >= next_report && equity.len() < total {
+                progress(equity.len());
+                next_report = equity.len() + interval;
+            }
         }
 
         let mut metrics = calculate_metrics(&equity, &trades, self.config.risk_free_rate);
@@ -419,6 +439,7 @@ impl Backtester {
             "Backtest complete"
         );
 
+        progress(total);
         Ok(metrics)
     }
 
@@ -447,6 +468,18 @@ impl Backtester {
         strategy_factory: impl Fn(u32, u32) -> Strategy + Send + Sync,
         wf_config: &WalkForwardConfig,
         budget: &BuyBudget,
+    ) -> Result<WalkForwardResult> {
+        self.walk_forward_with_progress(series, strategy_factory, wf_config, budget, |_| {})
+    }
+
+    /// Evaluate each test window and report measured completed windows.
+    pub fn walk_forward_with_progress(
+        &self,
+        series: &PriceSeries,
+        strategy_factory: impl Fn(u32, u32) -> Strategy + Send + Sync,
+        wf_config: &WalkForwardConfig,
+        budget: &BuyBudget,
+        mut progress: impl FnMut(RunProgress),
     ) -> Result<WalkForwardResult> {
         // CF-017: Validate walk-forward config at engine boundary
         if wf_config.train_months == 0 {
@@ -478,11 +511,24 @@ impl Backtester {
             );
         }
 
+        let window_bars = train_bars + test_bars;
+        anyhow::ensure!(
+            window_bars <= total_bars,
+            "Insufficient data for walk-forward with current window sizes"
+        );
+        let total = (total_bars - window_bars) / step_bars + 1;
+        let mut report_windows = |completed| {
+            progress(RunProgress {
+                unit: ProgressUnit::Windows,
+                completed,
+                total,
+            })
+        };
+        report_windows(0);
         let mut bounds = Vec::new();
         let mut oos_results: Vec<BacktestResult> = Vec::new();
-        let mut start = 0usize;
 
-        while start + train_bars + test_bars <= total_bars {
+        for start in (0..total).map(|index| index * step_bars) {
             let train_end = start + train_bars;
             let test_end = start + train_bars + test_bars;
 
@@ -503,11 +549,7 @@ impl Backtester {
             });
             oos_results.push(oos_result);
 
-            start += step_bars;
-        }
-
-        if oos_results.is_empty() {
-            anyhow::bail!("Insufficient data for walk-forward with current window sizes");
+            report_windows(oos_results.len());
         }
 
         let total_oos_return: f64 =

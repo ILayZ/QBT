@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -12,6 +13,7 @@ from threading import Timer
 from uuid import uuid4
 
 from psycopg import OperationalError
+from psycopg.types.json import Jsonb
 
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
@@ -56,7 +58,8 @@ def claim(build, lease):
                 FOR UPDATE SKIP LOCKED
             )
             UPDATE qbt_runs r SET state = 'failed', error = 'Worker retry limit reached',
-                attempt = NULL, expires_at = NULL
+                error_class = 'retry_limit', finished_at = r.expires_at,
+                attempt = NULL, expires_at = NULL, run_progress = NULL
             FROM exhausted WHERE r.id = exhausted.id
         """, (MAX_ATTEMPTS,))
         return db.execute("""
@@ -67,7 +70,9 @@ def claim(build, lease):
                 ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
             )
             UPDATE qbt_runs r SET state = 'running', attempts = attempts + 1, attempt = %s,
-                expires_at = clock_timestamp() + %s * interval '1 second'
+                expires_at = clock_timestamp() + %s * interval '1 second',
+                first_started_at = COALESCE(first_started_at, CASE WHEN attempts = 0 THEN clock_timestamp() END),
+                attempt_started_at = clock_timestamp(), run_progress = '{"stage":"loading"}'::jsonb
             FROM candidate WHERE r.id = candidate.id
             RETURNING r.id, r.dataset, r.options, r.attempt, r.resolved_spec
         """, (build, MAX_ATTEMPTS, uuid4(), lease)).fetchone()
@@ -82,7 +87,7 @@ def lock_attempt(db, run):
     """, (run["id"], run["attempt"])).fetchone() is not None
 
 
-def renew(run, lease, *, timeout=RENEW_TIMEOUT_SECONDS):
+def renew(run, lease, *, timeout=RENEW_TIMEOUT_SECONDS, progress=None):
     with connect(connect_timeout=5) as db:
         # Bound the ownership check even if another transaction holds the row.
         db.execute("SELECT set_config('statement_timeout', %s, true)",
@@ -90,9 +95,30 @@ def renew(run, lease, *, timeout=RENEW_TIMEOUT_SECONDS):
         if not lock_attempt(db, run):
             return False
         return db.execute("""
-            UPDATE qbt_runs SET expires_at = clock_timestamp() + %s * interval '1 second'
+            UPDATE qbt_runs SET expires_at = clock_timestamp() + %s * interval '1 second',
+                run_progress = COALESCE(%s, run_progress)
             WHERE id = %s AND expires_at > clock_timestamp()
-        """, (lease, run["id"])).rowcount == 1
+        """, (lease, Jsonb(progress) if progress is not None else None, run["id"])).rowcount == 1
+
+
+def read_progress(path):
+    # The CLI replaces one small file. A legacy or interrupted CLI may leave no snapshot.
+    try:
+        with path.open("rb") as stream:
+            snapshot = json.loads(stream.read(1024))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+    stage, work = snapshot.get("stage"), snapshot.get("work")
+    if stage == "rendering":
+        return {"stage": stage}
+    if stage == "simulating" and isinstance(work, dict):
+        unit, completed, total = (work.get(key) for key in ("unit", "completed", "total"))
+        if (unit in ("bars", "portfolios", "windows") and type(completed) is int and type(total) is int
+                and 0 <= completed < total <= 2**53 - 1):
+            return {"stage": stage, "unit": unit, "completed": completed, "total": total}
+    return None
 
 
 def simulate(run, work, settings):
@@ -122,8 +148,11 @@ def simulate(run, work, settings):
         launcher = Path(__file__).with_name("run_cli.py")
         launch = [sys.executable, str(launcher), str(os.getpid()), *cmd]
 
+    progress_path = work / "progress.json"
+    last_progress = None
     deadline = time.monotonic() + settings.timeout
-    with subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+    env = {**os.environ, "QBT_PROGRESS_FILE": str(progress_path)}
+    with subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env) as proc:
         # A blocked database connection must not extend the subprocess timeout.
         alarm = Timer(max(0, deadline - time.monotonic()), proc.kill)
         alarm.daemon = True
@@ -139,13 +168,17 @@ def simulate(run, work, settings):
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(cmd, settings.timeout) from None
-                    if not renew(run, settings.lease, timeout=renew_timeout):
+                    progress = read_progress(progress_path)
+                    update = progress if progress != last_progress else None
+                    if not renew(run, settings.lease, timeout=renew_timeout, progress=update):
                         return False
+                    if progress is not None:
+                        last_progress = progress
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(cmd, settings.timeout)
             if proc.returncode:
                 raise ValueError(stderr.decode(errors="replace")[-2000:] or f"QBT exited {proc.returncode}")
-            return True
+            return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
         finally:
             alarm.cancel()
             alarm.join()
@@ -154,14 +187,15 @@ def simulate(run, work, settings):
                 proc.communicate()
 
 
-def finish(run, work, error=None):
+def finish(run, work, error=None, *, error_class=None):
     with connect(connect_timeout=5) as db:
         if not lock_attempt(db, run):
             return False
         current = db.execute("""
-            UPDATE qbt_runs SET state = %s, error = %s, attempt = NULL, expires_at = NULL
+            UPDATE qbt_runs SET state = %s, error = %s, error_class = %s, finished_at = clock_timestamp(),
+                attempt = NULL, expires_at = NULL, run_progress = NULL
             WHERE id = %s AND expires_at > clock_timestamp() RETURNING id
-        """, ("failed" if error is not None else "succeeded", error, run["id"])).fetchone()
+        """, ("failed" if error is not None else "succeeded", error, error_class, run["id"])).fetchone()
         if current is None:
             return False
         if error is None:
@@ -173,13 +207,19 @@ def finish(run, work, error=None):
 
 
 def process(run, settings):
+    error_class = "worker_io"
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             if simulate(run, work, settings):
+                error_class = "publication"
                 finish(run, work)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        finish(run, None, str(exc))
+    except subprocess.TimeoutExpired as exc:
+        finish(run, None, str(exc), error_class="execution_timeout")
+    except ValueError as exc:
+        finish(run, None, str(exc), error_class="engine_error")
+    except OSError as exc:
+        finish(run, None, str(exc), error_class=error_class)
 
 
 def stop_worker(signum, _frame):

@@ -6,6 +6,22 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::strategy::catalog::{BUILTINS, builtin_strategy};
 
+/// The unit of work completed by the engine, independent of report publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressUnit {
+    Bars,
+    Portfolios,
+    Windows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RunProgress {
+    pub unit: ProgressUnit,
+    pub completed: usize,
+    pub total: usize,
+}
+
 /// Resolved simulation inputs. The caller supplies the matching price series.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +40,17 @@ impl RunSpec {
     pub fn execute(
         &self,
         series: &PriceSeries,
+        record: impl FnMut(&str, OrderEvent) -> Result<()>,
+    ) -> Result<Vec<BacktestResult>> {
+        self.execute_with_progress(series, record, |_| {})
+    }
+
+    /// Report bars for a single portfolio and completed portfolios for a comparison.
+    pub fn execute_with_progress(
+        &self,
+        series: &PriceSeries,
         mut record: impl FnMut(&str, OrderEvent) -> Result<()>,
+        mut progress: impl FnMut(RunProgress),
     ) -> Result<Vec<BacktestResult>> {
         ensure!(
             self.version == Self::VERSION,
@@ -33,12 +59,40 @@ impl RunSpec {
         );
         ensure!(!self.strategies.is_empty(), "Select at least one strategy");
         let bt = Backtester::new(self.config.clone());
-        let mut results = Vec::new();
+        let total = self.strategies.len() + usize::from(self.include_benchmarks) * 2;
+        if total == 1 {
+            let strategy = &self.strategies[0];
+            let result = bt.run_with_bar_progress(
+                series,
+                strategy,
+                &self.budget,
+                |event| record(strategy.name(), event),
+                |completed| {
+                    progress(RunProgress {
+                        unit: ProgressUnit::Bars,
+                        completed,
+                        total: series.len(),
+                    })
+                },
+            )?;
+            return Ok(vec![result]);
+        }
+
+        let mut report_portfolios = |completed| {
+            progress(RunProgress {
+                unit: ProgressUnit::Portfolios,
+                completed,
+                total,
+            })
+        };
+        let mut results = Vec::with_capacity(total);
+        report_portfolios(0);
         for strategy in &self.strategies {
             let result = bt.run_with_budget(series, strategy, &self.budget, |event| {
                 record(strategy.name(), event)
             })?;
             results.push(result);
+            report_portfolios(results.len());
         }
         if self.include_benchmarks {
             let benchmark_budget = BuyBudget {
@@ -50,6 +104,7 @@ impl RunSpec {
                 config: serde_json::Value::Null,
             };
             results.push(bt.run(series, &cash)?);
+            report_portfolios(results.len());
             let capital = self.config.initial_capital;
             let fee = self.config.trading_fee;
             let affordable = capital / (1.0 + fee);
@@ -65,6 +120,7 @@ impl RunSpec {
             let mut hold = bt.run_with_budget(series, &lump_sum, &benchmark_budget, |_| Ok(()))?;
             hold.strategy_name = "Buy and hold".into();
             results.push(hold);
+            report_portfolios(results.len());
         }
         Ok(results)
     }
@@ -76,18 +132,10 @@ mod tests {
     use crate::data::Bar;
     use chrono::{TimeZone, Utc};
 
-    #[test]
-    fn replay_resolved_spec() -> Result<()> {
-        let spec = RunSpec {
-            version: RunSpec::VERSION,
-            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
-            config: BacktestConfig::default(),
-            budget: BuyBudget::default(),
-            include_benchmarks: true,
-        };
-        let series = PriceSeries {
+    fn hourly_series(hours: i64) -> PriceSeries {
+        PriceSeries {
             symbol: "TEST".into(),
-            bars: (0..3)
+            bars: (0..hours)
                 .map(|hour| Bar {
                     timestamp: Utc.timestamp_opt(hour * 3600, 0).unwrap(),
                     open: 100.0,
@@ -97,7 +145,78 @@ mod tests {
                     volume: 1.0,
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn reports_work_for_single_comparison_and_walk_forward_runs() -> Result<()> {
+        let series = hourly_series(2160);
+        let mut spec = RunSpec {
+            version: RunSpec::VERSION,
+            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            config: BacktestConfig::default(),
+            budget: BuyBudget::default(),
+            include_benchmarks: false,
         };
+        let mut progress = Vec::new();
+        spec.execute_with_progress(&series, |_, _| Ok(()), |event| progress.push(event))?;
+        assert_eq!(progress.first().unwrap().completed, 0);
+        assert_eq!(progress.last().unwrap().completed, series.len());
+        assert!((3..=101).contains(&progress.len()));
+        assert!(
+            progress
+                .windows(2)
+                .all(|pair| pair[0].completed < pair[1].completed)
+        );
+        assert!(
+            progress
+                .iter()
+                .all(|event| event.unit == ProgressUnit::Bars && event.total == series.len())
+        );
+
+        spec.include_benchmarks = true;
+        progress.clear();
+        spec.execute_with_progress(&series, |_, _| Ok(()), |event| progress.push(event))?;
+        let expected = |unit, total| {
+            (0..=total)
+                .map(|completed| RunProgress {
+                    unit,
+                    completed,
+                    total,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(progress, expected(ProgressUnit::Portfolios, 3));
+
+        let bt = Backtester::new(spec.config);
+        progress.clear();
+        let config = crate::backtest::WalkForwardConfig {
+            train_months: 1,
+            test_months: 1,
+            step_months: 1,
+        };
+        let result = bt.walk_forward_with_progress(
+            &series,
+            |_, _| spec.strategies[0].clone(),
+            &config,
+            &spec.budget,
+            |event| progress.push(event),
+        )?;
+        assert_eq!(result.out_of_sample_results.len(), 2);
+        assert_eq!(progress, expected(ProgressUnit::Windows, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_resolved_spec() -> Result<()> {
+        let spec = RunSpec {
+            version: RunSpec::VERSION,
+            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            config: BacktestConfig::default(),
+            budget: BuyBudget::default(),
+            include_benchmarks: true,
+        };
+        let series = hourly_series(3);
         let mut replay: RunSpec = serde_json::from_str(&serde_json::to_string(&spec)?)?;
         let run = |spec: &RunSpec| {
             let mut ledger = Vec::new();
