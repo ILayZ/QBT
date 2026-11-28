@@ -39,7 +39,7 @@ For validated datasets, submission resolves the CLI manifest before returning 20
 
 Use **Repeat exactly** or `POST /v1/runs/{id}/repeat` to enqueue a new run with the original snapshot. A different active build or missing snapshot returns 409. **Edit a copy** loads the saved options into the current form for a new submission. Historical jobs and submissions against unvalidated legacy datasets use the original execution path and expose a null snapshot. Reupload the dataset to validate it before creating a new reproducible run.
 
-The default deployment stores inputs, job state and artifacts together in PostgreSQL. Workers claim jobs for their binary's SHA-256. Keep the binary immutable while either process runs and restart both when upgrading. While the CLI is running, the worker renews its lease every second. Another worker of the same build can reclaim the job after the lease expires. Three expired attempts mark a job failed. On Linux, the kernel also stops the CLI subprocess if the worker dies abruptly. Only the current attempt with an active lease can publish, and all artifacts become visible in one transaction. The API supports single, comparison and fixed-parameter walk-forward runs.
+The default deployment stores inputs, job state and artifacts together in PostgreSQL. Workers claim jobs for their binary's SHA-256. Keep the binary immutable while either process runs and restart both when upgrading. While the CLI is running, the worker renews its lease every second. Another worker of the same build can reclaim the job after the lease expires. Three expired attempts mark a job failed. On Linux, the kernel also stops the CLI subprocess if the worker dies abruptly. Only the current attempt with an active lease can publish, and all artifacts become visible in one transaction. The API supports single, comparison and fixed-parameter walk-forward runs. An optional private S3-compatible bucket can hold dataset and artifact bytes.
 
 Choose **Walk-forward** under Evaluation, or submit one strategy and a top-level `"windows": {"train_months": 1, "test_months": 2, "step_months": 1}` with the usual dataset and options. The API requires a validated dataset covering at least one complete window. The worker replays the saved manifest and publishes the HTML report, window metrics in `summary.json`, and replay manifest. The results table shows inclusive UTC test boundaries. Each row starts with fresh capital, budget and indicators. The aggregate return is the arithmetic mean of those independent returns. Use exact repeat, editable copy, cancellation and history as for other runs.
 
@@ -110,6 +110,30 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
 ```
 
 `apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. For rollback before shared writes, restore the pre-upgrade backup into a fresh database and start the previous image against it, following the restore procedure below.
+
+## Private object storage
+
+Set `QBT_OBJECT_BUCKET` on the API and worker to put new dataset and artifact bytes in a private S3-compatible bucket. Leave it unset for an installation that stores all bytes in PostgreSQL. For AWS S3, configure the bucket's region and credentials through the standard AWS SDK environment or credential chain. For another S3-compatible provider, set `QBT_OBJECT_ENDPOINT` to its trusted HTTP or HTTPS endpoint. Both processes must use the same bucket and endpoint. With Compose, use an override to set these variables and attach the worker to a network that can reach an external bucket. The default worker network is internal.
+
+Create the bucket with public access blocked and give the API and worker permission to read and conditionally create objects in their database's `qbt/<namespace>/` prefix. The namespace UUID is stored in `qbt_object_namespace`. A separate maintenance identity can list and delete objects in that prefix for collection. Use a provider that supports S3 Signature Version 4, conditional `PutObject` with `If-None-Match: *`, and consistent reads after writes. Use HTTPS for externally reachable endpoints. Keep credentials in the deployment's secret store.
+
+A dataset key includes the project UUID and dataset SHA-256. Artifact keys include the project, run and attempt UUIDs. Each upload has a new generation UUID, so retries and stale workers cannot replace another generation. QBT reads each object back and verifies its SHA-256 and byte length before linking it. A worker publishes all artifact references with the run's success state in one PostgreSQL transaction. That transaction checks the attempt token, lease expiry and cancellation state. If the backend is unavailable during publication, the lease expires and the worker can retry the run.
+
+The workspace and ordinary artifact URLs continue to download through the API. For an object-backed artifact, append `link=true` to its download URL to receive JSON with `url` and `expires_in`. In shared mode, keep the `project` selector and authenticate as usual. The API checks membership and the run's project before signing. The link is a bearer URL for one object and lasts up to 60 seconds. The client must be able to reach the configured object endpoint for a direct download. A completed historical run can still serve bytes from PostgreSQL until its artifacts are migrated.
+
+Existing rows stay readable after enabling the bucket. Run the migration in batches, using the same bucket and database configuration as the app. Each row switches to its object reference and drops its PostgreSQL copy in one transaction after readback verification. If the command stops, run it again to continue with the remaining rows. A run with zero migrated rows completes a pass over the eligible history.
+
+```bash
+docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
+```
+
+Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and checks live references again while holding the same per-key database lock used for publication. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
+
+```bash
+docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
+```
+
+Pair PostgreSQL backups with bucket backups or retained object versions. Retain the referenced object generations for at least as long as the database restore window. Exclude current object generations from age-based expiration. When restoring to a separate deployment, use a separate bucket copy. Pause collection during recovery and verify the restored database's referenced objects against their recorded sizes and hashes before resuming it.
 
 ## Stop, back up, and restore
 

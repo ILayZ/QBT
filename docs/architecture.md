@@ -1,6 +1,6 @@
 # QBT platform architecture
 
-Status: the Rust engine, CLI and first local HTTP API and worker are implemented. The single-user service uses PostgreSQL for its validated dataset catalog, queue and small artifacts, and invokes the pinned CLI executable. Project isolation, object storage and the remaining platform capabilities below describe the target design. See [local service](../apps/platform/README.md).
+Status: the Rust engine, CLI and first local HTTP API and worker are implemented. The service uses PostgreSQL for its validated dataset catalog, queue and publication state, and invokes the pinned CLI executable. Shared access scopes resources to projects. An optional private object store holds immutable dataset and artifact bytes. See [local service](../apps/platform/README.md).
 
 ## Deployment and ownership
 

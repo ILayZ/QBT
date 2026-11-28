@@ -9,13 +9,14 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 from starlette.concurrency import run_in_threadpool
 
+import object_storage as storage
 from projects import AccountID, ProjectID, access_mode, router
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
@@ -24,7 +25,9 @@ DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
 }
-DATASET_FIELDS = "id, format, symbol, quote_currency, validation"
+DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation")
+DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
+PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 DatasetLabel = Annotated[str | None, Query(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")]
 
@@ -118,6 +121,11 @@ app = FastAPI(title="QBT platform", lifespan=lifespan)
 app.include_router(router)
 
 
+@app.exception_handler(storage.StorageError)
+async def storage_unavailable(_request, _error):
+    return JSONResponse({"detail": "Object storage unavailable"}, status_code=503, headers=PRIVATE_HEADERS)
+
+
 @app.middleware("http")
 async def private_responses(request, call_next):
     response = await call_next(request)
@@ -183,11 +191,20 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency):
     else:
         validation = inspect_dataset(content, file_format)
 
-    with connect() as db:
-        # Backfill missing metadata even if a concurrent upload recorded the hash.
+    store = storage.configured_store() if row is None else None
+    with connect() as db, db.transaction():
+        ref = (None, None, None)
+        if store is not None:
+            key = storage.dataset_key(db, project_id, dataset_id)
+            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
+            content = None
+
+        # Backfill metadata even if a concurrent upload recorded the hash.
+        # Keep the winning immutable bytes and let collection remove a losing upload.
         row = db.execute(f"""
-            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation,
+                                      {storage.REFERENCE_FIELDS})
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (project_id, id) DO UPDATE SET
                 format = EXCLUDED.format,
                 symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
@@ -199,7 +216,8 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency):
                 AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
                      OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
             RETURNING {DATASET_FIELDS}
-        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation))).fetchone()
+        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
+              *ref)).fetchone()
         if row is None:
             raise HTTPException(409, "Conflicting metadata for this dataset")
     return dataset_metadata(row)
@@ -253,7 +271,7 @@ def freeze_run(dataset, options):
         return None
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / ("input." + dataset["format"])
-        source.write_bytes(dataset.pop("csv"))
+        source.write_bytes(storage.read_content(dataset, "csv"))
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
         flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]})
@@ -267,8 +285,8 @@ def freeze_run(dataset, options):
         saved = manifest.read_text()
         if windows:
             saved = json.dumps({**json.loads(saved), "windows": windows})
-        return Jsonb({"version": 1, "build": app.state.build, "dataset": dataset_metadata(dataset),
-                      "manifest": saved})
+        metadata = dataset_metadata({field: dataset[field] for field in DATASET_COLUMNS})
+        return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
 
 
 @app.post("/v1/runs", status_code=202)
@@ -299,8 +317,10 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
                     raise HTTPException(409, "Idempotency-Key already used for a different run request")
                 return {"id": existing["id"], "state": existing["state"]}
 
-        dataset = db.execute(f"SELECT {DATASET_FIELDS}, csv FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                             (project_id, submission.dataset)).fetchone()
+        dataset = db.execute(f"""
+            SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
+            FROM qbt_datasets WHERE project_id = %s AND id = %s
+        """, (project_id, submission.dataset)).fetchone()
         if dataset is None:
             raise HTTPException(404, "Unknown dataset")
         snapshot = freeze_run(dataset, options)
@@ -408,14 +428,25 @@ def cancel(run_id: UUID, project_id: ProjectID):
 
 
 @app.get("/v1/runs/{run_id}/artifacts/{name}")
-def download(run_id: UUID, name: str, project_id: ProjectID):
+def download(run_id: UUID, name: str, project_id: ProjectID, link: bool = False):
     if name not in ARTIFACTS:
         raise HTTPException(404, "Unknown artifact")
     with connect() as db:
-        row = db.execute("""
-            SELECT a.content FROM qbt_artifacts a JOIN qbt_runs r ON r.id = a.run_id
+        row = db.execute(f"""
+            SELECT a.content, {storage.REFERENCE_FIELDS}
+            FROM qbt_artifacts a JOIN qbt_runs r ON r.id = a.run_id
             WHERE r.project_id = %s AND a.run_id = %s AND a.name = %s AND r.state = 'succeeded'
         """, (project_id, run_id, name)).fetchone()
     if row is None:
         raise HTTPException(404, "Artifact unavailable")
-    return Response(row["content"], media_type=ARTIFACTS[name], headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    if link:
+        if row["object_key"] is None:
+            raise HTTPException(409, "Signed links require a migrated artifact")
+        return JSONResponse(
+            {"url": storage.require_store().signed_url(row["object_key"]), "expires_in": storage.LINK_SECONDS},
+            headers=PRIVATE_HEADERS,
+        )
+    return Response(
+        storage.read_content(row, "content"), media_type=ARTIFACTS[name],
+        headers={**PRIVATE_HEADERS, "Content-Disposition": f'attachment; filename="{name}"'},
+    )
