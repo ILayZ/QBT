@@ -10,6 +10,7 @@ use qbt_engine::strategy::catalog::{
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{RunManifest, distinct_paths};
+use crate::progress::ProgressFile;
 
 /// QBT - High-performance quantitative backtesting engine
 #[derive(FromArgs)]
@@ -299,32 +300,22 @@ impl RunArgs {
             !self.manifest_only || self.save_manifest.is_some(),
             "--manifest-only requires --save-manifest"
         );
+        let paths = ReportPaths {
+            html: &self.output,
+            ledger: self.ledger.as_deref(),
+            summary: self.summary.as_deref(),
+            equity: self.equity.as_deref(),
+        };
         if let Some(path) = &self.save_manifest {
             anyhow::ensure!(!path.try_exists()?, "Choose a new manifest path");
             let manifest = RunManifest::new(&series, spec, dataset_metadata)?;
             if self.manifest_only {
                 return manifest.save(path);
             }
-            render(
-                &manifest.spec,
-                &series,
-                &manifest.dataset_metadata,
-                &self.output,
-                self.ledger.as_deref(),
-                self.summary.as_deref(),
-                self.equity.as_deref(),
-            )?;
+            render(&manifest.spec, &series, &manifest.dataset_metadata, &paths)?;
             manifest.save(path)?;
         } else {
-            render(
-                &spec,
-                &series,
-                &dataset_metadata,
-                &self.output,
-                self.ledger.as_deref(),
-                self.summary.as_deref(),
-                self.equity.as_deref(),
-            )?;
+            render(&spec, &series, &dataset_metadata, &paths)?;
         }
         Ok(())
     }
@@ -356,22 +347,27 @@ impl ReplayArgs {
             };
             anyhow::ensure!(!manifest.spec.include_benchmarks, "Unexpected benchmarks");
             let bt = Backtester::new(manifest.spec.config.clone());
-            let result = bt.walk_forward_with_budget(
+            let mut progress = ProgressFile::from_environment();
+            let result = bt.walk_forward_with_progress(
                 &series,
                 |_, _| strategy.clone(),
                 windows,
                 &manifest.spec.budget,
+                |event| progress.simulation(event),
             )?;
+            progress.rendering();
             return render_windows(&result, windows, &self.output, self.summary.as_deref());
         }
         render(
             &manifest.spec,
             &series,
             &manifest.dataset_metadata,
-            &self.output,
-            self.ledger.as_deref(),
-            self.summary.as_deref(),
-            self.equity.as_deref(),
+            &ReportPaths {
+                html: &self.output,
+                ledger: self.ledger.as_deref(),
+                summary: self.summary.as_deref(),
+                equity: self.equity.as_deref(),
+            },
         )
     }
 }
@@ -380,19 +376,25 @@ fn series_symbol(metadata: &DatasetMetadata) -> String {
     metadata.symbol.clone().unwrap_or_else(|| "DATA".to_owned())
 }
 
+struct ReportPaths<'a> {
+    html: &'a Path,
+    ledger: Option<&'a Path>,
+    summary: Option<&'a Path>,
+    equity: Option<&'a Path>,
+}
+
 fn render(
     spec: &RunSpec,
     series: &qbt_engine::data::PriceSeries,
     metadata: &DatasetMetadata,
-    output: &Path,
-    ledger_path: Option<&Path>,
-    summary_path: Option<&Path>,
-    equity_path: Option<&Path>,
+    paths: &ReportPaths<'_>,
 ) -> Result<()> {
     use qbt_engine::report::HtmlReport;
     use std::io::{BufWriter, Write};
 
-    let mut ledger = ledger_path
+    let mut progress = ProgressFile::from_environment();
+    let mut ledger = paths
+        .ledger
         .map(std::fs::File::create)
         .transpose()?
         .map(BufWriter::new);
@@ -402,40 +404,45 @@ fn render(
             "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash"
         )?;
     }
-    let results = spec.execute(series, |name, e| {
-        if let Some(w) = &mut ledger {
-            writeln!(
-                w,
-                "{},{},{},{},{},{},{},{},{}",
-                name,
-                e.signal_time.to_rfc3339(),
-                e.execution_time.to_rfc3339(),
-                e.side,
-                e.status,
-                e.price,
-                e.quantity,
-                e.fee,
-                e.cash
-            )?;
-        }
-        Ok(())
-    })?;
+    let results = spec.execute_with_progress(
+        series,
+        |name, e| {
+            if let Some(w) = &mut ledger {
+                writeln!(
+                    w,
+                    "{},{},{},{},{},{},{},{},{}",
+                    name,
+                    e.signal_time.to_rfc3339(),
+                    e.execution_time.to_rfc3339(),
+                    e.side,
+                    e.status,
+                    e.price,
+                    e.quantity,
+                    e.fee,
+                    e.cash
+                )?;
+            }
+            Ok(())
+        },
+        |event| progress.simulation(event),
+    )?;
+    progress.rendering();
     if let Some(w) = &mut ledger {
         w.flush()?;
     }
-    if let Some(path) = summary_path {
+    if let Some(path) = paths.summary {
         qbt_engine::report::json::summary_with_metadata(path, &results, metadata)?;
     }
-    if let Some(path) = equity_path {
+    if let Some(path) = paths.equity {
         qbt_engine::report::json::equity(path, series, &results)?;
     }
     if spec.include_benchmarks {
-        HtmlReport::comparison(&results, output)?;
+        HtmlReport::comparison(&results, paths.html)?;
     } else {
-        HtmlReport::generate(&results, output)?;
+        HtmlReport::generate(&results, paths.html)?;
     }
 
-    println!("Report written to {}", output.display());
+    println!("Report written to {}", paths.html.display());
     Ok(())
 }
 
@@ -479,7 +486,15 @@ impl WalkForwardArgs {
             step_months: self.step,
         };
 
-        let wf_result = bt.walk_forward(&series, strategy_factory, &wf_config)?;
+        let mut progress = ProgressFile::from_environment();
+        let wf_result = bt.walk_forward_with_progress(
+            &series,
+            strategy_factory,
+            &wf_config,
+            &qbt_engine::backtest::BuyBudget::default(),
+            |event| progress.simulation(event),
+        )?;
+        progress.rendering();
 
         render_windows(
             &wf_result,

@@ -1,5 +1,6 @@
 mod cli;
 mod manifest;
+mod progress;
 
 use anyhow::Result;
 use cli::{Cli, Command};

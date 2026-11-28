@@ -41,6 +41,9 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as playwright:
 import os, sys, time
 from pathlib import Path
 Path(sys.argv[sys.argv.index('--output') + 1]).write_text('partial')
+Path(os.environ["QBT_PROGRESS_FILE"]).write_text(
+    '{{"stage":"simulating","work":{{"unit":"bars","completed":1,"total":10}}}}'
+)
 Path({str(pidfile)!r}).write_text(str(os.getpid()))
 time.sleep(120)
 """)
@@ -53,8 +56,13 @@ time.sleep(120)
                         data=Path("data/sample_btc_1h.csv").read_bytes()).json()["id"]
     queued = enqueue(build, dataset)
     page.goto(BASE + "/?run=" + queued.rsplit("/", 1)[1])
+    meter = page.get_by_role("progressbar", name="Run progress")
+    expect(page.get_by_text("Waiting for a worker")).to_be_visible()
+    expect(meter).to_be_visible()
+    assert meter.get_attribute("value") is None
     page.get_by_role("button", name="Cancel run").click()
     expect(page.get_by_role("status")).to_have_text("cancelled")
+    expect(meter).to_be_hidden()
     assert http.post(queued + "/cancel").ok
     assert http.get(queued).json()["artifacts"] == {}
 
@@ -64,8 +72,14 @@ time.sleep(120)
     try:
         wait_until(lambda: pidfile.exists() and pidfile.stat().st_size > 0)
         pid = int(pidfile.read_text())
+        page.goto(BASE + "/?run=" + running.rsplit("/", 1)[1])
+        expect(page.get_by_text("Attempt 1 · Executing simulation")).to_be_visible()
+        expect(meter).to_have_attribute("value", "1")
+        expect(page.get_by_text("1 of 10 bars")).to_be_visible()
         assert http.get(running).json()["state"] == "running"
         assert http.post(running + "/cancel").ok
+        expect(page.get_by_role("status")).to_have_text("cancelled")
+        expect(meter).to_be_hidden()
         wait_until(lambda: not Path(f"/proc/{pid}").exists())
         assert http.get(running).json()["state"] == "cancelled"
         assert http.get(running + "/artifacts/report.html").status == 404

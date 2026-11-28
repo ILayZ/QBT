@@ -39,3 +39,9 @@ a{color:var(--accent)}nav a{display:block;border-top:1px solid var(--line);paddi
 .run-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 #run-action-error { color: #953426; overflow-wrap: anywhere; }
 #copy-note { overflow-wrap: anywhere; }
+
+#run-progress { border-block: 1px solid var(--line); padding: .6rem 0; }
+#run-progress p { margin: .35rem 0; }
+#progress-meter { width: 100%; accent-color: var(--accent); }
+#progress-timing { color: #455d62; font-size: .9rem; font-variant-numeric: tabular-nums; }
+#error-class { color: #953426; }

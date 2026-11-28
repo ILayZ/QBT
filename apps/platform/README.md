@@ -43,6 +43,19 @@ This first deployment stores inputs, job state and artifacts together in Postgre
 
 Choose **Walk-forward** under Evaluation, or submit one strategy and a top-level `"windows": {"train_months": 1, "test_months": 2, "step_months": 1}` with the usual dataset and options. The API requires a validated dataset covering at least one complete window. The worker replays the saved manifest and publishes the HTML report, window metrics in `summary.json`, and replay manifest. The results table shows inclusive UTC test boundaries. Each row starts with fresh capital, budget and indicators. The aggregate return is the arithmetic mean of those independent returns. Use exact repeat, editable copy, cancellation and history as for other runs.
 
+The workspace polls run status once a second while the selected run is queued or running. `GET /v1/runs/{id}` includes:
+
+| Field | Meaning |
+| --- | --- |
+| `progress.stage` | `queued`, `loading`, `running`, `simulating`, `rendering`, `publishing`, `retrying`, `published`, `failed`, or `cancelled` |
+| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count hourly bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows. The three fields are null during stages without measured progress. |
+| `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
+| `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
+| `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
+| `error_class` | Null in normal operation. Possible values are `lease_expired`, `retry_limit`, `engine_error`, `execution_timeout`, `worker_io`, and `publication`. The existing `error` field includes any available diagnostic. |
+
+Timing fields can be null on runs created before progress tracking. An expired lease moves the display to `retrying` while the run state stays `running`. Claiming a replacement clears the previous attempt's measured progress. A short run can finish between polls. The worker samples the CLI's latest progress snapshot on its existing heartbeat and only the current attempt can save it. `published` appears once the artifact transaction commits.
+
 The worker accepts these environment variables, in seconds.
 
 | Variable | Default | Purpose |
