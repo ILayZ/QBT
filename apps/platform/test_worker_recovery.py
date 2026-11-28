@@ -14,10 +14,10 @@ from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from psycopg.types.json import Jsonb
 
-from api import cancel, status
+from api import app, cancel, status
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
 from worker import MAX_ATTEMPTS, claim, finish, read_progress, renew
 
@@ -83,6 +83,7 @@ class WorkerRecoveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         initialize()
+        app.state.shared_access = False
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -123,6 +124,10 @@ class WorkerRecoveryTest(unittest.TestCase):
         if worker.poll() is None:
             worker.terminate()
         worker.wait(timeout=10)
+
+    def run_status(self):
+        request = Request({"type": "http", "app": app})
+        return status(self.run_id, LOCAL_PROJECT_ID, request)
 
     def run_state(self):
         with connect() as db:
@@ -168,14 +173,14 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assert_artifacts("held")
 
     def test_progress_stages_without_worker_and_during_execution(self):
-        queued = status(self.run_id)
+        queued = self.run_status()
         self.assertEqual(queued["attempt"], 0)
         self.assertEqual(queued["progress"], {"stage": "queued", "unit": None, "completed": None, "total": None})
         self.assertGreaterEqual(queued["queue_seconds"], 0)
         self.assertIsNone(queued["execution_seconds"])
 
         self.start_worker("held")
-        loading = status(self.run_id)
+        loading = self.run_status()
         self.assertEqual(loading["progress"]["stage"], "loading")
         self.assertIsNone(loading["progress"]["total"])
         self.assertEqual(loading["attempt"], 1)
@@ -183,8 +188,8 @@ class WorkerRecoveryTest(unittest.TestCase):
         update = self.work / "simulation.tmp"
         update.write_text('{"stage":"simulating","work":{"unit":"bars","completed":12,"total":30}}')
         update.rename(self.work / "simulation")
-        wait_until(lambda: status(self.run_id)["progress"]["stage"] == "simulating")
-        measured = status(self.run_id)
+        wait_until(lambda: self.run_status()["progress"]["stage"] == "simulating")
+        measured = self.run_status()
         self.assertEqual(measured["progress"], {"stage": "simulating", "unit": "bars", "completed": 12, "total": 30})
         self.assertEqual(measured["queue_seconds"], loading["queue_seconds"])
         self.assertGreater(measured["execution_seconds"], loading["execution_seconds"])
@@ -192,14 +197,14 @@ class WorkerRecoveryTest(unittest.TestCase):
 
         update.write_text('{"stage":"rendering","work":null}')
         update.rename(self.work / "simulation")
-        wait_until(lambda: status(self.run_id)["progress"]["stage"] == "rendering")
-        self.assertIsNone(status(self.run_id)["progress"]["total"])
+        wait_until(lambda: self.run_status()["progress"]["stage"] == "rendering")
+        self.assertIsNone(self.run_status()["progress"]["total"])
         (self.work / "release").touch()
-        wait_until(lambda: status(self.run_id)["state"] == "succeeded")
-        published = status(self.run_id)
+        wait_until(lambda: self.run_status()["state"] == "succeeded")
+        published = self.run_status()
         self.assertEqual(published["progress"]["stage"], "published")
         self.assertEqual(set(published["artifacts"]), set(ARTIFACTS))
-        self.assertEqual(published["execution_seconds"], status(self.run_id)["execution_seconds"])
+        self.assertEqual(published["execution_seconds"], self.run_status()["execution_seconds"])
 
     def test_malformed_and_complete_snapshots_are_ignored(self):
         path = self.work / "progress.json"
@@ -245,9 +250,9 @@ class WorkerRecoveryTest(unittest.TestCase):
         first = claim(self.build, 20)
         report = {"stage": "simulating", "unit": "bars", "completed": 1, "total": 2}
         self.assertTrue(renew(first, 20, progress=report))
-        self.assertEqual(status(self.run_id)["progress"], report)
+        self.assertEqual(self.run_status()["progress"], report)
         self.expire_lease()
-        expired = status(self.run_id)
+        expired = self.run_status()
         self.assertEqual(expired["progress"]["stage"], "retrying")
         self.assertIsNone(expired["progress"]["total"])
         self.assertEqual(expired["error_class"], "lease_expired")
@@ -279,7 +284,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assertEqual(current["attempt"], replacement["attempt"])
         self.assertEqual(current["expires_at"], original_expiry)
         self.assertEqual(current["attempts"], 2)
-        takeover = status(self.run_id)
+        takeover = self.run_status()
         self.assertEqual(takeover["progress"]["stage"], "loading")
         self.assertIsNone(takeover["progress"]["total"])
         self.assertIsNone(takeover["error_class"])
@@ -319,7 +324,7 @@ class WorkerRecoveryTest(unittest.TestCase):
             self.assertFalse(publish.result())
         self.assertFalse(renew(attempt, 20))
         self.assertEqual(self.run_state()["state"], "cancelled")
-        self.assertEqual(status(self.run_id)["progress"]["stage"], "cancelled")
+        self.assertEqual(self.run_status()["progress"]["stage"], "cancelled")
         self.assertEqual(self.artifacts(), {})
 
     def test_finish_before_cancel_retains_published_artifacts(self):
@@ -348,7 +353,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assertEqual(failed["state"], "failed")
         self.assertEqual(failed["error"], "Worker retry limit reached")
         self.assertEqual(failed["attempts"], MAX_ATTEMPTS)
-        self.assertEqual(status(self.run_id)["error_class"], "retry_limit")
+        self.assertEqual(self.run_status()["error_class"], "retry_limit")
         self.assertIsNone(failed["attempt"])
         self.assertIsNone(failed["expires_at"])
         self.assertEqual(self.artifacts(), {})
@@ -357,7 +362,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         worker, pid = self.start_worker("partial")
         wait_until(lambda: self.run_state()["state"] == "failed")
         self.assertIn("orders.csv", self.run_state()["error"])
-        self.assertEqual(status(self.run_id)["error_class"], "publication")
+        self.assertEqual(self.run_status()["error_class"], "publication")
         self.assertEqual(self.artifacts(), {})
         self.assertFalse(process_is_running(pid))
         self.assertIsNone(worker.poll())
@@ -380,7 +385,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         worker, pid = self.start_worker("held", timeout=1)
         wait_until(lambda: self.run_state()["state"] == "failed")
         self.assertIn("timed out", self.run_state()["error"])
-        self.assertEqual(status(self.run_id)["error_class"], "execution_timeout")
+        self.assertEqual(self.run_status()["error_class"], "execution_timeout")
         self.assertEqual(self.artifacts(), {})
         self.assertFalse(process_is_running(pid))
         self.assertIsNone(worker.poll())
