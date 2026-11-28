@@ -43,7 +43,7 @@ def database_result(db, run_id):
                 FROM qbt_artifacts WHERE run_id = r.id
             )
         )
-        FROM qbt_runs r JOIN qbt_datasets d ON d.id = r.dataset
+        FROM qbt_runs r JOIN qbt_datasets d ON (d.project_id, d.id) = (r.project_id, r.dataset)
         WHERE r.id = '{run_id}'
         """,
     ))

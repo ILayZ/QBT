@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from shared import connect
+from shared import LOCAL_PROJECT_ID, connect
 
 FIXTURES = Path(__file__).with_name("fixtures")
 PARQUET = "application/vnd.apache.parquet"
@@ -104,11 +104,11 @@ def verify_frozen_defaults(dataset):
 
     app.state.build = BUILD
     key = uuid4().hex
-    original = submit(Submission(dataset=dataset), [key])
+    original = submit(Submission(dataset=dataset), LOCAL_PROJECT_ID, [key])
     changed = create_model("ChangedDefaults", __base__=Options, capital=(float, 5000.0))
     new_submission = Submission(dataset=dataset, options=changed())
-    assert submit(new_submission, [key])["id"] == original["id"]
-    new_run = submit(new_submission, None)
+    assert submit(new_submission, LOCAL_PROJECT_ID, [key])["id"] == original["id"]
+    new_run = submit(new_submission, LOCAL_PROJECT_ID)
     original_url = f"/v1/runs/{original['id']}"
     repeated = json.loads(request(original_url + "/repeat", b"", expected_status=202))
     results = []
@@ -293,8 +293,8 @@ if __name__ == "__main__":
     csv_id = hashlib.sha256(csv_data).hexdigest()
     with connect() as db:
         inserted = db.execute("""
-            INSERT INTO qbt_datasets (id, csv) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING id
-        """, (csv_id, csv_data)).fetchone()
+            INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING id
+        """, (LOCAL_PROJECT_ID, csv_id, csv_data)).fetchone()
     if inserted:
         assert json.loads(request(f"/v1/datasets/{csv_id}"))["schema_version"] is None
     parquet_input = FIXTURES / "hourly.parquet"
@@ -324,7 +324,7 @@ if __name__ == "__main__":
     legacy = b"old,bad,dataset\n1,2,3\n"
     legacy_id = hashlib.sha256(legacy).hexdigest()
     with connect() as db:
-        db.execute("INSERT INTO qbt_datasets (id, csv) VALUES (%s, %s) ON CONFLICT DO NOTHING", (legacy_id, legacy))
+        db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (LOCAL_PROJECT_ID, legacy_id, legacy))
     assert json.loads(request(f"/v1/datasets/{legacy_id}"))["schema_version"] is None
     failed = run(legacy_id, "failed", {})
     assert failed["error"] and not failed["artifacts"]

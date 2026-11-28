@@ -12,7 +12,7 @@ from uuid import uuid4
 from playwright.sync_api import expect, sync_playwright
 from psycopg.types.json import Jsonb
 
-from shared import connect
+from shared import LOCAL_PROJECT_ID, connect
 
 BASE = "http://127.0.0.1:8765"
 
@@ -20,8 +20,8 @@ BASE = "http://127.0.0.1:8765"
 def enqueue(build, dataset):
     run_id = uuid4()
     with connect() as db:
-        db.execute("INSERT INTO qbt_runs (id, dataset, build, options) VALUES (%s, %s, %s, %s)",
-                   (run_id, dataset, build, Jsonb({"strategy": "DCA", "capital": 100})))
+        db.execute("INSERT INTO qbt_runs (id, project_id, dataset, build, options) VALUES (%s, %s, %s, %s, %s)",
+                   (run_id, LOCAL_PROJECT_ID, dataset, build, Jsonb({"strategy": "DCA", "capital": 100})))
     return f"{BASE}/v1/runs/{run_id}"
 
 

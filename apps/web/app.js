@@ -4,7 +4,8 @@ const form = document.querySelector("form");
 const el = id => document.getElementById(id);
 const comparison = createComparison(el("comparison"));
 const labels = {"report.html": "Download HTML report", "summary.json": "Download portfolio summary", "equity.json": "Download equity curves", "orders.csv": "Download order ledger", "manifest.json": "Download replay manifest"};
-let active = new URLSearchParams(location.search).get("run");
+const pageParams = new URLSearchParams(location.search);
+let active = pageParams.get("run");
 let timer;
 let generation = 0;
 let selectedRun;
@@ -13,7 +14,7 @@ let working = false;
 const formDefaults = new Map();
 const POLL_INTERVAL_MS = 1000;
 
-async function request(url, options) {
+async function fetchJson(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -21,6 +22,48 @@ async function request(url, options) {
     throw new Error(Array.isArray(detail) ? detail.map(x => x.loc.slice(1).join(".") + ": " + x.msg).join("\n") : detail || "HTTP " + response.status);
   }
   return response.json();
+}
+
+async function selectProject() {
+  const {shared, projects} = await fetchJson("/v1/projects");
+  if (!shared) return null;
+  if (!projects.length) throw new Error("You do not have access to a project.");
+  const select = el("project");
+  for (const project of projects) select.add(new Option(project.name, project.id));
+  const requested = pageParams.get("project");
+  const selected = requested ?? projects[0].id;
+  select.value = selected;
+  el("project-control").hidden = false;
+  select.onchange = () => {
+    const url = new URL(location.href);
+    url.searchParams.set("project", select.value);
+    url.searchParams.delete("run");
+    location.assign(url);
+  };
+  if (!select.value) throw new Error("You do not have access to the requested project.");
+  if (!requested) {
+    const url = new URL(location.href);
+    url.searchParams.set("project", selected);
+    history.replaceState(null, "", url);
+  }
+  return selected;
+}
+
+const projectReady = selectProject().catch(error => {
+  const message = el("project-message");
+  message.textContent = error.message;
+  message.hidden = false;
+  throw error;
+});
+
+async function request(path, options) {
+  const project = await projectReady;
+  if (!project) return fetchJson(path, options);
+  const url = new URL(path, location.origin);
+  url.searchParams.set("project", project);
+  const headers = new Headers(options?.headers);
+  if (options?.method) headers.set("X-QBT-Request", "1");
+  return fetchJson(url, {...options, headers});
 }
 
 let nextCursor = null;
@@ -39,7 +82,9 @@ async function loadHistory(append = false) {
       const row = document.createElement("li");
       row.dataset.id = run.id;
       const link = document.createElement("a");
-      link.href = "?run=" + encodeURIComponent(run.id);
+      const url = new URL(location.href);
+      url.searchParams.set("run", run.id);
+      link.href = url.search;
       link.textContent = (run.windows ? "Walk-forward · " : "") + (run.strategy === "all" ? "All strategies" : run.strategy) + " · " + run.id.slice(0, 8);
       const details = document.createElement("span");
       const daily = run.daily_limit == null ? "" : " · daily limit " + run.daily_limit;

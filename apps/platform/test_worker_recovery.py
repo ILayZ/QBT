@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
 from api import cancel, status
-from shared import ARTIFACTS, connect, initialize
+from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
 from worker import MAX_ATTEMPTS, claim, finish, read_progress, renew
 
 LEASE = 2
@@ -96,16 +96,16 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.run_id = uuid4()
         dataset = self.run_id.hex
         with connect() as db:
-            db.execute("INSERT INTO qbt_datasets (id, csv) VALUES (%s, %s)", (dataset, b"x\n1\n"))
-            db.execute("INSERT INTO qbt_runs (id, dataset, build, options) VALUES (%s, %s, %s, %s)",
-                       (self.run_id, dataset, self.build, Jsonb({})))
+            db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)", (LOCAL_PROJECT_ID, dataset, b"x\n1\n"))
+            db.execute("INSERT INTO qbt_runs (id, project_id, dataset, build, options) VALUES (%s, %s, %s, %s, %s)",
+                       (self.run_id, LOCAL_PROJECT_ID, dataset, self.build, Jsonb({})))
         self.addCleanup(self.remove_run, dataset)
 
     def remove_run(self, dataset):
         with connect() as db:
             db.execute("DELETE FROM qbt_artifacts WHERE run_id = %s", (self.run_id,))
             db.execute("DELETE FROM qbt_runs WHERE id = %s", (self.run_id,))
-            db.execute("DELETE FROM qbt_datasets WHERE id = %s", (dataset,))
+            db.execute("DELETE FROM qbt_datasets WHERE project_id = %s AND id = %s", (LOCAL_PROJECT_ID, dataset))
 
     def start_worker(self, mode, timeout=20):
         worker = subprocess.Popen([sys.executable, str(Path(__file__).with_name("worker.py"))],
@@ -311,7 +311,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         with patch.dict(os.environ, PGAPPNAME=self.run_id.hex), ThreadPoolExecutor(max_workers=2) as workers:
             with connect() as locker:
                 self.lock_run(locker)
-                cancel_run = workers.submit(cancel, self.run_id)
+                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
@@ -330,7 +330,7 @@ class WorkerRecoveryTest(unittest.TestCase):
                 self.lock_run(locker)
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
-                cancel_run = workers.submit(cancel, self.run_id)
+                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
             self.assertTrue(publish.result())
             with self.assertRaises(HTTPException) as raised:

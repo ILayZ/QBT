@@ -74,7 +74,7 @@ def claim(build, lease):
                 first_started_at = COALESCE(first_started_at, CASE WHEN attempts = 0 THEN clock_timestamp() END),
                 attempt_started_at = clock_timestamp(), run_progress = '{"stage":"loading"}'::jsonb
             FROM candidate WHERE r.id = candidate.id
-            RETURNING r.id, r.dataset, r.options, r.attempt, r.resolved_spec
+            RETURNING r.id, r.project_id, r.dataset, r.options, r.attempt, r.resolved_spec
         """, (build, MAX_ATTEMPTS, uuid4(), lease)).fetchone()
 
 
@@ -124,8 +124,8 @@ def read_progress(path):
 def simulate(run, work, settings):
     with connect(connect_timeout=5) as db:
         dataset = db.execute("""
-            SELECT csv, format, symbol, quote_currency FROM qbt_datasets WHERE id = %s
-        """, (run["dataset"],)).fetchone()
+            SELECT csv, format, symbol, quote_currency FROM qbt_datasets WHERE project_id = %s AND id = %s
+        """, (run["project_id"], run["dataset"])).fetchone()
     source = work / f"input.{dataset['format']}"
     source.write_bytes(dataset["csv"])
     manifest = work / "manifest.json"
