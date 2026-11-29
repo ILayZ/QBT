@@ -41,6 +41,9 @@ pub struct BacktestResult {
     pub win_rate: Option<f64>, // fraction of profitable closed trades
     pub profit_factor: Option<ProfitFactor>,
     pub num_trades: usize,
+    /// Filled buy and sell orders. Older serialized results may not record this count.
+    #[serde(default)]
+    pub executed_orders: Option<usize>,
     pub equity_curve: Vec<f64>,
     pub trade_log: Vec<Trade>,
 }
@@ -228,6 +231,11 @@ impl Backtester {
         let mut lots: Vec<Lot> = Vec::new();
         let mut equity = vec![cash];
         let mut trades = Vec::new();
+        let mut executed_orders = 0;
+        let mut record = |order: OrderEvent| {
+            executed_orders += usize::from(order.status == "filled");
+            record(order)
+        };
 
         let minimum = budget.min_notional.unwrap_or(0.0);
         let mut weight_sum = 0.0;
@@ -432,6 +440,7 @@ impl Backtester {
         metrics.mean_asset_weight = Some(weight_sum / equity.len() as f64);
         metrics.skipped_buys = skipped_buys;
         metrics.below_minimum_buys = below_minimum_buys;
+        metrics.executed_orders = Some(executed_orders);
         metrics.strategy_name = strategy.name().to_string();
 
         info!(
@@ -607,6 +616,7 @@ fn calculate_metrics(equity: &[f64], trades: &[Trade], risk_free_rate: f64) -> B
         win_rate: metrics.win_rate,
         profit_factor: metrics.profit_factor,
         num_trades: metrics.num_trades,
+        executed_orders: None,
         equity_curve: equity.to_vec(),
         trade_log: trades.to_vec(),
     }

@@ -65,6 +65,8 @@ fn cli_regenerates_single_and_comparison_reports_from_exported_data() -> Result<
             "10",
             "--daily-limit",
             "10",
+            "--quote-currency",
+            "EUR",
             "--output",
             "first.html",
             "--report-data",
@@ -73,6 +75,8 @@ fn cli_regenerates_single_and_comparison_reports_from_exported_data() -> Result<
             "summary.json",
             "--equity",
             "equity.json",
+            "--ledger",
+            "orders.csv",
             "--save-manifest",
             "run.json",
         ])?;
@@ -104,7 +108,18 @@ fn cli_regenerates_single_and_comparison_reports_from_exported_data() -> Result<
         assert_eq!(original, rendered);
 
         let summary: Value = serde_json::from_str(&dir.read("summary.json")?)?;
+        let currency = summary["quote_currency"]
+            .as_str()
+            .context("Expected currency")?;
+        assert_eq!(currency, "EUR");
+        assert!(!rendered.contains('$'));
+        assert!(rendered.contains(&format!("Equity ({currency})")));
         let report_data: Value = serde_json::from_str(&dir.read("results.qbt.json")?)?;
+        let equity: Value = serde_json::from_str(&dir.read("equity.json")?)?;
+        let source_curves = equity["portfolios"]
+            .as_array()
+            .context("Expected exported equity curves")?;
+        let ledger = dir.read("orders.csv")?;
         let portfolios = summary["portfolios"]
             .as_array()
             .context("Expected summary portfolios")?;
@@ -131,19 +146,40 @@ fn cli_regenerates_single_and_comparison_reports_from_exported_data() -> Result<
                 * 100.0;
             for (label, value) in [
                 ("Strategy", name.to_owned()),
-                ("Initial Capital", format!("${capital:.2}")),
-                ("Final Value", format!("${final_equity:.2}")),
+                ("Initial Capital", format!("{capital:.2} {currency}")),
+                ("Final Value", format!("{final_equity:.2} {currency}")),
                 ("Total Return", format!("{total_return:.2}%")),
+                (
+                    "Completed trades",
+                    portfolio["completed_trades"].to_string(),
+                ),
+                ("Executed orders", portfolio["executed_orders"].to_string()),
             ] {
                 assert!(section.contains(&format!("<b>{label}</b></td><td>{value}</td>")));
+            }
+            if name != "Cash" && name != "Buy and hold" {
+                let filled = ledger
+                    .lines()
+                    .skip(1)
+                    .filter(|line| {
+                        let columns: Vec<_> = line.split(',').collect();
+                        columns[0] == name && columns[4] == "filled"
+                    })
+                    .count();
+                assert_eq!(portfolio["executed_orders"], filled);
+                if name == "DCA" {
+                    assert!(filled > 0);
+                    assert_eq!(portfolio["completed_trades"], 0);
+                }
+            }
+            if let Some(reserve) = portfolio["unspent_reserve"].as_f64() {
+                assert!(section.contains(&format!(
+                    "<b>Unspent reserve</b></td><td>{reserve:.2} {currency}</td>"
+                )));
             }
         }
 
         if strategy == "all" {
-            let equity: Value = serde_json::from_str(&dir.read("equity.json")?)?;
-            let source_curves = equity["portfolios"]
-                .as_array()
-                .context("Expected exported equity curves")?;
             let saved_curves = report_data["data"]["comparison"]
                 .as_array()
                 .context("Expected saved comparison curves")?;
@@ -155,12 +191,124 @@ fn cli_regenerates_single_and_comparison_reports_from_exported_data() -> Result<
             }
             assert!(rendered.contains("<svg"));
             assert!(rendered.contains("<h2>Strategy comparison</h2>"));
+            assert!(rendered.contains(&format!("vs DCA ({currency})")));
+            let dca = portfolios
+                .iter()
+                .find(|p| p["name"] == "DCA")
+                .context("Expected DCA")?;
+            assert!(rendered.contains(&format!(
+                "<tr><td>DCA</td><td>{:.2} {currency}</td><td>+0.00 {currency}</td>",
+                dca["final_equity"].as_f64().unwrap()
+            )));
             assert!(rendered.contains("<h2>Cash</h2>"));
             assert!(rendered.contains("<h2>Buy and hold</h2>"));
         } else {
             assert!(report_data["data"]["comparison"].is_null());
+            assert_eq!(
+                report_data["data"]["single_equity"],
+                source_curves[0]["values"]
+            );
+            assert!(rendered.contains("<h2>Equity curve</h2><svg"));
+            assert!(!rendered.contains("<script"));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn walk_forward_report_matches_exported_windows() -> Result<()> {
+    let dir = TestDir::new()?;
+    dir.successful(&[
+        "walk-forward",
+        "--input",
+        "prices.csv",
+        "--strategy",
+        "MomentumSMA",
+        "--train",
+        "1",
+        "--test",
+        "1",
+        "--step",
+        "1",
+        "--output",
+        "windows.html",
+        "--summary",
+        "windows.json",
+    ])?;
+    let summary: Value = serde_json::from_str(&dir.read("windows.json")?)?;
+    let html = dir.read("windows.html")?;
+    let windows = summary["windows"]
+        .as_array()
+        .context("Expected test windows")?;
+    assert_eq!(windows.len(), 5);
+    assert_eq!(html.matches("<h2>Window ").count(), windows.len());
+    assert!(!html.contains('$'));
+    for (index, window) in windows.iter().enumerate() {
+        let strategy = window["strategy"].as_str().context("Expected strategy")?;
+        let section = html
+            .split_once(&format!("<h2>Window {} — {strategy}</h2>", index + 1))
+            .context("Expected window heading")?
+            .1
+            .split_once("</table>")
+            .context("Expected window metrics")?
+            .0;
+        let bounds = &window["bounds"];
+        for (label, field) in [
+            ("History start (UTC)", "history_start"),
+            ("Test start (UTC, inclusive)", "test_start"),
+            ("Test end (UTC, inclusive)", "test_last"),
+        ] {
+            let date = bounds[field].as_str().context("Expected UTC boundary")?;
+            assert!(section.contains(&format!("<b>{label}</b></td><td>{date}</td>")));
+        }
+        for (label, field) in [
+            ("Initial Capital", "initial_capital"),
+            ("Final Value", "final_equity"),
+        ] {
+            let value = window[field].as_f64().context("Expected monetary amount")?;
+            assert!(section.contains(&format!("<b>{label}</b></td><td>{value:.2} units</td>")));
+        }
+        let total_return = window["total_return"].as_f64().context("Expected return")? * 100.0;
+        assert!(section.contains(&format!(
+            "<b>Total Return</b></td><td>{total_return:.2}%</td>"
+        )));
+    }
+    for (label, field) in [
+        ("Mean window return", "mean_return"),
+        ("Profitable windows", "positive_fraction"),
+    ] {
+        let value = summary[field].as_f64().context("Expected aggregate")? * 100.0;
+        assert!(html.contains(&format!("<b>{label}</b></td><td>{value:.2}%</td>")));
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_renders_older_report_data_without_currency_or_equity() -> Result<()> {
+    let dir = TestDir::new()?;
+    fs::write(
+        dir.0.join("legacy.json"),
+        serde_json::to_vec(&json!({
+            "kind": "qbt-report", "version": 1, "data": {
+                "portfolios": [{"name": "DCA", "rows": [
+                    ["Initial Capital", "$1800.00"], ["Final Value", "$1875.49"], ["Trades", "0"]
+                ]}],
+                "comparison": null
+            }
+        }))?,
+    )?;
+    dir.successful(&[
+        "report",
+        "--input",
+        "legacy.json",
+        "--output",
+        "legacy.html",
+    ])?;
+    let html = dir.read("legacy.html")?;
+    assert!(html.contains("<b>Initial Capital</b></td><td>1800.00 units</td>"));
+    assert!(html.contains("<b>Final Value</b></td><td>1875.49 units</td>"));
+    assert!(html.contains("<b>Completed trades</b></td><td>0</td>"));
+    assert!(!html.contains("<svg"));
     Ok(())
 }
 

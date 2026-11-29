@@ -41,7 +41,7 @@ def check(data, journal, report, include_fees):
             assert cash >= -1e-8 and units >= -1e-10
         assert max(daily.values()) <= 10 + 1e-9
         section = html.split(f"<h2>{name}</h2>", 1)[1].split("</table>", 1)[0]
-        displayed = float(re.search(r"Final Value</b></td><td>\$([\d.]+)", section)[1])
+        displayed = float(re.search(r"Final Value</b></td><td>([\d.]+) units</td>", section)[1])
         assert abs(cash + units * final_close - displayed) <= 0.005001
         if name == "DCA" and not include_fees:
             assert buys == 179 and round(fees, 2) == 1.79

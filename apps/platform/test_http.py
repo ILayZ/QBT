@@ -161,6 +161,8 @@ def verify_window_parity(dataset, config, options, flags, count):
     windows = summary["windows"]
     assert summary["config"] == config and len(windows) == count
     assert summary["spec"] == manifest["spec"]
+    currency = manifest["dataset_metadata"]["quote_currency"]
+    assert summary["quote_currency"] == currency
     assert isclose(summary["mean_return"], sum(w["total_return"] for w in windows) / len(windows), abs_tol=1e-12)
     if options.get("daily_limit") is not None:
         assert summary["spec"]["strategies"] == [{"DCA": {"interval_hours": 1, "amount": 10}}]
@@ -172,6 +174,7 @@ def verify_window_parity(dataset, config, options, flags, count):
         tmp = Path(directory)
         output = ["--output", str(tmp / "report.html"), "--summary", str(tmp / "summary.json")]
         subprocess.run([BINARY, "walk-forward", "--input", str(source), *flags,
+                        "--quote-currency", currency,
                         "--train", str(config["train_months"]), "--test", str(config["test_months"]),
                         "--step", str(config["step_months"]), *output], check=True)
         assert (tmp / "summary.json").read_bytes() == summary_bytes

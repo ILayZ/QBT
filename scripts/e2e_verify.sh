@@ -71,7 +71,7 @@ timestamp,open,high,low,close,volume
 CSV
   if "$BIN" run --input "$OUT_DIR/reference.csv" --strategy DCA --dca-interval 1 \
       --capital 1000 --dca-amount 100 --fee 0.01 --slippage 0 --output "$OUT_DIR/reference.html" &&
-      grep -Fq 'Final Value</b></td><td>$1009.00</td>' "$OUT_DIR/reference.html"; then
+      grep -Fq 'Final Value</b></td><td>1009.00 units</td>' "$OUT_DIR/reference.html"; then
     ok "reference DCA final value"
   else
     bad "reference DCA final value"
@@ -91,7 +91,7 @@ for mode in exclusive inclusive; do
 done
 
 if "$BIN" run --input "$DATA" --strategy all --capital 1800 --order-amount 10 \
-    --daily-limit 10 --min-notional 1 --output "$OUT_DIR/min.html" --ledger "$OUT_DIR/min.csv" &&
+    --daily-limit 10 --min-notional 1 --quote-currency USD --output "$OUT_DIR/min.html" --ledger "$OUT_DIR/min.csv" &&
     python3 - "$OUT_DIR/min.html" "$OUT_DIR/min.csv" <<'PYTHON'
 import csv
 import hashlib
@@ -104,9 +104,9 @@ with open(sys.argv[2]) as stream:
     orders = list(csv.DictReader(stream))
 # Baseline from the pre-workspace master build b4d9065, using the same sample and flags.
 expected_final = {
-    "DCA": "$1875.49", "DipDCA": "$1862.67", "VolAdjustedDCA": "$1800.00",
-    "MomentumSMA": "$1796.51", "RegimeSwitch": "$1799.83",
-    "Cash": "$1800.00", "Buy and hold": "$1810.05",
+    "DCA": "1875.49 USD", "DipDCA": "1862.67 USD", "VolAdjustedDCA": "1800.00 USD",
+    "MomentumSMA": "1796.51 USD", "RegimeSwitch": "1799.83 USD",
+    "Cash": "1800.00 USD", "Buy and hold": "1810.05 USD",
 }
 ledger_hash = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
 assert ledger_hash == "1bd3dfa9c2c6b13b37c720125f8382c1b069527dc9df601162a58f770b9cc666", ledger_hash
@@ -122,11 +122,11 @@ for name in ("DCA", "DipDCA", "VolAdjustedDCA", "MomentumSMA", "RegimeSwitch", "
         assert int(values[-1]) == sum(r["status"] == "below_min_notional" for r in buys)
     if name == "VolAdjustedDCA":
         assert len(buys) > 4000 and all(r["status"] == "below_min_notional" for r in buys)
-        assert values[0] == "$1800.00" and values[3] == "0.00%"
+        assert values[0] == "1800.00 USD" and values[3] == "0.00%"
     if name == "DCA":
-        assert values[0] == "$1875.49" and values[1] == "+0.00"
+        assert values[0] == "1875.49 USD" and values[1] == "+0.00 USD"
     if name == "Cash":
-        assert values[0] == "$1800.00" and values[3] == "0.00%"
+        assert values[0] == "1800.00 USD" and values[3] == "0.00%"
     if name == "Buy and hold":
         assert float(values[3].rstrip("%")) > 99
 PYTHON
@@ -165,7 +165,7 @@ for (when, units, balance), row in zip(expected, actual):
     assert math.isclose(float(row["quantity"]), units)
     assert abs(float(row["cash"]) - balance) < 1e-8
 final = cash + qty * closes[-1]
-assert f"Final Value</b></td><td>${final:.2f}</td>" in Path(sys.argv[3]).read_text()
+assert f"Final Value</b></td><td>{final:.2f} units</td>" in Path(sys.argv[3]).read_text()
 print(f"DipDCA uncapped: buys={len(actual)} reserve={reserve:.2f} cash={cash:.2f} final={final:.2f}")
 PYTHON
 then
@@ -197,7 +197,7 @@ if "$BIN" run --input "$OUT_DIR/reference.csv" --strategy DipDCA --dip-lookback 
     "$BIN" replay --input "$OUT_DIR/reference.csv" --manifest "$no_orders_dir/valid.json" \
         --ledger "$no_orders_dir/valid.csv" --output "$no_orders_dir/valid.html" &&
     [[ $(wc -l < "$no_orders_dir/valid.csv") -eq 1 ]] &&
-    grep -Fq 'Final Value</b></td><td>$1000.00</td>' "$no_orders_dir/valid.html"; then
+    grep -Fq 'Final Value</b></td><td>1000.00 units</td>' "$no_orders_dir/valid.html"; then
   ok "supported strategy with no orders replays successfully"
 else
   bad "supported strategy with no orders replays successfully"

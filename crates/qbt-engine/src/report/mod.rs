@@ -1,8 +1,9 @@
 pub mod json;
 
-use crate::backtest::BacktestResult;
+use crate::backtest::{BacktestResult, WalkForwardResult};
 use crate::metrics::{format_profit_factor, format_ratio, format_win_rate};
 use anyhow::Result;
+use chrono::SecondsFormat;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,18 @@ impl HtmlReport {
 pub struct ReportData {
     portfolios: Vec<PortfolioReport>,
     comparison: Option<Vec<ComparisonPortfolio>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    single_equity: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_summary: Option<WindowSummary>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WindowSummary {
+    mean_return: f64,
+    positive_fraction: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,42 +60,23 @@ struct ComparisonPortfolio {
 
 impl ReportData {
     pub fn new(results: &[BacktestResult], comparison: bool) -> Result<Self> {
-        let portfolio_report = |r: &BacktestResult| {
-            let mut rows = [
-                ("Strategy", r.strategy_name.as_str()),
-                ("Initial Capital", &format!("${:.2}", r.initial_capital)),
-                ("Final Value", &format!("${:.2}", r.final_value)),
-                ("Total Return", &format!("{:.2}%", r.total_return * 100.0)),
-                ("CAGR", &format!("{:.2}%", r.cagr * 100.0)),
-                ("Sharpe Ratio", &format_ratio(r.sharpe_ratio)),
-                ("Sortino Ratio", &format_ratio(r.sortino_ratio)),
-                ("Calmar Ratio", &format_ratio(r.calmar_ratio)),
-                ("Max Drawdown", &format!("{:.2}%", r.max_drawdown * 100.0)),
-                ("Ulcer Index", &format!("{:.2}", r.ulcer_index)),
-                ("Win Rate", &format_win_rate(r.win_rate, r.num_trades)),
-                (
-                    "Profit Factor",
-                    &format_profit_factor(r.profit_factor, r.num_trades),
-                ),
-                ("Trades", &r.num_trades.to_string()),
-            ]
-            .into_iter()
-            .map(|(label, value)| (label.to_owned(), value.to_owned()))
-            .collect::<Vec<_>>();
+        Self::with_currency(results, comparison, None)
+    }
 
-            if let Some(reserve) = r.dip_reserve {
-                rows.push(("Unspent reserve".into(), format!("${reserve:.2}")));
-                rows.push((
-                    "Longest funded wait".into(),
-                    format!("{} hours", r.max_reserve_wait_hours),
-                ));
-            }
-            PortfolioReport {
-                name: r.strategy_name.clone(),
-                rows,
-            }
+    pub fn with_currency(
+        results: &[BacktestResult],
+        comparison: bool,
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        let unit = equity_unit(quote_currency);
+        let portfolios = results
+            .iter()
+            .map(|result| PortfolioReport::new(result, unit))
+            .collect();
+        let single_equity = match (comparison, results) {
+            (false, [result]) => Some(result.equity_curve.clone()),
+            _ => None,
         };
-        let portfolios = results.iter().map(portfolio_report).collect();
         let comparison = if comparison {
             let dca = results
                 .iter()
@@ -109,6 +103,52 @@ impl ReportData {
         Ok(Self {
             portfolios,
             comparison,
+            quote_currency: quote_currency.map(str::to_owned),
+            single_equity,
+            window_summary: None,
+        })
+    }
+
+    pub fn walk_forward(result: &WalkForwardResult, quote_currency: Option<&str>) -> Result<Self> {
+        anyhow::ensure!(
+            result.bounds.len() == result.out_of_sample_results.len(),
+            "Walk-forward window bounds must match the results"
+        );
+        let unit = equity_unit(quote_currency);
+        let portfolios = result
+            .out_of_sample_results
+            .iter()
+            .zip(&result.bounds)
+            .enumerate()
+            .map(|(index, (run, bounds))| {
+                let mut portfolio = PortfolioReport::new(run, unit);
+                portfolio.name = format!("Window {} — {}", index + 1, run.strategy_name);
+                portfolio.rows.splice(
+                    1..1,
+                    [
+                        ("History start (UTC)", bounds.history_start),
+                        ("Test start (UTC, inclusive)", bounds.test_start),
+                        ("Test end (UTC, inclusive)", bounds.test_last),
+                    ]
+                    .map(|(label, date)| {
+                        (
+                            label.into(),
+                            date.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                        )
+                    }),
+                );
+                portfolio
+            })
+            .collect();
+        Ok(Self {
+            portfolios,
+            comparison: None,
+            quote_currency: quote_currency.map(str::to_owned),
+            single_equity: None,
+            window_summary: Some(WindowSummary {
+                mean_return: result.total_oos_return,
+                positive_fraction: result.consistency,
+            }),
         })
     }
 
@@ -122,6 +162,7 @@ impl ReportData {
             !self.portfolios.is_empty(),
             "Report data contains no portfolios"
         );
+        let unit = equity_unit(self.quote_currency.as_deref());
         let comparison = self
             .comparison
             .as_deref()
@@ -134,9 +175,31 @@ impl ReportData {
                             .all(|(curve, portfolio)| curve.name == portfolio.name),
                     "Comparison portfolios must match the report portfolios"
                 );
-                comparison_section(curves)
+                comparison_section(curves, unit)
             })
             .transpose()?
+            .unwrap_or_default();
+        let single_chart = self
+            .single_equity
+            .as_deref()
+            .map(|curve| {
+                let svg = equity_chart(&[(&self.portfolios[0].name, curve)], unit)?;
+                Ok::<_, anyhow::Error>(format!(
+                    "<section class=\"report-section\"><h2>Equity curve</h2>{svg}</section>"
+                ))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let window_summary = self
+            .window_summary
+            .as_ref()
+            .map(|summary| {
+                format!(
+                    "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table></section>",
+                    html_row("Mean window return", &format!("{:.2}%", summary.mean_return * 100.0)),
+                    html_row("Profitable windows", &format!("{:.2}%", summary.positive_fraction * 100.0)),
+                )
+            })
             .unwrap_or_default();
         let sections: String = self
             .portfolios
@@ -160,34 +223,83 @@ impl ReportData {
         tr:nth-child(even) {{ background: #f9f9f9; }}
         td {{ padding: 10px; border-bottom: 1px solid #e1e1e1; }}
         td:first-child {{ font-weight: 500; width: 200px; color: #555; }}
-        .equity-chart {{ width: 100%; height: 300px; margin: 20px 0; }}
+        svg {{ max-width: 100%; height: auto; }}
         .footer {{ text-align: center; color: #999; margin-top: 50px; font-size: 0.9em; }}
     </style>
 </head>
 <body>
     <h1>QBT Report</h1>
     {comparison}
-    {}
+    {single_chart}
+    {window_summary}
+    {sections}
     <div class="footer">Generated by QBT v0.1.0</div>
 </body>
 </html>
-"#,
-            sections
+"#
         ))
     }
 }
 
 impl PortfolioReport {
+    fn new(r: &BacktestResult, unit: &str) -> Self {
+        let mut rows = [
+            ("Strategy", r.strategy_name.clone()),
+            (
+                "Initial Capital",
+                format!("{:.2} {unit}", r.initial_capital),
+            ),
+            ("Final Value", format!("{:.2} {unit}", r.final_value)),
+            ("Total Return", format!("{:.2}%", r.total_return * 100.0)),
+            ("CAGR", format!("{:.2}%", r.cagr * 100.0)),
+            ("Sharpe Ratio", format_ratio(r.sharpe_ratio)),
+            ("Sortino Ratio", format_ratio(r.sortino_ratio)),
+            ("Calmar Ratio", format_ratio(r.calmar_ratio)),
+            ("Max Drawdown", format!("{:.2}%", r.max_drawdown * 100.0)),
+            ("Ulcer Index", format!("{:.2}", r.ulcer_index)),
+            ("Win Rate", format_win_rate(r.win_rate, r.num_trades)),
+            (
+                "Profit Factor",
+                format_profit_factor(r.profit_factor, r.num_trades),
+            ),
+            ("Completed trades", r.num_trades.to_string()),
+            (
+                "Executed orders",
+                r.executed_orders
+                    .map_or_else(|| "N/A".into(), |count| count.to_string()),
+            ),
+        ]
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect::<Vec<_>>();
+        if let Some(reserve) = r.dip_reserve {
+            rows.push(("Unspent reserve".into(), format!("{reserve:.2} {unit}")));
+            rows.push((
+                "Longest funded wait".into(),
+                format!("{} hours", r.max_reserve_wait_hours),
+            ));
+        }
+        Self {
+            name: r.strategy_name.clone(),
+            rows,
+        }
+    }
+
     fn render(&self) -> String {
         let rows: String = self
             .rows
             .iter()
-            .map(|(label, value)| {
-                format!(
-                    "<tr><td><b>{}</b></td><td>{}</td></tr>",
-                    escape_html(label),
-                    escape_html(value)
-                )
+            .map(|(label, value)| match label.as_str() {
+                // Older report-data files stored these labels and hard-coded dollar signs.
+                "Trades" => html_row("Completed trades", value),
+                "Initial Capital" | "Final Value" | "Unspent reserve" => {
+                    if let Some(amount) = value.strip_prefix('$') {
+                        html_row(label, &format!("{amount} units"))
+                    } else {
+                        html_row(label, value)
+                    }
+                }
+                _ => html_row(label, value),
             })
             .collect();
         format!(
@@ -197,30 +309,71 @@ impl PortfolioReport {
     }
 }
 
+fn equity_unit(quote_currency: Option<&str>) -> &str {
+    quote_currency
+        .map(str::trim)
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or("units")
+}
+
+fn html_row(label: &str, value: &str) -> String {
+    format!(
+        "<tr><td><b>{}</b></td><td>{}</td></tr>",
+        escape_html(label),
+        escape_html(value)
+    )
+}
+
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn comparison_section(results: &[ComparisonPortfolio]) -> Result<String> {
-    use plotters::prelude::*;
+fn comparison_section(results: &[ComparisonPortfolio], unit: &str) -> Result<String> {
     use std::fmt::Write;
 
-    let bars = results.first().map_or(0, |r| r.equity.len());
+    let curves: Vec<_> = results
+        .iter()
+        .map(|r| (r.name.as_str(), r.equity.as_slice()))
+        .collect();
+    let svg = equity_chart(&curves, unit)?;
+    let unit = escape_html(unit);
+    let mut rows = String::new();
+    for r in results {
+        writeln!(
+            rows,
+            "<tr><td>{}</td><td>{:.2} {unit}</td><td>{:+.2} {unit}</td><td>{:.2}%</td><td>{:.2}%</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&r.name),
+            r.final_equity,
+            r.difference_vs_dca,
+            r.max_drawdown * 100.0,
+            r.mean_asset_weight * 100.0,
+            r.skipped_buys,
+            r.below_minimum_buys
+        )?;
+    }
+    Ok(format!(
+        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs DCA ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
+    ))
+}
+
+fn equity_chart(curves: &[(&str, &[f64])], unit: &str) -> Result<String> {
+    use plotters::prelude::*;
+
+    let bars = curves.first().map_or(0, |(_, equity)| equity.len());
     anyhow::ensure!(
         bars > 0
-            && results.iter().all(|r| {
-                r.equity.len() == bars && r.equity.iter().all(|value| value.is_finite())
+            && curves.iter().all(|(_, equity)| {
+                equity.len() == bars && equity.iter().all(|value| value.is_finite())
             }),
-        "Comparison portfolios require equal-length, non-empty equity curves"
+        "Equity charts require equal-length, non-empty finite curves"
     );
-    let mut rows = String::new();
     let mut svg = String::new();
     {
         let area = SVGBackend::with_string(&mut svg, (960, 400)).into_drawing_area();
         area.fill(&WHITE)?;
-        let values = results.iter().flat_map(|r| &r.equity).copied();
+        let values = curves.iter().flat_map(|(_, equity)| equity.iter()).copied();
         let low = values.clone().fold(f64::INFINITY, f64::min);
         let high = values.fold(f64::NEG_INFINITY, f64::max);
         let pad = ((high - low) * 0.05).max(0.01);
@@ -232,30 +385,19 @@ fn comparison_section(results: &[ComparisonPortfolio]) -> Result<String> {
         chart
             .configure_mesh()
             .x_desc("Hours from start")
-            .y_desc("Equity ($)")
+            .y_desc(format!("Equity ({unit})"))
             .draw()?;
-        for (i, r) in results.iter().enumerate() {
+        for (i, (name, equity)) in curves.iter().enumerate() {
             let color = Palette99::pick(i).to_rgba();
             chart
-                .draw_series(LineSeries::new(
-                    r.equity.iter().copied().enumerate(),
-                    color.stroke_width(2),
-                ))?
-                .label(r.name.as_str())
+                .draw_series(
+                    LineSeries::new(equity.iter().copied().enumerate(), color.stroke_width(2))
+                        .point_size(if bars == 1 { 3 } else { 0 }),
+                )?
+                .label(*name)
                 .legend(move |(x, y)| {
                     PathElement::new([(x, y), (x + 18, y)], color.stroke_width(2))
                 });
-            writeln!(
-                rows,
-                "<tr><td>{}</td><td>${:.2}</td><td>{:+.2}</td><td>{:.2}%</td><td>{:.2}%</td><td>{}</td><td>{}</td></tr>",
-                escape_html(&r.name),
-                r.final_equity,
-                r.difference_vs_dca,
-                r.max_drawdown * 100.0,
-                r.mean_asset_weight * 100.0,
-                r.skipped_buys,
-                r.below_minimum_buys
-            )?;
         }
         chart
             .configure_series_labels()
@@ -263,9 +405,7 @@ fn comparison_section(results: &[ComparisonPortfolio]) -> Result<String> {
             .draw()?;
         area.present()?;
     }
-    Ok(format!(
-        "<section class=\"report-section\"><h2>Strategy comparison</h2><style>svg{{max-width:100%;height:auto}}</style>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs DCA ($)</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
-    ))
+    Ok(svg)
 }
 
 #[cfg(test)]
@@ -295,6 +435,7 @@ mod tests {
             win_rate: Some(0.6),
             profit_factor: Some(ProfitFactor::Finite(1.8)),
             num_trades: 10,
+            executed_orders: Some(12),
             equity_curve: vec![10000.0, 10500.0, 11000.0, 12000.0],
             trade_log: vec![Trade {
                 entry_time: chrono::Utc::now(),
