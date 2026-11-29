@@ -1,4 +1,6 @@
+mod bar_rule;
 pub mod catalog;
+pub use bar_rule::BarRule;
 mod dca;
 mod dip_dca;
 mod indicators;
@@ -44,7 +46,9 @@ pub enum Strategy {
         buy_regime: Regime,
         sell_regime: Regime,
     },
-    /// Custom strategy (user-provided code)
+    /// Version-one hourly bar comparison and fixed buy notional.
+    BarRuleV1(BarRule),
+    /// Legacy unsupported custom strategy
     Custom {
         name: String,
         config: serde_json::Value,
@@ -101,6 +105,7 @@ impl Strategy {
             Strategy::MomentumSMA { .. } => MOMENTUM_SMA_ID,
             Strategy::VolAdjustedDCA { .. } => VOL_ADJUSTED_DCA_ID,
             Strategy::RegimeSwitch { .. } => REGIME_SWITCH_ID,
+            Strategy::BarRuleV1(rule) => &rule.name,
             Strategy::Custom { name, .. } => name.as_str(),
         }
     }
@@ -145,6 +150,11 @@ impl Strategy {
                 *buy_regime,
                 *sell_regime,
             ),
+            Strategy::BarRuleV1(rule) => series
+                .bars
+                .iter()
+                .map(|bar| rule.signal(bar.open, bar.close))
+                .collect(),
             Strategy::Custom { .. } => {
                 // Placeholder for custom strategies
                 vec![Signal::Hold; series.len()]

@@ -258,7 +258,7 @@ def verify_strategy_schema():
     schema = json.loads(request("/v1/run-options"))
     assert schema["strategy_catalog"] == catalog
     assert schema["properties"]["strategy"]["enum"] == [
-        *(strategy["id"] for strategy in catalog["strategies"]), catalog["comparison_id"]
+        *(strategy["id"] for strategy in catalog["strategies"]), catalog["user_rule_id"], catalog["comparison_id"]
     ]
     assert schema["properties"]["strategy"]["default"] == catalog["default_strategy"]
     for parameter in catalog["parameters"]:

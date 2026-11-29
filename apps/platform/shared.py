@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 from uuid import UUID
@@ -119,7 +120,13 @@ def initialize():
         initialize_storage(db)
 
 
-def option_flags(options):
+def option_flags(options, work):
+    options = options.copy()
+    rule = options.pop("rule", None)
+    if rule is not None:
+        path = work / "rule.json"
+        path.write_text(json.dumps(rule))
+        options["strategy"] = "@" + str(path)
     flags = []
     for name, value in options.items():
         flag = "--" + name.replace("_", "-")

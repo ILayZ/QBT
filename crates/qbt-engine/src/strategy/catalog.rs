@@ -7,6 +7,7 @@ pub const DEFAULT_DCA_INTERVAL: u32 = 24;
 pub const DEFAULT_DCA_AMOUNT: f64 = 100.0;
 pub const DEFAULT_DIP_LOOKBACK: usize = 168;
 pub const DEFAULT_DIP_PERCENT: f64 = 5.0;
+pub const USER_RULE_ID: &str = "UserRule";
 pub const COMPARISON_ID: &str = "all";
 
 pub(super) const DEFAULT_ENTRY_AMOUNT: f64 = 100.0;
@@ -166,6 +167,7 @@ pub fn strategy_catalog() -> Value {
         "version": 1,
         "default_strategy": DEFAULT_STRATEGY,
         "comparison_id": COMPARISON_ID,
+        "user_rule_id": USER_RULE_ID,
         "strategies": STRATEGIES,
         "parameters": [
             {
