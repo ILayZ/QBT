@@ -189,5 +189,48 @@ else
   bad "manifest replay and dataset mismatch detection"
 fi
 
+# A rising market never triggers DipDCA. Replacing it with an unsupported
+# Custom rule must fail even with matching executable and dataset hashes.
+no_orders_dir=$(mktemp -d "$OUT_DIR/replay/no-orders.XXXXXX")
+if "$BIN" run --input "$OUT_DIR/reference.csv" --strategy DipDCA --dip-lookback 2 \
+    --capital 1000 --manifest-only --save-manifest "$no_orders_dir/valid.json" &&
+    "$BIN" replay --input "$OUT_DIR/reference.csv" --manifest "$no_orders_dir/valid.json" \
+        --ledger "$no_orders_dir/valid.csv" --output "$no_orders_dir/valid.html" &&
+    [[ $(wc -l < "$no_orders_dir/valid.csv") -eq 1 ]] &&
+    grep -Fq 'Final Value</b></td><td>$1000.00</td>' "$no_orders_dir/valid.html"; then
+  ok "supported strategy with no orders replays successfully"
+else
+  bad "supported strategy with no orders replays successfully"
+fi
+
+if python3 - "$no_orders_dir" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+manifest = json.loads((directory / "valid.json").read_text())
+manifest["spec"]["strategies"] = [
+    {"Custom": {"name": "CloseAboveOpen", "config": {"buy_when": "close > open", "amount": 100}}}
+]
+(directory / "custom.json").write_text(json.dumps(manifest))
+PYTHON
+then
+  if ! "$BIN" replay --input "$OUT_DIR/reference.csv" --manifest "$no_orders_dir/custom.json" \
+      --ledger "$no_orders_dir/custom.csv" --output "$no_orders_dir/custom.html" \
+      --summary "$no_orders_dir/custom-summary.json" --equity "$no_orders_dir/custom-equity.json" \
+      >"$no_orders_dir/custom.stdout" 2>"$no_orders_dir/custom.stderr" &&
+      grep -Fq 'Unsupported Custom strategy "CloseAboveOpen"' "$no_orders_dir/custom.stderr" &&
+      grep -Fq 'qbt strategies' "$no_orders_dir/custom.stderr" &&
+      [[ ! -e "$no_orders_dir/custom.csv" && ! -e "$no_orders_dir/custom.html" &&
+         ! -e "$no_orders_dir/custom-summary.json" && ! -e "$no_orders_dir/custom-equity.json" ]]; then
+    ok "unsupported Custom strategy is rejected before writing replay artifacts"
+  else
+    bad "unsupported Custom strategy is rejected before writing replay artifacts"
+  fi
+else
+  bad "create unsupported Custom replay fixture"
+fi
+
 echo "== RESULT: $pass passed, $fail failed =="
 [[ "$fail" -eq 0 ]] && exit 0 || exit 1
