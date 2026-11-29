@@ -282,6 +282,8 @@ def verify_shared(base, owner, other, second, legacy, *, browser):
         foreign_run = "/v1/runs/" + foreign["id"]
         client(foreign_run, project=project, status=404)
         client(foreign_run + "/repeat", project=project, method="POST", status=404)
+        client("/v1/runs", project=project, method="POST", status=404,
+               payload={**payload, "origin_run_id": foreign["id"]})
         client(foreign_run + "/cancel", project=project, method="POST", status=404)
         for name in ARTIFACTS:
             client(foreign_run + "/artifacts/" + name, project=project, status=404)

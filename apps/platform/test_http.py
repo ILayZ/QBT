@@ -87,6 +87,12 @@ def verify_idempotency():
     submit({"dataset": dataset, "options": {"capital": 11000}}, key, 409)
     submit({"dataset": other_dataset}, key, 409)
     submit({"dataset": "0" * 64}, key, 409)
+    copy = {**payload, "origin_run_id": run_id}
+    submit(copy, key, 409)
+    copy_key = uuid4().hex
+    copy_id = submit(copy, copy_key)["id"]
+    assert submit(copy, copy_key)["id"] == copy_id != run_id
+    submit(payload, copy_key, 409)
     with connect() as db:
         rows = db.execute("SELECT id, attempts FROM qbt_runs WHERE idempotency_key = %s", (key,)).fetchall()
     assert len(rows) == 1 and str(rows[0]["id"]) == run_id and rows[0]["attempts"] == 1, rows

@@ -12,7 +12,6 @@
 <div class="layout">
 <form id="run-form">
 <h2>New run</h2>
-<p id="copy-note" aria-live="polite"></p>
 <fieldset id="run-inputs">
 <label for="dataset">Saved dataset</label>
 <select id="dataset" aria-describedby="dataset-note"><option value="">Choose a saved dataset</option></select>
@@ -33,8 +32,9 @@
 <label>Test length <input id="test-months" type="number" min="1" step="1" required value="1"></label>
 <label>Window step <input id="step-months" type="number" min="1" step="1" required value="1"></label>
 </fieldset>
+<p id="copy-note" aria-live="polite"></p>
 <label for="strategy">Strategy</label>
-<select id="strategy" name="strategy" required><option value="">Loading…</option></select>
+<select id="strategy" name="strategy" aria-describedby="copy-note" required><option value="">Loading…</option></select>
 <div class="fields">
 <label>Initial capital <input name="capital" type="number" step="any" min="0" required></label>
 <div id="strategy-primary"></div>
@@ -53,7 +53,7 @@
 <p role="alert" id="error"></p>
 </form>
 <section aria-labelledby="result-title">
-<h2 id="result-title">Run results</h2>
+<h2 id="result-title" tabindex="-1">Run results</h2>
 <p id="state" role="status">Waiting for a run</p>
 <div id="run-progress" hidden>
 <p id="progress-stage" aria-live="polite"></p>
@@ -63,6 +63,7 @@
 <p id="error-class"></p>
 </div>
 <dl id="metadata"></dl>
+<p id="run-origin"></p>
 <p id="diagnostic"></p>
 <div class="run-actions">
 <button type="button" id="cancel-run" hidden>Cancel run</button>
@@ -73,6 +74,12 @@
 <p id="cancel-error" role="alert"></p>
 <button id="retry" hidden>Refresh status</button>
 <nav id="artifacts" aria-label="Result downloads"></nav>
+<div class="effective-settings" id="run-settings" role="region" aria-labelledby="run-settings-title" hidden>
+<h3 id="run-settings-title">Effective settings</h3>
+<p>Saved options from a run without a resolved manifest.</p>
+<dl></dl>
+<details><summary>Strategy parameters</summary><div></div></details>
+</div>
 </section>
 </div>
 <section class="comparison" id="windows-result" aria-labelledby="windows-title" hidden>

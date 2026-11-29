@@ -40,7 +40,13 @@ a{color:var(--accent)}nav a{display:block;border-top:1px solid var(--line);paddi
 .order-pagination button:disabled { cursor: default; }
 .run-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 #run-action-error { color: #953426; overflow-wrap: anywhere; }
-#copy-note { overflow-wrap: anywhere; }
+#copy-note { background: #eef4f2; border-radius: 5px; padding: .65rem .75rem; overflow-wrap: anywhere; }
+.effective-settings { background: #eef4f2; padding: .85rem 1rem; margin-top: 1rem; border-radius: 5px; }
+.effective-settings h3 { margin: 0; font-size: 1.1rem; }
+.effective-settings h4 { margin: .85rem 0 0; }
+.effective-settings dl { display: grid; grid-template-columns: 1fr auto; gap: .35rem 1rem; margin: .7rem 0; }
+.effective-settings dd { margin: 0; text-align: right; }
+.effective-settings details { margin: .75rem 0 0; padding: .65rem 0 0; border-bottom: 0; }
 #submission-progress:empty { display: block; margin: 0; }
 
 #run-progress { border-block: 1px solid var(--line); padding: .6rem 0; }

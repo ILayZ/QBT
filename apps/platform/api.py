@@ -50,6 +50,12 @@ STRATEGY_ALIASES = {
     for name in (strategy["id"], *strategy["aliases"])
 }
 STRATEGY_ALIASES[COMPARISON_ID.lower()] = COMPARISON_ID
+STRATEGY_ENTRY_DEFAULTS = {
+    strategy["id"]: parameter["default"]
+    for strategy in STRATEGY_CATALOG["strategies"]
+    for parameter in strategy["fixed_parameters"]
+    if parameter["id"] == "default_entry_amount"
+}
 
 
 class ExecutionOptions(BaseModel):
@@ -107,6 +113,7 @@ class Submission(BaseModel):
     dataset: DatasetID
     options: Options = Field(default_factory=Options)
     windows: Windows | None = None
+    origin_run_id: UUID | None = None
 
 
 @asynccontextmanager
@@ -309,13 +316,20 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
             # Serialize submissions for this key before resolving defaults or reading input bytes.
             db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
             existing = db.execute("""
-                SELECT id, state, dataset = %s AND (request_options = %s OR options = %s) AS matches
+                SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
+                       AND origin_run_id IS NOT DISTINCT FROM %s AS matches
                 FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
-            """, (submission.dataset, explicit, Jsonb(options), project_id, key)).fetchone()
+            """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
             if existing:
                 if not existing["matches"]:
                     raise HTTPException(409, "Idempotency-Key already used for a different run request")
                 return {"id": existing["id"], "state": existing["state"]}
+
+        if submission.origin_run_id is not None and db.execute(
+            "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
+            (project_id, submission.origin_run_id),
+        ).fetchone() is None:
+            raise HTTPException(404, "Unknown origin run")
 
         dataset = db.execute(f"""
             SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
@@ -326,9 +340,10 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         snapshot = freeze_run(dataset, options)
         row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
-                                  resolved_spec, request_options)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
-        """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit)).fetchone()
+                                  resolved_spec, request_options, origin_run_id, origin_kind)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
+        """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit,
+              submission.origin_run_id, "copy" if submission.origin_run_id is not None else None)).fetchone()
     return {"id": row["id"], "state": row["state"]}
 
 
@@ -345,8 +360,9 @@ def repeat(run_id: UUID, project_id: ProjectID):
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
         return db.execute("""
-            INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec)
-            SELECT %s, project_id, dataset, options, build, resolved_spec FROM qbt_runs WHERE project_id = %s AND id = %s
+            INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec, origin_run_id, origin_kind)
+            SELECT %s, project_id, dataset, options, build, resolved_spec, id, 'repeat'
+            FROM qbt_runs WHERE project_id = %s AND id = %s
             RETURNING id, state
         """, (uuid4(), project_id, run_id)).fetchone()
 
@@ -365,7 +381,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
             SELECT id, created_at, state, options->>'strategy' AS strategy, options->'windows' AS windows,
-                   options->'capital' AS capital, options->'daily_limit' AS daily_limit
+                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()
@@ -376,7 +392,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
 def status(run_id: UUID, project_id: ProjectID, request: Request):
     with connect() as db:
         row = db.execute("""
-            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec,
+            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec, r.origin_run_id, r.origin_kind,
                    r.attempts AS attempt, r.error_class, r.run_progress,
                    r.state = 'running' AND r.expires_at <= statement_timestamp() AS lease_expired,
                    EXTRACT(EPOCH FROM (COALESCE(r.first_started_at,
@@ -395,6 +411,8 @@ def status(run_id: UUID, project_id: ProjectID, request: Request):
         links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
     if row["resolved_spec"] is not None:
         row["resolved_spec"]["manifest"] = json.loads(row["resolved_spec"]["manifest"])
+        if row["build"] == app.state.build:
+            row["strategy_entry_defaults"] = STRATEGY_ENTRY_DEFAULTS
     snapshot = row.pop("run_progress")
     lease_expired = row.pop("lease_expired")
     state = row["state"]
