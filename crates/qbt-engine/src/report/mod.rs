@@ -1,6 +1,7 @@
 pub mod json;
 
 use crate::backtest::BacktestResult;
+use crate::metrics::{format_profit_factor, format_ratio, format_win_rate};
 use anyhow::Result;
 use std::path::Path;
 
@@ -34,12 +35,16 @@ impl HtmlReport {
                 ("Final Value", &format!("${:.2}", r.final_value)),
                 ("Total Return", &format!("{:.2}%", r.total_return * 100.0)),
                 ("CAGR", &format!("{:.2}%", r.cagr * 100.0)),
-                ("Sharpe Ratio", &format!("{:.2}", r.sharpe_ratio)),
-                ("Sortino Ratio", &format!("{:.2}", r.sortino_ratio)),
+                ("Sharpe Ratio", &format_ratio(r.sharpe_ratio)),
+                ("Sortino Ratio", &format_ratio(r.sortino_ratio)),
+                ("Calmar Ratio", &format_ratio(r.calmar_ratio)),
                 ("Max Drawdown", &format!("{:.2}%", r.max_drawdown * 100.0)),
                 ("Ulcer Index", &format!("{:.2}", r.ulcer_index)),
-                ("Win Rate", &format!("{:.1}%", r.win_rate * 100.0)),
-                ("Profit Factor", &format!("{:.2}", r.profit_factor)),
+                ("Win Rate", &format_win_rate(r.win_rate, r.num_trades)),
+                (
+                    "Profit Factor",
+                    &format_profit_factor(r.profit_factor, r.num_trades),
+                ),
                 ("Trades", &r.num_trades.to_string()),
             ]
             .iter()
@@ -160,6 +165,7 @@ fn comparison_section(results: &[BacktestResult]) -> Result<String> {
 mod tests {
     use super::*;
     use crate::backtest::{BacktestResult, Trade};
+    use crate::metrics::ProfitFactor;
 
     #[test]
     fn test_generate_report() {
@@ -174,12 +180,13 @@ mod tests {
             final_value: 12000.0,
             total_return: 0.2,
             cagr: 0.15,
-            sharpe_ratio: 1.5,
-            sortino_ratio: 2.0,
+            sharpe_ratio: Some(1.5),
+            sortino_ratio: Some(2.0),
+            calmar_ratio: Some(3.0),
             max_drawdown: 0.05,
             ulcer_index: 1.0,
-            win_rate: 0.6,
-            profit_factor: 1.8,
+            win_rate: Some(0.6),
+            profit_factor: Some(ProfitFactor::Finite(1.8)),
             num_trades: 10,
             equity_curve: vec![10000.0, 10500.0, 11000.0, 12000.0],
             trade_log: vec![Trade {

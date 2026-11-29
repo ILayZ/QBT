@@ -1,5 +1,5 @@
 use crate::data::PriceSeries;
-use crate::metrics::PerformanceMetrics;
+use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
 use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{Signal, Strategy};
 use anyhow::Result;
@@ -33,12 +33,13 @@ pub struct BacktestResult {
     pub below_minimum_buys: usize,
     pub total_return: f64, // percentage
     pub cagr: f64,         // annualized
-    pub sharpe_ratio: f64,
-    pub sortino_ratio: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub sortino_ratio: Option<f64>,
+    pub calmar_ratio: Option<f64>,
     pub max_drawdown: f64,
     pub ulcer_index: f64,
-    pub win_rate: f64,      // % of profitable trades
-    pub profit_factor: f64, // gross profit / gross loss
+    pub win_rate: Option<f64>, // fraction of profitable closed trades
+    pub profit_factor: Option<ProfitFactor>,
     pub num_trades: usize,
     pub equity_curve: Vec<f64>,
     pub trade_log: Vec<Trade>,
@@ -107,7 +108,8 @@ pub struct WalkForwardResult {
     pub out_of_sample_results: Vec<BacktestResult>,
     /// Arithmetic mean of independent window returns (legacy field name).
     pub total_oos_return: f64,
-    pub avg_oos_sharpe: f64,
+    /// Arithmetic mean over windows with a defined Sharpe ratio.
+    pub avg_oos_sharpe: Option<f64>,
     pub consistency: f64, // % of OOS periods with positive return
 }
 
@@ -554,8 +556,11 @@ impl Backtester {
 
         let total_oos_return: f64 =
             oos_results.iter().map(|r| r.total_return).sum::<f64>() / oos_results.len() as f64;
-        let avg_oos_sharpe: f64 =
-            oos_results.iter().map(|r| r.sharpe_ratio).sum::<f64>() / oos_results.len() as f64;
+        let (sharpe_sum, sharpe_count) = oos_results
+            .iter()
+            .filter_map(|r| r.sharpe_ratio)
+            .fold((0.0, 0), |(sum, count), ratio| (sum + ratio, count + 1));
+        let avg_oos_sharpe = finite_ratio(sharpe_sum, sharpe_count as f64);
         let consistency = oos_results.iter().filter(|r| r.total_return > 0.0).count() as f64
             / oos_results.len() as f64;
 
@@ -596,6 +601,7 @@ fn calculate_metrics(equity: &[f64], trades: &[Trade], risk_free_rate: f64) -> B
         cagr: metrics.cagr,
         sharpe_ratio: metrics.sharpe_ratio,
         sortino_ratio: metrics.sortino_ratio,
+        calmar_ratio: metrics.calmar_ratio,
         max_drawdown: metrics.max_drawdown,
         ulcer_index: metrics.ulcer_index,
         win_rate: metrics.win_rate,
@@ -629,6 +635,177 @@ mod tests {
             symbol: "TEST".into(),
             bars,
         }
+    }
+
+    #[test]
+    fn reports_distinguish_undefined_ratios_and_realized_results() -> Result<()> {
+        use crate::report::{HtmlReport, json::summary};
+        use serde_json::{Value, json};
+
+        let bt = Backtester::new(BacktestConfig {
+            initial_capital: 1000.0,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            risk_free_rate: 0.03,
+        });
+        let cash = Strategy::Custom {
+            name: "Cash".into(),
+            config: Value::Null,
+        };
+        let dca = Strategy::DCA {
+            interval_hours: 24,
+            amount: 100.0,
+        };
+        let momentum = Strategy::MomentumSMA {
+            lookback: 2,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let run = |prices, strategy| {
+            let mut orders = Vec::new();
+            let result = bt.run_with_budget(
+                &make_series(prices),
+                strategy,
+                &BuyBudget::default(),
+                |order| {
+                    orders.push(order);
+                    Ok(())
+                },
+            )?;
+            Ok::<_, anyhow::Error>((result, orders))
+        };
+
+        let (idle, idle_orders) = run(vec![100.0, 110.0, 120.0, 130.0], &cash)?;
+        assert!(idle_orders.is_empty());
+        assert_eq!(idle.initial_capital, 1000.0);
+        assert_eq!(idle.equity_curve, vec![1000.0; 4]);
+        assert_eq!(idle.final_value, 1000.0);
+        assert_eq!(idle.total_return, 0.0);
+        assert_eq!(idle.max_drawdown, 0.0);
+        assert_eq!(idle.num_trades, 0);
+        assert_eq!(idle.sharpe_ratio, None);
+        assert_eq!(idle.sortino_ratio, None);
+        assert_eq!(idle.calmar_ratio, None);
+
+        let (open, buys) = run(vec![100.0, 110.0, 120.0, 130.0], &dca)?;
+        assert_eq!(buys.len(), 1);
+        assert_eq!(
+            (buys[0].side, buys[0].price, buys[0].cash),
+            ("buy", 110.0, 900.0)
+        );
+        assert_eq!(buys[0].quantity, 100.0 / 110.0);
+        let expected_equity = 900.0 + 130.0 * (100.0 / 110.0);
+        assert!((open.final_value - expected_equity).abs() < 1e-10);
+        assert!((open.total_return - (expected_equity / 1000.0 - 1.0)).abs() < 1e-10);
+        assert_eq!(open.max_drawdown, 0.0);
+        assert_eq!(open.num_trades, 0);
+        assert!(open.sharpe_ratio.unwrap().is_finite());
+        assert_eq!(open.sortino_ratio, None);
+        assert_eq!(open.calmar_ratio, None);
+
+        // A rise above the SMA signals a buy at 100. The next close signals a
+        // sale at the following open, which is 90 in the loss and 105 in the win.
+        let (loss, loss_orders) = run(vec![100.0, 110.0, 100.0, 90.0], &momentum)?;
+        assert_eq!(loss_orders.len(), 2);
+        assert_eq!((loss_orders[1].side, loss_orders[1].cash), ("sell", 990.0));
+        assert_eq!(loss.equity_curve, vec![1000.0, 1000.0, 1000.0, 990.0]);
+        assert_eq!(loss.final_value, 990.0);
+        assert!((loss.total_return + 0.01).abs() < 1e-10);
+        assert_eq!(loss.max_drawdown, 0.01);
+        assert_eq!(loss.trade_log[0].pnl, Some(-10.0));
+        assert_eq!(loss.num_trades, 1);
+        let expected_excess_return = -0.01 / 3.0 * 8760.0 - 0.03;
+        let expected_risk_ratio = expected_excess_return / (0.01 * 2920_f64.sqrt());
+        assert!((loss.sharpe_ratio.unwrap() - expected_risk_ratio).abs() < 1e-10);
+        assert!((loss.sortino_ratio.unwrap() - expected_risk_ratio).abs() < 1e-10);
+        assert!((loss.calmar_ratio.unwrap() - (0.99_f64.powf(2920.0) - 1.0) / 0.01).abs() < 1e-10);
+
+        let (win, win_orders) = run(vec![100.0, 110.0, 100.0, 105.0], &momentum)?;
+        assert_eq!(win_orders.len(), 2);
+        assert_eq!((win_orders[1].side, win_orders[1].cash), ("sell", 1005.0));
+        assert_eq!(win.equity_curve, vec![1000.0, 1000.0, 1000.0, 1005.0]);
+        assert_eq!(win.final_value, 1005.0);
+        assert!((win.total_return - 0.005).abs() < 1e-10);
+        assert_eq!(win.max_drawdown, 0.0);
+        assert_eq!(win.trade_log[0].pnl, Some(5.0));
+        assert_eq!(win.num_trades, 1);
+        assert!(win.sharpe_ratio.unwrap().is_finite());
+        assert_eq!(win.sortino_ratio, None);
+        assert_eq!(win.calmar_ratio, None);
+
+        let base_path = std::env::temp_dir().join(format!("qbt-ratios-{}", std::process::id()));
+        let html_path = base_path.with_extension("html");
+        let json_path = base_path.with_extension("json");
+        for (result, rate, factor, html_win_rate, html_factor) in [
+            (
+                &idle,
+                None,
+                None,
+                "N/A (no closed trades)",
+                "N/A (no closed trades)",
+            ),
+            (
+                &open,
+                None,
+                None,
+                "N/A (no closed trades)",
+                "N/A (no closed trades)",
+            ),
+            (
+                &loss,
+                Some(0.0),
+                Some(ProfitFactor::Finite(0.0)),
+                "0.0%",
+                "0.00",
+            ),
+            (
+                &win,
+                Some(1.0),
+                Some(ProfitFactor::Infinite),
+                "100.0%",
+                "∞ (no realized losses)",
+            ),
+        ] {
+            assert_eq!(result.win_rate, rate);
+            assert_eq!(result.profit_factor, factor);
+            let reported = std::slice::from_ref(result);
+            HtmlReport::generate(reported, &html_path)?;
+            let html = std::fs::read_to_string(&html_path)?;
+            for (label, expected) in [("Win Rate", html_win_rate), ("Profit Factor", html_factor)] {
+                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
+            }
+            for (label, ratio) in [
+                ("Sharpe Ratio", result.sharpe_ratio),
+                ("Sortino Ratio", result.sortino_ratio),
+                ("Calmar Ratio", result.calmar_ratio),
+            ] {
+                let expected = ratio.map_or_else(|| "N/A".into(), |value| format!("{value:.2}"));
+                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
+            }
+
+            summary(&json_path, reported)?;
+            let data: Value = serde_json::from_slice(&std::fs::read(&json_path)?)?;
+            let portfolio = &data["portfolios"][0];
+            assert_eq!(portfolio.get("win_rate"), Some(&json!(rate)));
+            let expected_factor = match factor {
+                None => Value::Null,
+                Some(ProfitFactor::Finite(value)) => json!(value),
+                Some(ProfitFactor::Infinite) => json!("infinite"),
+            };
+            assert_eq!(portfolio.get("profit_factor"), Some(&expected_factor));
+            for (field, expected) in [
+                ("sharpe_ratio", result.sharpe_ratio),
+                ("sortino_ratio", result.sortino_ratio),
+                ("calmar_ratio", result.calmar_ratio),
+            ] {
+                assert_eq!(portfolio.get(field), Some(&json!(expected)));
+            }
+            let reloaded: BacktestResult = serde_json::from_value(serde_json::to_value(result)?)?;
+            assert_eq!(reloaded.profit_factor, factor);
+        }
+        std::fs::remove_file(html_path)?;
+        std::fs::remove_file(json_path)?;
+        Ok(())
     }
 
     #[test]

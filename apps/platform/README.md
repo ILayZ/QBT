@@ -183,3 +183,8 @@ Then stop the worker with `docker compose stop worker`, take a backup, and run t
 New single and comparison runs publish `summary.json` and `equity.json` alongside the HTML, ledger and manifest. Discover available artifacts through `GET /v1/runs/{id}`. Earlier runs retain their original downloads. For a local run or replay, pass `--summary summary.json --equity equity.json`.
 
 Both JSON documents carry `version: 1`. The summary includes `symbol` and `quote_currency` when supplied with the dataset. The replay manifest records these values so replay reproduces the summary. Summary returns, drawdowns and weights are fractions. Equity, DCA differences and reserves use the input's quote currency. Completed trades count closed trades, while the ledger includes buys and skipped orders. DCA differences are null when DCA is absent. Reserve fields apply to DipDCA. Equity contains one ordered UTC bar timestamp array and one equally long array of close valuations per portfolio, including benchmarks. Values retain engine precision.
+
+Portfolio and walk-forward summaries include `sharpe_ratio`, `sortino_ratio`,
+`calmar_ratio`, `win_rate`, and `profit_factor`. Win rate is a fraction. Undefined
+ratios are `null`. The profit factor is `"infinite"` when there are realized gains
+and zero realized losses. See the [performance ratio definitions](../../README.md#performance-ratios).

@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 pub struct PerformanceMetrics {
     pub total_return: f64,
     pub cagr: f64,
-    pub sharpe_ratio: f64,
-    pub sortino_ratio: f64,
-    pub calmar_ratio: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub sortino_ratio: Option<f64>,
+    pub calmar_ratio: Option<f64>,
     pub max_drawdown: f64,
     pub ulcer_index: f64,
     pub volatility: f64, // annualized
     pub downside_risk: f64,
-    pub win_rate: f64,
-    pub profit_factor: f64,
+    pub win_rate: Option<f64>,
+    pub profit_factor: Option<ProfitFactor>,
     pub num_trades: usize,
     pub avg_trade_pnl: f64,
     pub avg_win: f64,
@@ -21,6 +21,16 @@ pub struct PerformanceMetrics {
     pub best_trade: f64,
     pub worst_trade: f64,
     pub exposure: f64, // % of time in market
+}
+
+/// A profit factor needs realized losses to have a finite value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ProfitFactor {
+    /// There are realized gains and zero realized losses.
+    #[serde(rename = "infinite")]
+    Infinite,
+    #[serde(untagged)]
+    Finite(f64),
 }
 
 impl PerformanceMetrics {
@@ -49,12 +59,8 @@ impl PerformanceMetrics {
             / returns.len().saturating_sub(1).max(1) as f64;
         let volatility = variance.sqrt() * (bars_per_year).sqrt();
 
-        // Sharpe
-        let sharpe_ratio = if volatility > 0.0 {
-            (mean_ret * bars_per_year - risk_free_rate) / volatility
-        } else {
-            0.0
-        };
+        let annual_excess_return = mean_ret * bars_per_year - risk_free_rate;
+        let sharpe_ratio = finite_ratio(annual_excess_return, volatility);
 
         // Downside risk
         let downside_dev: Vec<f64> = returns
@@ -68,12 +74,7 @@ impl PerformanceMetrics {
         };
         let downside_risk = downside_var.sqrt() * (bars_per_year).sqrt();
 
-        // Sortino
-        let sortino_ratio = if downside_risk > 0.0 {
-            (mean_ret * bars_per_year - risk_free_rate) / downside_risk
-        } else {
-            f64::INFINITY
-        };
+        let sortino_ratio = finite_ratio(annual_excess_return, downside_risk);
 
         // Max drawdown
         let mut peak = equity.first().copied().unwrap_or(0.0);
@@ -88,12 +89,7 @@ impl PerformanceMetrics {
             }
         }
 
-        // Calmar
-        let calmar_ratio = if max_dd > 0.0 {
-            cagr / max_dd
-        } else {
-            f64::INFINITY
-        };
+        let calmar_ratio = finite_ratio(cagr, max_dd);
 
         // Ulcer index
         let dd_values: Vec<f64> = {
@@ -115,17 +111,13 @@ impl PerformanceMetrics {
         // Trade stats
         let wins: Vec<f64> = trade_pnls.iter().filter(|p| **p > 0.0).copied().collect();
         let losses: Vec<f64> = trade_pnls.iter().filter(|p| **p < 0.0).copied().collect();
-        let win_rate = if !trade_pnls.is_empty() {
-            wins.len() as f64 / trade_pnls.len() as f64
-        } else {
-            0.0
-        };
-        let gross_profit: f64 = wins.iter().sum();
+        let win_rate = finite_ratio(wins.len() as f64, trade_pnls.len() as f64);
+        let gross_profit = wins.iter().fold(0.0, |sum, pnl| sum + pnl);
         let gross_loss: f64 = losses.iter().map(|p| -p).sum();
-        let profit_factor = if gross_loss > 0.0 {
-            gross_profit / gross_loss
+        let profit_factor = if gross_loss == 0.0 && gross_profit > 0.0 {
+            Some(ProfitFactor::Infinite)
         } else {
-            f64::INFINITY
+            finite_ratio(gross_profit, gross_loss).map(ProfitFactor::Finite)
         };
         let avg_trade_pnl = if !trade_pnls.is_empty() {
             trade_pnls.iter().sum::<f64>() / trade_pnls.len() as f64
@@ -184,19 +176,57 @@ impl PerformanceMetrics {
     }
 }
 
+pub(crate) fn finite_ratio(numerator: f64, denominator: f64) -> Option<f64> {
+    if denominator <= 0.0 || !denominator.is_finite() {
+        return None;
+    }
+    let ratio = numerator / denominator;
+    ratio.is_finite().then_some(ratio)
+}
+
+pub(crate) fn format_ratio(ratio: Option<f64>) -> String {
+    ratio.map_or_else(|| "N/A".into(), |value| format!("{value:.2}"))
+}
+
+pub(crate) fn format_win_rate(rate: Option<f64>, num_trades: usize) -> String {
+    if num_trades == 0 {
+        return "N/A (no closed trades)".into();
+    }
+    rate.map_or_else(|| "N/A".into(), |value| format!("{:.1}%", value * 100.0))
+}
+
+pub(crate) fn format_profit_factor(factor: Option<ProfitFactor>, num_trades: usize) -> String {
+    if num_trades == 0 {
+        return "N/A (no closed trades)".into();
+    }
+    match factor {
+        Some(ProfitFactor::Infinite) => "∞ (no realized losses)".into(),
+        Some(ProfitFactor::Finite(value)) => format_ratio(Some(value)),
+        None => "N/A".into(),
+    }
+}
+
 impl std::fmt::Display for PerformanceMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         writeln!(f, "=== Performance Metrics ===")?;
         writeln!(f, "Total Return: {:.2}%", self.total_return * 100.0)?;
         writeln!(f, "CAGR: {:.2}%", self.cagr * 100.0)?;
-        writeln!(f, "Sharpe Ratio: {:.2}", self.sharpe_ratio)?;
-        writeln!(f, "Sortino Ratio: {:.2}", self.sortino_ratio)?;
-        writeln!(f, "Calmar Ratio: {:.2}", self.calmar_ratio)?;
+        writeln!(f, "Sharpe Ratio: {}", format_ratio(self.sharpe_ratio))?;
+        writeln!(f, "Sortino Ratio: {}", format_ratio(self.sortino_ratio))?;
+        writeln!(f, "Calmar Ratio: {}", format_ratio(self.calmar_ratio))?;
         writeln!(f, "Max Drawdown: {:.2}%", self.max_drawdown * 100.0)?;
         writeln!(f, "Ulcer Index: {:.2}", self.ulcer_index)?;
         writeln!(f, "Volatility: {:.2}%", self.volatility * 100.0)?;
-        writeln!(f, "Win Rate: {:.1}%", self.win_rate * 100.0)?;
-        writeln!(f, "Profit Factor: {:.2}", self.profit_factor)?;
+        writeln!(
+            f,
+            "Win Rate: {}",
+            format_win_rate(self.win_rate, self.num_trades)
+        )?;
+        writeln!(
+            f,
+            "Profit Factor: {}",
+            format_profit_factor(self.profit_factor, self.num_trades)
+        )?;
         writeln!(f, "Trades: {}", self.num_trades)?;
         writeln!(f, "Avg Trade PnL: {:.2}", self.avg_trade_pnl)?;
         writeln!(f, "Best Trade: {:.2}", self.best_trade)?;
@@ -223,6 +253,18 @@ mod tests {
         assert!(metrics.total_return > 0.0);
         assert!(metrics.max_drawdown > 0.0);
         assert!(metrics.num_trades == 3);
-        assert!(metrics.win_rate > 0.0 && metrics.win_rate < 1.0);
+        assert_eq!(metrics.win_rate, Some(2.0 / 3.0));
+        assert_eq!(metrics.profit_factor, Some(ProfitFactor::Finite(6.0)));
+    }
+
+    #[test]
+    fn a_break_even_closed_trade_has_zero_win_rate_and_an_undefined_profit_factor() {
+        let metrics =
+            PerformanceMetrics::calculate(&[100.0, 100.0], &[0.0], 0.03, 8760.0, &[], &[0.0]);
+
+        assert_eq!(metrics.num_trades, 1);
+        assert_eq!(metrics.win_rate, Some(0.0));
+        assert_eq!(metrics.profit_factor, None);
+        assert_eq!(metrics.volatility, 0.0);
     }
 }
