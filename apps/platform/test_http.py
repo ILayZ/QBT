@@ -6,8 +6,10 @@ import os
 import subprocess
 import tempfile
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from math import isclose
 from pathlib import Path
 from threading import Barrier
 from urllib.error import HTTPError
@@ -133,37 +135,77 @@ def verify_frozen_defaults(dataset):
 
 def verify_windows(dataset):
     config = {"train_months": 1, "test_months": 2, "step_months": 1}
+    verify_window_parity(dataset, config, {"strategy": "MomentumSMA"}, ["--strategy", "MomentumSMA"], 4)
+
+    options = {"strategy": "DCA", "dca_interval": 1, "order_amount": 10, "capital": 1800,
+               "daily_limit": 10, "min_notional": 1, "limit_includes_fees": True,
+               "fee": 0.01, "slippage": 0.002, "risk_free": 0.02}
+    flags = ["--strategy", "DCA", "--dca-interval", "1", "--order-amount", "10", "--capital", "1800",
+             "--daily-limit", "10", "--min-notional", "1", "--limit-includes-fees",
+             "--fee", "0.01", "--slippage", "0.002", "--risk-free", "0.02"]
+    verify_window_parity(dataset, {**config, "test_months": 1}, options, flags, 5)
+
+    for change in ({"step_months": 0}, {"train_months": 6}, {"test_months": -1}):
+        payload = {"dataset": dataset, "windows": {**config, **change}}
+        request("/v1/runs", json.dumps(payload).encode(), expected_status=422)
+
+
+def verify_window_parity(dataset, config, options, flags, count):
     source = Path("data/sample_btc_1h.csv")
-    status = run(dataset, "succeeded", {"strategy": "MomentumSMA"}, windows=config)
-    assert status["resolved_spec"]["manifest"]["windows"] == config
+    status = run(dataset, "succeeded", options, windows=config)
+    manifest = status["resolved_spec"]["manifest"]
+    assert manifest["windows"] == config
     assert set(status["artifacts"]) == {"manifest.json", "summary.json", "report.html"}
     summary_bytes = request(status["artifacts"]["summary.json"])
     summary = json.loads(summary_bytes)
     windows = summary["windows"]
-    assert summary["config"] == config and len(windows) == 4
-    assert summary["mean_return"] == sum(w["total_return"] for w in windows) / len(windows)
+    assert summary["config"] == config and len(windows) == count
+    assert summary["spec"] == manifest["spec"]
+    assert isclose(summary["mean_return"], sum(w["total_return"] for w in windows) / len(windows), abs_tol=1e-12)
+    if options.get("daily_limit") is not None:
+        assert summary["spec"]["strategies"] == [{"DCA": {"interval_hours": 1, "amount": 10}}]
+        assert summary["spec"]["config"] == {"initial_capital": 1800, "trading_fee": 0.01,
+                                             "slippage": 0.002, "risk_free_rate": 0.02}
+        assert summary["spec"]["budget"] == {"daily_limit": 10, "min_notional": 1,
+                                             "include_fees": True, "entry_amount": 10}
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         output = ["--output", str(tmp / "report.html"), "--summary", str(tmp / "summary.json")]
-        subprocess.run([BINARY, "walk-forward", "--input", str(source), "--strategy", "MomentumSMA",
-                        "--train", "1", "--test", "2", "--step", "1", *output], check=True)
+        subprocess.run([BINARY, "walk-forward", "--input", str(source), *flags,
+                        "--train", str(config["train_months"]), "--test", str(config["test_months"]),
+                        "--step", str(config["step_months"]), *output], check=True)
         assert (tmp / "summary.json").read_bytes() == summary_bytes
         assert (tmp / "report.html").read_bytes() == request(status["artifacts"]["report.html"])
         lines = source.read_text().splitlines()
         for i, window in enumerate(windows):
-            start = (i + 1) * 720
-            bars = lines[start + 1:start + 1 + 1440]
+            start = (config["train_months"] + i * config["step_months"]) * 720
+            bars = lines[start + 1:start + 1 + config["test_months"] * 720]
             assert window["bounds"]["test_start"] == bars[0].split(",")[0]
             assert window["bounds"]["test_last"] == bars[-1].split(",")[0]
             sliced = tmp / "slice.csv"
             sliced.write_text("\n".join([lines[0], *bars]) + "\n")
-            subprocess.run([BINARY, "run", "--input", str(sliced), "--strategy", "MomentumSMA", *output], check=True)
+            ledger = tmp / "orders.csv"
+            subprocess.run([BINARY, "run", "--input", str(sliced), *flags, *output,
+                            "--ledger", str(ledger)], check=True)
             reference = json.loads((tmp / "summary.json").read_bytes())["portfolios"][0]
             for field in ("initial_capital", "final_equity", "total_return", "max_drawdown", "completed_trades"):
                 assert window[field] == reference[field], (i, field)
-    for change in ({"step_months": 0}, {"train_months": 6}, {"test_months": -1}):
-        payload = {"dataset": dataset, "windows": {**config, **change}}
-        request("/v1/runs", json.dumps(payload).encode(), expected_status=422)
+            if options.get("daily_limit") is not None:
+                assert window["initial_capital"] == 1800
+                verify_daily_cap(ledger, config["test_months"] * 30)
+
+
+def verify_daily_cap(ledger, days):
+    spending = defaultdict(float)
+    with ledger.open() as stream:
+        orders = list(csv.DictReader(stream))
+    assert any(order["status"] == "daily_limit" for order in orders)
+    for order in orders:
+        if order["side"] == "buy" and order["status"] == "filled":
+            day = datetime.fromisoformat(order["execution_time"]).date()
+            spending[day] += float(order["price"]) * float(order["quantity"]) + float(order["fee"])
+    assert len(spending) == days
+    assert all(isclose(value, 10, abs_tol=1e-12) for value in spending.values())
 
 
 def upload(content, content_type="text/csv", *, query="", expected=201):

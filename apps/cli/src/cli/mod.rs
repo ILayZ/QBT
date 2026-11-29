@@ -1,6 +1,7 @@
 use anyhow::Result;
 use argh::FromArgs;
-use qbt_engine::backtest::{Backtester, WalkForwardConfig, WalkForwardResult};
+use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
+use qbt_engine::data::PriceSeries;
 use qbt_engine::report::json::DatasetMetadata;
 use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy};
 use qbt_engine::strategy::catalog::{
@@ -74,7 +75,7 @@ pub struct RunArgs {
     /// DCA amount
     #[argh(option, default = "DEFAULT_DCA_AMOUNT")]
     pub dca_amount: f64,
-    /// order amount, or daily reserve allocation for DipDCA; VolAdjustedDCA uses 1/24 per hour
+    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA uses 1/24 per hour
     #[argh(option)]
     pub order_amount: Option<f64>,
     /// maximum buy notional per strategy per UTC execution day
@@ -96,16 +97,16 @@ pub struct RunArgs {
     #[argh(option)]
     pub equity: Option<PathBuf>,
     /// initial capital
-    #[argh(option, default = r#"10000.0"#)]
+    #[argh(option, default = "BacktestConfig::default().initial_capital")]
     pub capital: f64,
     /// trading fee
-    #[argh(option, default = r#"0.001"#)]
+    #[argh(option, default = "BacktestConfig::default().trading_fee")]
     pub fee: f64,
     /// slippage
-    #[argh(option, default = r#"0.0005"#)]
+    #[argh(option, default = "BacktestConfig::default().slippage")]
     pub slippage: f64,
     /// risk-free rate (annual)
-    #[argh(option, default = r#"0.03"#)]
+    #[argh(option, default = "BacktestConfig::default().risk_free_rate")]
     pub risk_free: f64,
 }
 
@@ -175,6 +176,36 @@ pub struct WalkForwardArgs {
     /// strategy name
     #[argh(option, default = r#""MomentumSMA".to_string()"#)]
     pub strategy: String,
+    /// DCA interval in hours
+    #[argh(option, default = "DEFAULT_DCA_INTERVAL")]
+    pub dca_interval: u32,
+    /// DCA amount
+    #[argh(option, default = "DEFAULT_DCA_AMOUNT")]
+    pub dca_amount: f64,
+    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA uses 1/24 per hour
+    #[argh(option)]
+    pub order_amount: Option<f64>,
+    /// maximum buy notional per strategy per UTC execution day
+    #[argh(option)]
+    pub daily_limit: Option<f64>,
+    /// minimum executed order value before fees (buys and sells)
+    #[argh(option)]
+    pub min_notional: Option<f64>,
+    /// count buy fees towards the daily limit
+    #[argh(switch)]
+    pub limit_includes_fees: bool,
+    /// initial capital per test window
+    #[argh(option, default = "BacktestConfig::default().initial_capital")]
+    pub capital: f64,
+    /// trading fee
+    #[argh(option, default = "BacktestConfig::default().trading_fee")]
+    pub fee: f64,
+    /// slippage
+    #[argh(option, default = "BacktestConfig::default().slippage")]
+    pub slippage: f64,
+    /// risk-free rate (annual)
+    #[argh(option, default = "BacktestConfig::default().risk_free_rate")]
+    pub risk_free: f64,
     /// history offset in 30-day months
     #[argh(option, default = r#"12"#)]
     pub train: u32,
@@ -184,7 +215,7 @@ pub struct WalkForwardArgs {
     /// step months
     #[argh(option, default = r#"6"#)]
     pub step: u32,
-    /// write per-window metrics and UTC bar boundaries as JSON
+    /// write resolved simulation settings, metrics and UTC bar boundaries as JSON
     #[argh(option)]
     pub summary: Option<PathBuf>,
     /// output path
@@ -219,43 +250,47 @@ pub struct StrategiesArgs {
     pub json: bool,
 }
 
-impl RunArgs {
-    pub fn execute(&self) -> Result<()> {
-        use qbt_engine::backtest::{BacktestConfig, BuyBudget};
-        use qbt_engine::data::PriceSeries;
+struct SimulationOptions {
+    dca_interval: u32,
+    dca_amount: f64,
+    dip_lookback: usize,
+    dip_percent: f64,
+    config: BacktestConfig,
+    budget: BuyBudget,
+}
 
+impl SimulationOptions {
+    fn resolve(self, names: &[&str], include_benchmarks: bool) -> Result<RunSpec> {
         // CF-017: Validate positive intervals and parameters at CLI boundary
         if self.dca_interval == 0 {
             anyhow::bail!("DCA interval must be positive, got 0");
         }
-        if self.capital <= 0.0 {
-            anyhow::bail!("Initial capital must be positive, got {}", self.capital);
+        let capital = self.config.initial_capital;
+        if !capital.is_finite() || capital <= 0.0 {
+            anyhow::bail!("Initial capital must be positive, got {capital}");
         }
-        if self.fee < 0.0 || self.fee >= 1.0 {
-            anyhow::bail!("Trading fee must be in [0, 1), got {}", self.fee);
+        let fee = self.config.trading_fee;
+        if !(0.0..1.0).contains(&fee) {
+            anyhow::bail!("Trading fee must be in [0, 1), got {fee}");
         }
-        if self.slippage < 0.0 || self.slippage >= 1.0 {
-            anyhow::bail!("Slippage must be in [0, 1), got {}", self.slippage);
+        let slippage = self.config.slippage;
+        if !(0.0..1.0).contains(&slippage) {
+            anyhow::bail!("Slippage must be in [0, 1), got {slippage}");
         }
+        anyhow::ensure!(
+            self.config.risk_free_rate.is_finite(),
+            "Risk-free rate must be finite"
+        );
 
-        let dataset_metadata = DatasetMetadata {
-            symbol: self.symbol.clone(),
-            quote_currency: self.quote_currency.clone(),
-        };
-        let series = PriceSeries::from_path(&self.input, series_symbol(&dataset_metadata))?;
-
-        let include_benchmarks = self.strategy.eq_ignore_ascii_case(COMPARISON_ID);
-        let names = if include_benchmarks {
-            BUILTINS.to_vec()
-        } else {
-            vec![self.strategy.as_str()]
-        };
-        let amount = self.order_amount.unwrap_or(self.dca_amount);
+        let amount = self.budget.entry_amount.unwrap_or(self.dca_amount);
         anyhow::ensure!(
             amount.is_finite() && amount > 0.0,
             "Order amount must be positive and finite"
         );
-        let vol_base = self.order_amount.map_or(self.dca_amount, |v| v / 24.0);
+        let vol_base = self
+            .budget
+            .entry_amount
+            .map_or(self.dca_amount, |v| v / 24.0);
         let strategies = names
             .iter()
             .map(|name| {
@@ -269,25 +304,49 @@ impl RunArgs {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let budget = BuyBudget {
-            daily_limit: self.daily_limit,
-            min_notional: self.min_notional,
-            include_fees: self.limit_includes_fees,
-            entry_amount: self.order_amount,
-        };
-        let config = BacktestConfig {
-            initial_capital: self.capital,
-            trading_fee: self.fee,
-            slippage: self.slippage,
-            risk_free_rate: self.risk_free,
-        };
-        let spec = RunSpec {
+        Ok(RunSpec {
             version: RunSpec::VERSION,
             strategies,
-            config,
-            budget,
+            config: self.config,
+            budget: self.budget,
             include_benchmarks,
+        })
+    }
+}
+
+impl RunArgs {
+    pub fn execute(&self) -> Result<()> {
+        let name = self.strategy.as_str();
+        let include_benchmarks = name.eq_ignore_ascii_case(COMPARISON_ID);
+        let names = if include_benchmarks {
+            BUILTINS.as_slice()
+        } else {
+            std::slice::from_ref(&name)
         };
+        let spec = SimulationOptions {
+            dca_interval: self.dca_interval,
+            dca_amount: self.dca_amount,
+            dip_lookback: self.dip_lookback,
+            dip_percent: self.dip_percent,
+            config: BacktestConfig {
+                initial_capital: self.capital,
+                trading_fee: self.fee,
+                slippage: self.slippage,
+                risk_free_rate: self.risk_free,
+            },
+            budget: BuyBudget {
+                daily_limit: self.daily_limit,
+                min_notional: self.min_notional,
+                include_fees: self.limit_includes_fees,
+                entry_amount: self.order_amount,
+            },
+        }
+        .resolve(names, include_benchmarks)?;
+        let dataset_metadata = DatasetMetadata {
+            symbol: self.symbol.clone(),
+            quote_currency: self.quote_currency.clone(),
+        };
+        let series = PriceSeries::from_path(&self.input, series_symbol(&dataset_metadata))?;
         distinct_paths(&[
             Some(&self.input),
             Some(&self.output),
@@ -323,8 +382,6 @@ impl RunArgs {
 
 impl ReplayArgs {
     pub fn execute(&self) -> Result<()> {
-        use qbt_engine::data::PriceSeries;
-
         distinct_paths(&[
             Some(&self.input),
             Some(&self.output),
@@ -343,21 +400,13 @@ impl ReplayArgs {
                 self.ledger.is_none() && self.equity.is_none(),
                 "Windowed runs support HTML and summary outputs"
             );
-            let [strategy] = manifest.spec.strategies.as_slice() else {
-                anyhow::bail!("Windowed runs require one strategy");
-            };
-            anyhow::ensure!(!manifest.spec.include_benchmarks, "Unexpected benchmarks");
-            let bt = Backtester::new(manifest.spec.config.clone());
-            let mut progress = ProgressFile::from_environment();
-            let result = bt.walk_forward_with_progress(
+            return render_windows(
+                &manifest.spec,
                 &series,
-                |_, _| strategy.clone(),
                 windows,
-                &manifest.spec.budget,
-                |event| progress.simulation(event),
-            )?;
-            progress.rendering();
-            return render_windows(&result, windows, &self.output, self.summary.as_deref());
+                &self.output,
+                self.summary.as_deref(),
+            );
         }
         render(
             &manifest.spec,
@@ -386,7 +435,7 @@ struct ReportPaths<'a> {
 
 fn render(
     spec: &RunSpec,
-    series: &qbt_engine::data::PriceSeries,
+    series: &PriceSeries,
     metadata: &DatasetMetadata,
     paths: &ReportPaths<'_>,
 ) -> Result<()> {
@@ -449,15 +498,13 @@ fn render(
 
 impl WalkForwardArgs {
     pub fn execute(&self) -> Result<()> {
-        use qbt_engine::backtest::BacktestConfig;
-        use qbt_engine::data::PriceSeries;
         distinct_paths(&[
             Some(&self.input),
             Some(&self.output),
             self.summary.as_deref(),
         ])?;
 
-        // CF-017: Validate positive intervals and window sizes at CLI boundary
+        // CF-017: Validate positive window sizes at CLI boundary
         if self.train == 0 {
             anyhow::bail!("Train months must be positive, got 0");
         }
@@ -468,18 +515,26 @@ impl WalkForwardArgs {
             anyhow::bail!("Step months must be positive, got 0");
         }
 
-        let strategy = builtin_strategy(
-            &self.strategy,
-            DEFAULT_DCA_INTERVAL,
-            DEFAULT_DCA_AMOUNT,
-            DEFAULT_DCA_AMOUNT,
-            self.dip_lookback,
-            self.dip_percent,
-        )?;
-        let strategy_factory = move |_, _| strategy.clone();
-
+        let spec = SimulationOptions {
+            dca_interval: self.dca_interval,
+            dca_amount: self.dca_amount,
+            dip_lookback: self.dip_lookback,
+            dip_percent: self.dip_percent,
+            config: BacktestConfig {
+                initial_capital: self.capital,
+                trading_fee: self.fee,
+                slippage: self.slippage,
+                risk_free_rate: self.risk_free,
+            },
+            budget: BuyBudget {
+                daily_limit: self.daily_limit,
+                min_notional: self.min_notional,
+                include_fees: self.limit_includes_fees,
+                entry_amount: self.order_amount,
+            },
+        }
+        .resolve(&[&self.strategy], false)?;
         let series = PriceSeries::from_path(&self.input, "DATA".to_string())?;
-        let bt = Backtester::new(BacktestConfig::default());
 
         let wf_config = WalkForwardConfig {
             train_months: self.train,
@@ -487,18 +542,9 @@ impl WalkForwardArgs {
             step_months: self.step,
         };
 
-        let mut progress = ProgressFile::from_environment();
-        let wf_result = bt.walk_forward_with_progress(
-            &series,
-            strategy_factory,
-            &wf_config,
-            &qbt_engine::backtest::BuyBudget::default(),
-            |event| progress.simulation(event),
-        )?;
-        progress.rendering();
-
         render_windows(
-            &wf_result,
+            &spec,
+            &series,
             &wf_config,
             &self.output,
             self.summary.as_deref(),
@@ -507,11 +553,27 @@ impl WalkForwardArgs {
 }
 
 fn render_windows(
-    result: &WalkForwardResult,
+    spec: &RunSpec,
+    series: &PriceSeries,
     config: &WalkForwardConfig,
     output: &Path,
     summary: Option<&Path>,
 ) -> Result<()> {
+    let [strategy] = spec.strategies.as_slice() else {
+        anyhow::bail!("Windowed runs require one strategy");
+    };
+    anyhow::ensure!(!spec.include_benchmarks, "Unexpected benchmarks");
+    let bt = Backtester::new(spec.config.clone());
+    let mut progress = ProgressFile::from_environment();
+    let result = bt.walk_forward_with_progress(
+        series,
+        |_, _| strategy.clone(),
+        config,
+        &spec.budget,
+        |event| progress.simulation(event),
+    )?;
+    progress.rendering();
+
     let results = &result.out_of_sample_results;
     qbt_engine::report::HtmlReport::generate(results, output)?;
     if let Some(path) = summary {
@@ -531,7 +593,7 @@ fn render_windows(
             })
             .collect();
         let data = json!({
-            "version": 1, "config": config, "windows": windows,
+            "version": 1, "config": config, "spec": spec, "windows": windows,
             "mean_return": result.total_oos_return, "positive_fraction": result.consistency
         });
         std::fs::write(path, serde_json::to_vec(&data)?)?;
