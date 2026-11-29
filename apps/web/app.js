@@ -578,6 +578,7 @@ async function setup() {
 async function submitRun(event, project) {
   event.preventDefault();
   if (working || !optionsReady) return;
+  const previousRun = active;
   const file = el("file").files[0];
   const datasetId = datasetSelect.value;
   el("error").textContent = "";
@@ -590,7 +591,6 @@ async function submitRun(event, project) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }
   const payload = {dataset: datasetId, options};
-  if (copySource) payload.origin_run_id = copySource;
   if (el("evaluation").value === "windows") {
     payload.windows = {train_months: el("train-months").valueAsNumber,
                       test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
@@ -601,7 +601,6 @@ async function submitRun(event, project) {
   if (symbol) uploadQuery.set("symbol", symbol);
   if (quote) uploadQuery.set("quote_currency", quote);
   const progress = el("submission-progress");
-  const previousRun = active;
   setWorking(true);
   el("run-inputs").disabled = true;
   el("project").disabled = true;
@@ -620,6 +619,7 @@ async function submitRun(event, project) {
       el("quote-currency").value = "";
     }
     progress.textContent = "Submitting run…";
+    if (copySource) payload.origin_run_id = copySource;
     const run = await requestForProject(project, "/v1/runs",
       {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     copySource = null;
