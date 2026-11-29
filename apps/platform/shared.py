@@ -78,9 +78,6 @@ def initialize():
                 ADD COLUMN IF NOT EXISTS attempt_started_at timestamptz,
                 ADD COLUMN IF NOT EXISTS finished_at timestamptz,
                 ADD COLUMN IF NOT EXISTS error_class text;
-            CREATE UNIQUE INDEX IF NOT EXISTS qbt_runs_idempotency
-                ON qbt_runs (idempotency_scope, idempotency_key);
-            CREATE INDEX IF NOT EXISTS qbt_runs_history ON qbt_runs (created_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS qbt_artifacts (
                 run_id uuid NOT NULL REFERENCES qbt_runs(id),
                 name text NOT NULL,
