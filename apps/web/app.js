@@ -419,6 +419,14 @@ el("edit-copy").onclick = async () => {
       el("test-months").value = windows.test_months;
       el("step-months").value = windows.step_months;
     }
+    const rule = source.options.rule;
+    if (rule) {
+      el("rule-name").value = rule.name;
+      el("rule-revision").value = rule.revision;
+      el("rule-condition").value = rule.buy_when;
+      el("rule-amount").value = rule.amount;
+      el("rule-amount").dispatchEvent(new Event("input"));
+    }
     strategy.value = source.options.strategy;
     strategy.dispatchEvent(new Event("change"));
     for (const [name, savedDefault] of formDefaults) {
@@ -580,6 +588,10 @@ async function setup() {
   for (const {id} of catalog.strategies) {
     strategy.add(new Option(id, id));
   }
+  el("rule-amount").addEventListener("input", ({target}) => {
+    target.setCustomValidity(target.valueAsNumber <= 0 ? "Enter a positive buy amount." : "");
+  });
+  strategy.add(new Option("Define a bar rule", catalog.user_rule_id));
   strategy.add(new Option("Compare all strategies", catalog.comparison_id));
   strategy.value = catalog.default_strategy;
   for (const [name, field] of Object.entries(schema.properties)) {
@@ -590,6 +602,9 @@ async function setup() {
   }
   const parameters = catalog.parameters.map(addStrategyParameter);
   function showStrategyFields() {
+    const custom = strategy.value === catalog.user_rule_id;
+    el("rule-editor").disabled = !custom;
+    el("rule-editor").hidden = !custom;
     const selected = catalog.strategies.find(item => item.id === strategy.value);
     for (const {field, input} of parameters) {
       const applies = strategy.value === catalog.comparison_id || selected?.parameter_ids.includes(input.name);
@@ -676,6 +691,10 @@ async function submitRun(event, project) {
     return;
   }
   const options = {strategy: form.elements.strategy.value, limit_includes_fees: form.elements.limit_includes_fees.checked};
+  if (!el("rule-editor").disabled) {
+    options.rule = {name: el("rule-name").value, revision: el("rule-revision").valueAsNumber,
+                    buy_when: el("rule-condition").value, amount: el("rule-amount").valueAsNumber};
+  }
   for (const input of form.querySelectorAll('input[name][type="number"]')) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }

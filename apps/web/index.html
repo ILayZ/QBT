@@ -44,6 +44,13 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <div class="fields">
 <label>Initial capital <input name="capital" type="number" step="any" min="0" required></label>
 <div id="strategy-primary"></div>
+<fieldset id="rule-editor" disabled hidden><legend>User-defined hourly buy rule</legend>
+<label>Rule name <input id="rule-name" required pattern="[A-Za-z][A-Za-z0-9_]{0,63}" value="CloseAboveOpen"></label>
+<label>Revision <input id="rule-revision" type="number" required min="1" max="4294967295" value="1"></label>
+<label>Buy when <select id="rule-condition"><option value="close_above_open">Close above open</option><option value="close_below_open">Close below open</option></select></label>
+<label>Buy amount <input id="rule-amount" type="number" required min="0" step="any" value="100"></label>
+<p>Qualifying orders execute at the next hourly open.</p>
+</fieldset>
 <label>Daily buy limit <input name="daily_limit" type="number" step="any" min="0" placeholder="Unlimited"></label>
 <label>Minimum order <input name="min_notional" type="number" step="any" min="0" placeholder="No minimum"></label>
 </div>

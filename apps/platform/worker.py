@@ -133,7 +133,7 @@ def simulate(run, work, settings):
     manifest = work / "manifest.json"
     if run["resolved_spec"] is None:
         options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
-        cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options)]
+        cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options, work)]
     else:
         manifest.write_text(run["resolved_spec"]["manifest"])
         cmd = [str(BINARY), "replay", "--manifest", str(manifest)]

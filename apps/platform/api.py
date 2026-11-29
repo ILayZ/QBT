@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
@@ -45,7 +45,8 @@ def load_strategy_catalog():
 
 BUILD, STRATEGY_CATALOG = load_strategy_catalog()
 COMPARISON_ID = STRATEGY_CATALOG["comparison_id"]
-STRATEGY_IDS = tuple(strategy["id"] for strategy in STRATEGY_CATALOG["strategies"]) + (COMPARISON_ID,)
+USER_RULE = STRATEGY_CATALOG["user_rule_id"]
+STRATEGY_IDS = tuple(strategy["id"] for strategy in STRATEGY_CATALOG["strategies"]) + (USER_RULE, COMPARISON_ID)
 STRATEGY_ALIASES = {
     name.lower(): strategy["id"]
     for strategy in STRATEGY_CATALOG["strategies"]
@@ -60,7 +61,16 @@ STRATEGY_ENTRY_DEFAULTS = {
 }
 
 
+class BarRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+    revision: int = Field(strict=True, ge=1, le=4294967295)
+    buy_when: Literal["close_above_open", "close_below_open"]
+    amount: float = Field(strict=True, gt=0)
+
+
 class ExecutionOptions(BaseModel):
+    rule: BarRule | None = None
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     capital: float = Field(default=10000, gt=0)
     daily_limit: float | None = Field(default=None, gt=0)
@@ -70,6 +80,14 @@ class ExecutionOptions(BaseModel):
     slippage: float = Field(default=0.0005, ge=0, lt=1)
     risk_free: float = 0.03
 
+
+    @model_validator(mode="after")
+    def validate_rule_selection(self):
+        if (self.strategy == USER_RULE) != (self.rule is not None):
+            raise ValueError("Select UserRule and provide its definition together")
+        if self.rule and self.order_amount is not None:
+            raise ValueError("Set amount in the rule definition")
+        return self
 
     @field_validator("strategy", mode="before", check_fields=False)
     @classmethod
@@ -286,13 +304,15 @@ def freeze_run(dataset, options):
         if dataset["validation"]["row_count"] < required:
             raise HTTPException(422, f"Walk-forward requires at least {required} hourly bars")
     if dataset["validation"] is None:
+        if options.get("rule"):
+            raise HTTPException(422, "Validate this dataset before submitting a user rule")
         return None
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / ("input." + dataset["format"])
         source.write_bytes(storage.read_content(dataset, "csv"))
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
-        flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]})
+        flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
         try:
             result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
                                      "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
@@ -318,6 +338,8 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
             raise HTTPException(422, "Idempotency-Key must contain 1–128 visible ASCII characters without commas")
 
     options = submission.options.model_dump()
+    if options["rule"] is None:
+        del options["rule"]
     explicit_options = submission.options.model_dump(exclude_unset=True)
     if submission.windows is not None:
         options["windows"] = explicit_options["windows"] = submission.windows.model_dump()
@@ -391,7 +413,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             cursor = "AND (created_at, id) < (%s, %s)"
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
-            SELECT id, created_at, state, options->>'strategy' AS strategy, options->'windows' AS windows,
+            SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy, options->'windows' AS windows,
                    options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s

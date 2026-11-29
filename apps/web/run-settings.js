@@ -57,7 +57,7 @@ export function renderSettings(section, run) {
   section.querySelector("p").hidden = Boolean(spec);
   const windows = spec ? manifest.windows : options.windows;
   const strategy = options.strategy === "all" ? "Compare all strategies" : options.strategy;
-  addSetting(settings, "Strategy", strategy);
+  addSetting(settings, "Strategy", options.rule?.name ?? strategy);
   addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
   addFields(settings, executionFields, spec?.config, options);
   addFields(settings, budgetFields, spec?.budget, options);

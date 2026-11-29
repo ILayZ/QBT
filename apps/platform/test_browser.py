@@ -14,7 +14,7 @@ def verify_strategy_fields(page):
     strategy = page.get_by_label("Strategy", exact=True)
     expect(strategy).to_have_value(catalog["default_strategy"])
     assert strategy.locator("option").evaluate_all("(options) => options.map(option => option.value)") == [
-        *(item["id"] for item in catalog["strategies"]), catalog["comparison_id"]
+        *(item["id"] for item in catalog["strategies"]), catalog["user_rule_id"], catalog["comparison_id"]
     ]
     page.get_by_text("Execution and strategy settings", exact=True).click()
     selected = {item["id"]: set(item["parameter_ids"]) for item in catalog["strategies"]}
@@ -184,6 +184,33 @@ def verify_dataset_validation(page):
     page.get_by_label("Evaluation", exact=True).select_option("standard")
     expect(coverage).to_contain_text("Fits full dataset evaluation")
     assert not run_requests
+
+
+def verify_rule_workflow(page):
+    base = "http://127.0.0.1:8765"
+    page.goto(base)
+    page.get_by_label("Market data").set_input_files("data/bar-rule-hourly.csv")
+    page.get_by_label("Strategy", exact=True).select_option("UserRule")
+
+    def run(button):
+        with page.expect_response(lambda r: r.request.method == "POST" and r.status == 202) as submitted:
+            page.get_by_role("button", name=button, exact=True).click()
+        run_id = submitted.value.json()["id"]
+        expect(page).to_have_url(base + "/?run=" + run_id)
+        expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+        return page.request.get(base + "/v1/runs/" + run_id).json()
+
+    original = run("Start backtest")
+    definition = {"name": "CloseAboveOpen", "revision": 1, "buy_when": "close_above_open", "amount": 100}
+    assert original["resolved_spec"]["manifest"]["spec"]["strategies"] == [{"BarRuleV1": definition}]
+    page.get_by_role("button", name="Edit a copy").click()
+    page.get_by_label("Revision", exact=True).fill("2")
+    page.get_by_label("Buy amount", exact=True).fill("50")
+    variant = run("Start backtest")
+    assert variant["options"]["rule"] == {**definition, "revision": 2, "amount": 50}
+    page.goto(base + "/?run=" + original["id"])
+    repeated = run("Repeat exactly")
+    assert repeated["resolved_spec"] == original["resolved_spec"]
 
 
 with sync_playwright() as playwright:
@@ -513,4 +540,6 @@ with sync_playwright() as playwright:
     expect(page.get_by_label("Test length")).to_have_value("2")
     page.unroute("**/v1/datasets?*")
     verify_dataset_validation(page)
+    page.close()
+    verify_rule_workflow(browser.new_page())
     browser.close()
