@@ -174,6 +174,9 @@ pub struct WalkForwardArgs {
     /// input CSV or Parquet file
     #[argh(option)]
     pub input: PathBuf,
+    /// quote currency to record in the results
+    #[argh(option)]
+    pub quote_currency: Option<String>,
     /// trailing hourly closes used by DipDCA
     #[argh(option, default = "DEFAULT_DIP_LOOKBACK")]
     pub dip_lookback: usize,
@@ -418,6 +421,7 @@ impl ReplayArgs {
                 &manifest.spec,
                 &series,
                 windows,
+                manifest.dataset_metadata.quote_currency.as_deref(),
                 &self.output,
                 self.summary.as_deref(),
             );
@@ -502,7 +506,11 @@ fn render(
     if let Some(path) = paths.equity {
         qbt_engine::report::json::equity(path, series, &results)?;
     }
-    let report = ReportData::new(&results, spec.include_benchmarks)?;
+    let report = ReportData::with_currency(
+        &results,
+        spec.include_benchmarks,
+        metadata.quote_currency.as_deref(),
+    )?;
     report.write_html(paths.html)?;
     if let Some(path) = paths.report_data {
         saved_report::save(path, &report)?;
@@ -562,6 +570,7 @@ impl WalkForwardArgs {
             &spec,
             &series,
             &wf_config,
+            self.quote_currency.as_deref(),
             &self.output,
             self.summary.as_deref(),
         )
@@ -572,6 +581,7 @@ fn render_windows(
     spec: &RunSpec,
     series: &PriceSeries,
     config: &WalkForwardConfig,
+    quote_currency: Option<&str>,
     output: &Path,
     summary: Option<&Path>,
 ) -> Result<()> {
@@ -591,7 +601,7 @@ fn render_windows(
     progress.rendering();
 
     let results = &result.out_of_sample_results;
-    qbt_engine::report::HtmlReport::generate(results, output)?;
+    qbt_engine::report::ReportData::walk_forward(&result, quote_currency)?.write_html(output)?;
     if let Some(path) = summary {
         use serde_json::json;
         let windows: Vec<_> = results
@@ -604,14 +614,18 @@ fn render_windows(
                     "total_return": run.total_return, "max_drawdown": run.max_drawdown,
                     "sharpe_ratio": run.sharpe_ratio, "sortino_ratio": run.sortino_ratio,
                     "calmar_ratio": run.calmar_ratio, "win_rate": run.win_rate,
-                    "profit_factor": run.profit_factor, "completed_trades": run.num_trades
+                    "profit_factor": run.profit_factor, "completed_trades": run.num_trades,
+                    "executed_orders": run.executed_orders
                 })
             })
             .collect();
-        let data = json!({
+        let mut data = json!({
             "version": 1, "config": config, "spec": spec, "windows": windows,
             "mean_return": result.total_oos_return, "positive_fraction": result.consistency
         });
+        if let Some(quote_currency) = quote_currency {
+            data["quote_currency"] = json!(quote_currency);
+        }
         std::fs::write(path, serde_json::to_vec(&data)?)?;
     }
     println!(

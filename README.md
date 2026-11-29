@@ -193,6 +193,7 @@ of hourly execution bars with a funded reserve and no purchase.
 |------|---------|-------------|
 | `--input` | *(required)* | Input CSV/Parquet |
 | `--strategy` | `MomentumSMA` | Fixed strategy to evaluate |
+| `--quote-currency` | optional | Quote currency for monetary values in the report |
 | `--train` | `12` | History offset (30-day months) |
 | `--test` | `6` | Test window (months) |
 | `--step` | `6` | Step (months) |

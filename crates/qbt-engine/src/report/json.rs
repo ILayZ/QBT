@@ -55,6 +55,7 @@ pub fn summary_with_metadata(
                 "win_rate": r.win_rate,
                 "profit_factor": r.profit_factor,
                 "completed_trades": r.num_trades,
+                "executed_orders": r.executed_orders,
                 "skipped_buys": r.skipped_buys,
                 "below_minimum_buys": r.below_minimum_buys,
                 "mean_asset_weight": r.mean_asset_weight,
