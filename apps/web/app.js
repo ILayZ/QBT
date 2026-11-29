@@ -1,14 +1,18 @@
 import {createComparison} from "./comparison.js";
+import {renderSettings} from "./run-settings.js";
 
 const form = document.querySelector("form");
 const el = id => document.getElementById(id);
 const comparison = createComparison(el("comparison"));
+const settings = el("run-settings");
 const labels = {"report.html": "Download HTML report", "summary.json": "Download portfolio summary", "equity.json": "Download equity curves", "orders.csv": "Download order ledger", "manifest.json": "Download replay manifest"};
 const pageParams = new URLSearchParams(location.search);
-let active = pageParams.get("run");
+let active = null;
 let timer;
 let generation = 0;
 let selectedRun;
+let copySource;
+let cleanDraft;
 let optionsReady = false;
 let working = false;
 const formDefaults = new Map();
@@ -111,6 +115,38 @@ function requestForProject(project, path, options) {
 let nextCursor = null;
 let historyRequest = 0;
 
+function runUrl(id) {
+  const url = new URL(location.href);
+  url.searchParams.set("run", id);
+  return url;
+}
+
+function runLink(id, text) {
+  const link = document.createElement("a");
+  link.href = runUrl(id).search;
+  link.textContent = text;
+  link.addEventListener("click", event => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    openRun(id);
+    el("result-title").focus();
+  });
+  return link;
+}
+
+function originLink(run) {
+  const link = runLink(run.origin_run_id, run.origin_run_id.slice(0, 8));
+  return [run.origin_kind === "repeat" ? "Exact repeat of run " : "Copy of run ", link];
+}
+
+function markHistorySelection() {
+  for (const row of el("past-runs").children) {
+    const link = row.firstElementChild;
+    if (row.dataset.id === active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
 async function loadHistory(append = false) {
   const token = ++historyRequest;
   const cursor = append ? nextCursor : null;
@@ -123,11 +159,8 @@ async function loadHistory(append = false) {
     for (const run of page.runs) {
       const row = document.createElement("li");
       row.dataset.id = run.id;
-      const link = document.createElement("a");
-      const url = new URL(location.href);
-      url.searchParams.set("run", run.id);
-      link.href = url.search;
-      link.textContent = (run.windows ? "Walk-forward · " : "") + (run.strategy === "all" ? "All strategies" : run.strategy) + " · " + run.id.slice(0, 8);
+      const link = runLink(run.id,
+        (run.windows ? "Walk-forward · " : "") + (run.strategy === "all" ? "All strategies" : run.strategy) + " · " + run.id.slice(0, 8));
       const details = document.createElement("span");
       const daily = run.daily_limit == null ? "" : " · daily limit " + run.daily_limit;
       details.textContent = new Date(run.created_at).toLocaleString() + " · capital " + run.capital + daily;
@@ -135,8 +168,14 @@ async function loadHistory(append = false) {
       state.className = "run-state";
       state.textContent = run.state;
       row.append(link, details, state);
+      if (run.origin_run_id) {
+        const origin = document.createElement("span");
+        origin.append(...originLink(run));
+        row.append(origin);
+      }
       list.append(row);
     }
+    markHistorySelection();
     nextCursor = page.next;
     el("older").hidden = !nextCursor;
     el("history-message").textContent = list.children.length ? "" : "No runs yet.";
@@ -214,11 +253,16 @@ async function refresh() {
   const current = ++generation;
   clearTimeout(timer);
   el("retry").hidden = true;
+  if (!active) return;
   try {
     const run = await request("/v1/runs/" + encodeURIComponent(active));
     if (current !== generation) return;
     const cancellable = run.state === "queued" || run.state === "running";
     const sameActiveState = cancellable && selectedRun?.id === run.id && selectedRun?.state === run.state;
+    if (selectedRun?.id !== run.id) {
+      renderSettings(settings, run);
+      if (run.origin_run_id) el("run-origin").append(...originLink(run));
+    }
     selectedRun = run;
     updateRunActions();
     if (el("state").textContent !== run.state) el("state").textContent = run.state;
@@ -232,8 +276,7 @@ async function refresh() {
 
     el("metadata").replaceChildren();
     for (const [label, value] of [["Run ID",run.id], ["Dataset ID",run.dataset],
-      ["Symbol",run.symbol], ["Quote currency",run.quote_currency],
-      ["Strategy",run.options.strategy], ["Initial capital",run.options.capital]]) {
+      ["Symbol",run.symbol], ["Quote currency",run.quote_currency]]) {
       if (value == null) continue;
       const key = document.createElement("dt"), item = document.createElement("dd");
       key.textContent = label;
@@ -271,6 +314,7 @@ async function refresh() {
     }
   } catch (err) {
     if (current !== generation) return;
+    if (!selectedRun) el("state").textContent = "Run unavailable";
     el("diagnostic").textContent = err.message;
     el("retry").hidden = false;
   }
@@ -289,26 +333,37 @@ function setWorking(value) {
   updateRunActions();
 }
 
-function openRun(run) {
+function selectRun(id) {
+  if (id === active) return;
+  ++generation;
+  clearTimeout(timer);
   el("windows-result").hidden = true;
   comparison.reset();
-  active = run.id;
+  active = id;
   selectedRun = null;
   updateRunActions();
+  markHistorySelection();
   el("run-action-error").textContent = "";
   el("cancel-error").textContent = "";
   el("cancel-run").hidden = true;
-  const url = new URL(location.href);
-  url.searchParams.set("run", active);
-  history.replaceState(null, "", url);
-  loadHistory();
+  el("retry").hidden = true;
   el("metadata").replaceChildren();
+  el("run-origin").replaceChildren();
   el("artifacts").replaceChildren();
   el("diagnostic").textContent = "";
-  el("state").textContent = run.state;
-  renderProgress(run);
-  return refresh();
+  el("state").textContent = id ? "Loading run…" : "Waiting for a run";
+  renderProgress({});
+  renderSettings(settings);
+  if (id) return refresh();
 }
+
+function openRun(id) {
+  if (id === active) return;
+  history.pushState(null, "", runUrl(id));
+  return selectRun(id);
+}
+
+window.addEventListener("popstate", () => selectRun(new URLSearchParams(location.search).get("run")));
 
 el("repeat-run").onclick = async () => {
   const source = selectedRun;
@@ -317,13 +372,26 @@ el("repeat-run").onclick = async () => {
   el("run-action-error").textContent = "";
   try {
     const run = await request("/v1/runs/" + encodeURIComponent(source.id) + "/repeat", {method:"POST"});
-    if (source.id === active) await openRun(run);
+    loadHistory();
+    if (source.id === active) await openRun(run.id);
   } catch (err) {
     if (source.id === active) el("run-action-error").textContent = err.message;
   } finally {
     setWorking(false);
   }
 };
+
+function draftValues() {
+  const values = [];
+  for (const control of form.elements) {
+    if (control instanceof HTMLSelectElement) values.push(control.value);
+    if (control instanceof HTMLInputElement) {
+      if (control.type === "file") values.push(control.files[0]);
+      else values.push(control.type === "checkbox" ? control.checked : control.value);
+    }
+  }
+  return values;
+}
 
 el("edit-copy").onclick = async () => {
   const source = selectedRun;
@@ -340,6 +408,8 @@ el("edit-copy").onclick = async () => {
       if (source.id !== active) return;
       rememberDataset(dataset);
     }
+    const dirty = draftValues().some((value, index) => value !== cleanDraft[index]);
+    if (dirty && !window.confirm("Replace the current draft with a copy of this run?")) return;
     const windows = source.options.windows;
     el("evaluation").value = windows ? "windows" : "standard";
     el("evaluation").dispatchEvent(new Event("change"));
@@ -364,8 +434,11 @@ el("edit-copy").onclick = async () => {
     showCoverage();
     clearFieldError();
     el("error").textContent = "";
+    copySource = source.id;
+    cleanDraft = draftValues();
     el("copy-note").textContent = "Editing a copy of run " + source.id.slice(0, 8) + ".";
-    strategy.focus();
+    strategy.focus({preventScroll: true});
+    el("copy-note").scrollIntoView({block: "center"});
   } catch (err) {
     if (source.id === active) el("run-action-error").textContent = err.message;
   } finally {
@@ -387,7 +460,7 @@ el("cancel-run").onclick = async () => {
   }
 };
 el("retry").onclick = refresh;
-if (active) refresh();
+selectRun(pageParams.get("run"));
 
 const catalog = new Map();
 const datasetSelect = el("dataset");
@@ -496,6 +569,7 @@ async function setup() {
   for (const input of form.querySelectorAll('input[name][type="number"], input[name][type="checkbox"]')) {
     formDefaults.set(input.name, input.type === "checkbox" ? input.checked : input.value);
   }
+  cleanDraft = draftValues();
   optionsReady = true;
   form.onsubmit = event => submitRun(event, project);
   updateRunActions();
@@ -504,6 +578,7 @@ async function setup() {
 async function submitRun(event, project) {
   event.preventDefault();
   if (working || !optionsReady) return;
+  const previousRun = active;
   const file = el("file").files[0];
   const datasetId = datasetSelect.value;
   el("error").textContent = "";
@@ -544,10 +619,14 @@ async function submitRun(event, project) {
       el("quote-currency").value = "";
     }
     progress.textContent = "Submitting run…";
+    if (copySource) payload.origin_run_id = copySource;
     const run = await requestForProject(project, "/v1/runs",
       {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+    copySource = null;
+    cleanDraft = draftValues();
     el("copy-note").textContent = "";
-    await openRun(run);
+    loadHistory();
+    if (previousRun === active) await openRun(run.id);
   } catch (err) {
     el("error").textContent = err.message;
   } finally {

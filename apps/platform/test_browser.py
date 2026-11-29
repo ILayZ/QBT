@@ -154,6 +154,7 @@ with sync_playwright() as playwright:
     dip = portfolios.get_by_role("row").filter(
         has=page.get_by_role("rowheader", name="DipDCA", exact=True))
     expect(dca.get_by_role("cell", name="1,875.49", exact=True)).to_be_visible()
+    expect(dca.get_by_role("cell", name="4.19%", exact=True)).to_be_visible()
     expect(dip.get_by_role("cell", name="1,862.67", exact=True)).to_be_visible()
     expect(dip.get_by_role("cell", name="-12.82", exact=True)).to_be_visible()
     expect(dip.get_by_role("cell", name="879.08", exact=True)).to_be_visible()
@@ -284,14 +285,53 @@ with sync_playwright() as playwright:
     expect(single).to_contain_text("Monetary values in quote units.")
     single_row = single.get_by_role("table", name="Portfolio results").get_by_role("row").last
     expect(single_row.get_by_role("rowheader")).to_have_text("DipDCA")
-    expect(single_row.get_by_role("cell").nth(1)).to_have_text("—")
+    expect(single_row.get_by_role("cell").nth(2)).to_have_text("—")
     expect(single.get_by_role("img", name="Equity over time")).to_be_visible()
     page.goto(successful_url)
+    dataset = page.get_by_label("Saved dataset")
+    original_dataset = page.request.get(status_url).json()["dataset"]
+    dataset.select_option(original_dataset)
+    strategy = page.get_by_label("Strategy", exact=True)
+    strategy.select_option("all")
+    capital = page.get_by_label("Initial capital")
+    capital.fill("1800")
+    page.get_by_label("Order amount").fill("10")
+    page.get_by_label("Daily buy limit").fill("10")
+    page.get_by_role("spinbutton", name="Minimum order", exact=True).fill("1")
+    page.get_by_text("Execution and strategy settings", exact=True).click()
+    fee = page.get_by_label("Fee (fraction)", exact=True)
+    fee.fill("0.0025")
+    page.get_by_role("button", name="Start backtest").click()
+    expect(page).not_to_have_url(successful_url)
+    expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+    original_url = page.url
+    original_id = parse_qs(urlsplit(original_url).query)["run"][0]
+    status_url = "http://127.0.0.1:8765/v1/runs/" + original_id
+    original = page.request.get(status_url).json()
+    assert original["resolved_spec"] is not None
+    assert original["origin_run_id"] is None
+    page.reload()
+
+    saved = page.get_by_role("region", name="Effective settings")
+
+    def selected_settings(run_id, expected_capital):
+        expect(page.locator("#metadata")).to_contain_text(run_id)
+        expect(saved.locator("dt", has_text="Initial capital").locator("+ dd")).to_have_text(expected_capital)
+        expect(saved.locator("dt", has_text="Fee (fraction)").locator("+ dd")).to_have_text("0.0025")
+
+    selected_settings(original_id, "1800")
+    expect(fee).to_have_value("0.001")
+    expect(saved.locator("dt", has_text="Slippage (fraction)").locator("+ dd")).to_have_text("0.0005")
+    expect(saved.locator("dt", has_text="Daily buy limit").locator("+ dd")).to_have_text("10")
+    expect(saved.locator("dt", has_text="Order amount override").locator("+ dd")).to_have_text("10")
+    expect(saved.locator("dt", has_text="Minimum order").locator("+ dd")).to_have_text("1")
+    saved.get_by_text("Strategy parameters", exact=True).click()
+    expect(saved.get_by_role("heading", name="DipDCA", exact=True)).to_be_visible()
+    expect(saved.locator("dt", has_text="Daily reserve allocation").locator("+ dd")).to_have_text("10")
+    original_settings = saved.text_content()
     repeat = page.get_by_role("button", name="Repeat exactly")
     edit = page.get_by_role("button", name="Edit a copy")
     expect(repeat).to_be_enabled()
-    original = page.request.get(status_url).json()
-    assert original["resolved_spec"] is not None
     repeat_url = status_url + "/repeat"
     def reject_repeat(route):
         route.fulfill(status=409, json={"detail": "The original build is unavailable."})
@@ -300,42 +340,94 @@ with sync_playwright() as playwright:
     repeat.click()
     expect(page.locator("#run-action-error")).to_have_text("The original build is unavailable.")
     expect(repeat).to_be_enabled()
-    assert page.url == successful_url
+    assert page.url == original_url
     page.unroute(repeat_url, reject_repeat)
-    with page.expect_response(lambda response: response.url == repeat_url and response.status == 202) as received:
-        repeat.click()
-    repeated_id = received.value.json()["id"]
-    assert repeated_id != original["id"]
-    expect(page).to_have_url("http://127.0.0.1:8765/?run=" + repeated_id)
-    expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
-    repeated = page.request.get("http://127.0.0.1:8765/v1/runs/" + repeated_id).json()
-    assert repeated["dataset"] == original["dataset"]
-    assert repeated["resolved_spec"] == original["resolved_spec"]
 
-    page.goto(successful_url)
-    dataset = page.get_by_label("Saved dataset")
-    capital = page.get_by_label("Initial capital")
-    capital.fill("555")
-    page.get_by_label("Strategy", exact=True).select_option("DCA")
     edit.click()
     expect(dataset).to_have_value(original["dataset"])
     expect(capital).to_have_value("1800")
-    expect(page.get_by_label("Strategy", exact=True)).to_have_value("all")
+    expect(fee).to_have_value("0.0025")
+    expect(strategy).to_have_value("all")
     expect(page.get_by_role("spinbutton", name="Minimum order", exact=True)).to_have_value("1")
-    expect(page.locator("#copy-note")).to_contain_text(original["id"][:8])
-    assert page.url == successful_url
+    note = page.locator("#copy-note")
+    expect(note).to_contain_text(original["id"][:8])
+    expect(note).to_be_in_viewport()
+    expect(strategy).to_be_in_viewport()
+    expect(strategy).to_be_focused()
+    assert page.url == original_url
     capital.fill("1950")
+    confirmation = []
+
+    def keep_draft(dialog):
+        confirmation.append(dialog.message)
+        dialog.dismiss()
+
+    page.once("dialog", keep_draft)
+    edit.click()
+    assert confirmation == ["Replace the current draft with a copy of this run?"]
+    expect(capital).to_have_value("1950")
+    selected_settings(original_id, "1800")
     with page.expect_response(lambda response: response.url == "http://127.0.0.1:8765/v1/runs"
                               and response.request.method == "POST" and response.status == 202) as received:
         page.get_by_role("button", name="Start backtest").click()
     copied_id = received.value.json()["id"]
-    assert copied_id not in (original["id"], repeated_id)
-    expect(page).to_have_url("http://127.0.0.1:8765/?run=" + copied_id)
+    assert copied_id != original_id
+    copied_url = "http://127.0.0.1:8765/?run=" + copied_id
+    expect(page).to_have_url(copied_url)
     expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
     copied = page.request.get("http://127.0.0.1:8765/v1/runs/" + copied_id).json()
     assert copied["dataset"] == original["dataset"]
-    assert copied["options"]["capital"] == 1950
+    assert copied["options"] == {**original["options"], "capital": 1950}
+    assert copied["origin_run_id"] == original_id and copied["origin_kind"] == "copy"
     assert page.request.get(status_url).json()["options"] == original["options"]
+    selected_settings(copied_id, "1950")
+    page.reload()
+    selected_settings(copied_id, "1950")
+
+    copy_row = history.locator(f'li[data-id="{copied_id}"]')
+    expect(copy_row).to_contain_text("Copy of run " + original_id[:8])
+    original_history_link = history.locator(f'li[data-id="{original_id}"] > a')
+    original_history_link.click()
+    expect(page).to_have_url(original_url)
+    selected_settings(original_id, "1800")
+    with page.expect_response(lambda response: response.url == repeat_url and response.status == 202) as received:
+        repeat.click()
+    repeated_id = received.value.json()["id"]
+    assert repeated_id not in (original_id, copied_id)
+    repeated_url = "http://127.0.0.1:8765/?run=" + repeated_id
+    expect(page).to_have_url(repeated_url)
+    expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+    repeated = page.request.get("http://127.0.0.1:8765/v1/runs/" + repeated_id).json()
+    assert repeated["dataset"] == original["dataset"]
+    assert repeated["resolved_spec"] == original["resolved_spec"]
+    assert repeated["origin_run_id"] == original_id and repeated["origin_kind"] == "repeat"
+    selected_settings(repeated_id, "1800")
+    assert saved.text_content() == original_settings
+
+    for navigate, url, run_id, amount in [
+        (page.go_back, original_url, original_id, "1800"),
+        (page.go_back, copied_url, copied_id, "1950"),
+        (page.go_forward, original_url, original_id, "1800"),
+        (page.go_forward, repeated_url, repeated_id, "1800"),
+    ]:
+        navigate()
+        expect(page).to_have_url(url)
+        selected_settings(run_id, amount)
+
+    page.reload()
+    selected_settings(repeated_id, "1800")
+    origin = page.locator("#run-origin")
+    expect(origin).to_contain_text("Exact repeat of run")
+    origin.get_by_role("link", name=original_id[:8]).click()
+    expect(page).to_have_url(original_url)
+    selected_settings(original_id, "1800")
+    copy_row.get_by_role("link", name="All strategies · " + copied_id[:8]).click()
+    expect(origin).to_contain_text("Copy of run")
+    origin.get_by_role("link", name=original_id[:8]).click()
+    expect(page).to_have_url(original_url)
+    selected_settings(original_id, "1800")
+
+    dataset.select_option(original_dataset)
     page.get_by_label("Evaluation", exact=True).select_option("windows")
     page.get_by_label("Strategy", exact=True).select_option("MomentumSMA")
     page.get_by_label("Test length").fill("2")
@@ -344,6 +436,7 @@ with sync_playwright() as playwright:
     expect(windows_view).to_be_visible(timeout=90000)
     expect(windows_view.locator("tbody tr")).to_have_count(4)
     expect(windows_view).to_contain_text("Arithmetic mean")
+    expect(saved.locator("dt", has_text="Test length").locator("+ dd")).to_have_text("2")
     window_url = page.url
     page.reload()
     expect(windows_view).to_be_visible()

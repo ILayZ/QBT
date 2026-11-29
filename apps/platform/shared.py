@@ -75,6 +75,9 @@ def initialize():
                 ADD COLUMN IF NOT EXISTS request_options jsonb,
                 ADD COLUMN IF NOT EXISTS idempotency_key text;
             ALTER TABLE qbt_runs
+                ADD COLUMN IF NOT EXISTS origin_run_id uuid REFERENCES qbt_runs(id),
+                ADD COLUMN IF NOT EXISTS origin_kind text CHECK (origin_kind IN ('copy', 'repeat'));
+            ALTER TABLE qbt_runs
                 ADD COLUMN IF NOT EXISTS run_progress jsonb,
                 ADD COLUMN IF NOT EXISTS first_started_at timestamptz,
                 ADD COLUMN IF NOT EXISTS attempt_started_at timestamptz,

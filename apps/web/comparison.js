@@ -9,6 +9,7 @@ const pageSize = 25;
 const columns = [
   ["name", "Portfolio", name => name],
   ["final_equity", "Final equity", value => amount.format(value)],
+  ["total_return", "Total return", value => percent.format(value)],
   ["difference_vs_dca", "vs DCA", value => difference.format(value)],
   ["max_drawdown", "Max drawdown", value => percent.format(value)],
   ["unspent_reserve", "Unspent reserve", value => amount.format(value)],
