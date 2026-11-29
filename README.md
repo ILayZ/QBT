@@ -101,6 +101,7 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 | `--symbol` | *(optional)* | Market symbol for the summary and manifest |
 | `--quote-currency` | *(optional)* | Quote currency for the summary and manifest |
 | `--output` | `report.html` | Output HTML report path |
+| `--report-data` | *(optional)* | Versioned JSON for regenerating the HTML report |
 | `--strategy` | `DCA` | `DCA`, `DipDCA`, `MomentumSMA`, `VolAdjustedDCA`, `RegimeSwitch`, or `all` |
 | `--dca-interval` | `24` | DCA interval in hours |
 | `--dca-amount` | `100` | DCA amount per interval |
@@ -214,7 +215,24 @@ One month is 720 consecutive hourly bars. The history offset precedes the first 
 
 ### `report`
 
-Generate an HTML report from a JSON file of results.
+Save the report data with `run --report-data`, then regenerate the HTML
+without simulation or access to the original dataset.
+
+```bash
+qbt run --input data/sample_btc_1h.csv --strategy DCA \
+  --report-data results.qbt.json --output first.html
+qbt report --input results.qbt.json --output second.html
+```
+
+Use `--strategy all` in the first command to save a comparison report with
+its hourly equity chart and both benchmarks. A full-run `qbt replay` also
+accepts `--report-data`. The versioned report-data file contains the displayed
+portfolio metrics and the equity series used by the comparison chart. It is
+self-contained. Portfolio summaries, equity exports,
+walk-forward summaries and replay manifests serve separate purposes.
+If you have a full-run manifest and its original dataset and binary, run
+`qbt replay --manifest experiment.json --input data/sample_btc_1h.csv --report-data results.qbt.json`
+to create the report data.
 
 ### `strategies`
 

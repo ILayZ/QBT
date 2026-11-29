@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::{RunManifest, distinct_paths};
 use crate::progress::ProgressFile;
+use crate::saved_report;
 
 /// QBT - High-performance quantitative backtesting engine
 #[derive(FromArgs)]
@@ -96,6 +97,9 @@ pub struct RunArgs {
     /// hourly equity JSON path
     #[argh(option)]
     pub equity: Option<PathBuf>,
+    /// write a versioned JSON input for qbt report
+    #[argh(option)]
+    pub report_data: Option<PathBuf>,
     /// initial capital
     #[argh(option, default = "BacktestConfig::default().initial_capital")]
     pub capital: f64,
@@ -158,6 +162,9 @@ pub struct ReplayArgs {
     /// hourly equity JSON path
     #[argh(option)]
     pub equity: Option<PathBuf>,
+    /// write a versioned JSON input for qbt report
+    #[argh(option)]
+    pub report_data: Option<PathBuf>,
 }
 
 /// Evaluate fixed parameters across independent time windows
@@ -226,11 +233,11 @@ pub struct WalkForwardArgs {
     pub output: PathBuf,
 }
 
-/// Generate an HTML report from a JSON results file
+/// Generate HTML from report data saved by run or replay
 #[derive(FromArgs)]
 #[argh(subcommand, name = "report")]
 pub struct ReportArgs {
-    /// input JSON file with results
+    /// input JSON file created by run or replay with --report-data
     #[argh(option)]
     pub input: PathBuf,
     /// output HTML path
@@ -354,16 +361,22 @@ impl RunArgs {
             self.save_manifest.as_deref(),
             self.summary.as_deref(),
             self.equity.as_deref(),
+            self.report_data.as_deref(),
         ])?;
         anyhow::ensure!(
             !self.manifest_only || self.save_manifest.is_some(),
             "--manifest-only requires --save-manifest"
+        );
+        anyhow::ensure!(
+            !self.manifest_only || self.report_data.is_none(),
+            "--report-data requires a simulation. Omit --manifest-only to save report data"
         );
         let paths = ReportPaths {
             html: &self.output,
             ledger: self.ledger.as_deref(),
             summary: self.summary.as_deref(),
             equity: self.equity.as_deref(),
+            report_data: self.report_data.as_deref(),
         };
         if let Some(path) = &self.save_manifest {
             anyhow::ensure!(!path.try_exists()?, "Choose a new manifest path");
@@ -389,6 +402,7 @@ impl ReplayArgs {
             Some(&self.manifest),
             self.summary.as_deref(),
             self.equity.as_deref(),
+            self.report_data.as_deref(),
         ])?;
         let manifest = RunManifest::load(&self.manifest)?;
         let series =
@@ -397,7 +411,7 @@ impl ReplayArgs {
         manifest.spec.validate()?;
         if let Some(windows) = &manifest.windows {
             anyhow::ensure!(
-                self.ledger.is_none() && self.equity.is_none(),
+                self.ledger.is_none() && self.equity.is_none() && self.report_data.is_none(),
                 "Windowed runs support HTML and summary outputs"
             );
             return render_windows(
@@ -417,6 +431,7 @@ impl ReplayArgs {
                 ledger: self.ledger.as_deref(),
                 summary: self.summary.as_deref(),
                 equity: self.equity.as_deref(),
+                report_data: self.report_data.as_deref(),
             },
         )
     }
@@ -431,6 +446,7 @@ struct ReportPaths<'a> {
     ledger: Option<&'a Path>,
     summary: Option<&'a Path>,
     equity: Option<&'a Path>,
+    report_data: Option<&'a Path>,
 }
 
 fn render(
@@ -439,7 +455,7 @@ fn render(
     metadata: &DatasetMetadata,
     paths: &ReportPaths<'_>,
 ) -> Result<()> {
-    use qbt_engine::report::HtmlReport;
+    use qbt_engine::report::ReportData;
     use std::io::{BufWriter, Write};
 
     let mut progress = ProgressFile::from_environment();
@@ -486,10 +502,10 @@ fn render(
     if let Some(path) = paths.equity {
         qbt_engine::report::json::equity(path, series, &results)?;
     }
-    if spec.include_benchmarks {
-        HtmlReport::comparison(&results, paths.html)?;
-    } else {
-        HtmlReport::generate(&results, paths.html)?;
+    let report = ReportData::new(&results, spec.include_benchmarks)?;
+    report.write_html(paths.html)?;
+    if let Some(path) = paths.report_data {
+        saved_report::save(path, &report)?;
     }
 
     println!("Report written to {}", paths.html.display());
@@ -609,12 +625,8 @@ fn render_windows(
 
 impl ReportArgs {
     pub fn execute(&self) -> Result<()> {
-        use qbt_engine::backtest::BacktestResult;
-        use qbt_engine::report::HtmlReport;
-
-        let json = std::fs::read_to_string(&self.input)?;
-        let results: Vec<BacktestResult> = serde_json::from_str(&json)?;
-        HtmlReport::generate(&results, &self.output)?;
+        distinct_paths(&[Some(&self.input), Some(&self.output)])?;
+        saved_report::render(&self.input, &self.output)?;
         println!("Report written to {}", self.output.display());
         Ok(())
     }

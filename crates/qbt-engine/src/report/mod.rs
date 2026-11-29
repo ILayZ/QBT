@@ -5,31 +5,50 @@ use crate::metrics::{format_profit_factor, format_ratio, format_win_rate};
 use anyhow::Result;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 /// HTML report generator
 pub struct HtmlReport;
 
 impl HtmlReport {
     pub fn generate(results: &[BacktestResult], output_path: &Path) -> Result<()> {
-        let html = Self::build_html(results)?;
-        std::fs::write(output_path, html)?;
-        Ok(())
+        ReportData::new(results, false)?.write_html(output_path)
     }
 
     pub fn comparison(results: &[BacktestResult], output_path: &Path) -> Result<()> {
-        let comparison = comparison_section(results)?;
-        std::fs::write(output_path, Self::render(results, &comparison)?)?;
-        Ok(())
+        ReportData::new(results, true)?.write_html(output_path)
     }
+}
 
-    fn build_html(results: &[BacktestResult]) -> Result<String> {
-        Self::render(results, "")
-    }
+/// Data needed to render the report without access to the simulation.
+#[derive(Serialize, Deserialize)]
+pub struct ReportData {
+    portfolios: Vec<PortfolioReport>,
+    comparison: Option<Vec<ComparisonPortfolio>>,
+}
 
-    fn render(results: &[BacktestResult], comparison: &str) -> Result<String> {
-        let mut sections = Vec::new();
+#[derive(Serialize, Deserialize)]
+struct PortfolioReport {
+    name: String,
+    rows: Vec<(String, String)>,
+}
 
-        for r in results {
-            let mut table_rows: Vec<String> = [
+#[derive(Serialize, Deserialize)]
+struct ComparisonPortfolio {
+    name: String,
+    final_equity: f64,
+    difference_vs_dca: f64,
+    max_drawdown: f64,
+    mean_asset_weight: f64,
+    skipped_buys: usize,
+    below_minimum_buys: usize,
+    equity: Vec<f64>,
+}
+
+impl ReportData {
+    pub fn new(results: &[BacktestResult], comparison: bool) -> Result<Self> {
+        let portfolio_report = |r: &BacktestResult| {
+            let mut rows = [
                 ("Strategy", r.strategy_name.as_str()),
                 ("Initial Capital", &format!("${:.2}", r.initial_capital)),
                 ("Final Value", &format!("${:.2}", r.final_value)),
@@ -47,25 +66,83 @@ impl HtmlReport {
                 ),
                 ("Trades", &r.num_trades.to_string()),
             ]
-            .iter()
-            .map(|(k, v)| format!("<tr><td><b>{}</b></td><td>{}</td></tr>", k, v))
-            .collect();
+            .into_iter()
+            .map(|(label, value)| (label.to_owned(), value.to_owned()))
+            .collect::<Vec<_>>();
 
             if let Some(reserve) = r.dip_reserve {
-                table_rows.push(format!(
-                    "<tr><td>Unspent reserve</td><td>${reserve:.2}</td></tr>"
-                ));
-                table_rows.push(format!(
-                    "<tr><td>Longest funded wait</td><td>{} hours</td></tr>",
-                    r.max_reserve_wait_hours
+                rows.push(("Unspent reserve".into(), format!("${reserve:.2}")));
+                rows.push((
+                    "Longest funded wait".into(),
+                    format!("{} hours", r.max_reserve_wait_hours),
                 ));
             }
-            sections.push(format!(
-                "<div class=\"report-section\"><h2>{}</h2><table>{}</table></div>",
-                r.strategy_name,
-                table_rows.join("")
-            ));
-        }
+            PortfolioReport {
+                name: r.strategy_name.clone(),
+                rows,
+            }
+        };
+        let portfolios = results.iter().map(portfolio_report).collect();
+        let comparison = if comparison {
+            let dca = results
+                .iter()
+                .find(|r| r.strategy_name == "DCA")
+                .ok_or_else(|| anyhow::anyhow!("Missing DCA baseline"))?;
+            Some(
+                results
+                    .iter()
+                    .map(|r| ComparisonPortfolio {
+                        name: r.strategy_name.clone(),
+                        final_equity: r.final_value,
+                        difference_vs_dca: r.final_value - dca.final_value,
+                        max_drawdown: r.max_drawdown,
+                        mean_asset_weight: r.mean_asset_weight.unwrap_or_default(),
+                        skipped_buys: r.skipped_buys,
+                        below_minimum_buys: r.below_minimum_buys,
+                        equity: r.equity_curve.clone(),
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            portfolios,
+            comparison,
+        })
+    }
+
+    pub fn write_html(&self, output: &Path) -> Result<()> {
+        std::fs::write(output, self.render()?)?;
+        Ok(())
+    }
+
+    fn render(&self) -> Result<String> {
+        anyhow::ensure!(
+            !self.portfolios.is_empty(),
+            "Report data contains no portfolios"
+        );
+        let comparison = self
+            .comparison
+            .as_deref()
+            .map(|curves| {
+                anyhow::ensure!(
+                    curves.len() == self.portfolios.len()
+                        && curves
+                            .iter()
+                            .zip(&self.portfolios)
+                            .all(|(curve, portfolio)| curve.name == portfolio.name),
+                    "Comparison portfolios must match the report portfolios"
+                );
+                comparison_section(curves)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let sections: String = self
+            .portfolios
+            .iter()
+            .map(PortfolioReport::render)
+            .collect();
 
         Ok(format!(
             r#"
@@ -95,25 +172,55 @@ impl HtmlReport {
 </body>
 </html>
 "#,
-            sections.join("")
+            sections
         ))
     }
 }
 
-fn comparison_section(results: &[BacktestResult]) -> Result<String> {
+impl PortfolioReport {
+    fn render(&self) -> String {
+        let rows: String = self
+            .rows
+            .iter()
+            .map(|(label, value)| {
+                format!(
+                    "<tr><td><b>{}</b></td><td>{}</td></tr>",
+                    escape_html(label),
+                    escape_html(value)
+                )
+            })
+            .collect();
+        format!(
+            "<div class=\"report-section\"><h2>{}</h2><table>{rows}</table></div>",
+            escape_html(&self.name)
+        )
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn comparison_section(results: &[ComparisonPortfolio]) -> Result<String> {
     use plotters::prelude::*;
     use std::fmt::Write;
 
-    let dca = results
-        .iter()
-        .find(|r| r.strategy_name == "DCA")
-        .ok_or_else(|| anyhow::anyhow!("Missing DCA baseline"))?;
+    let bars = results.first().map_or(0, |r| r.equity.len());
+    anyhow::ensure!(
+        bars > 0
+            && results.iter().all(|r| {
+                r.equity.len() == bars && r.equity.iter().all(|value| value.is_finite())
+            }),
+        "Comparison portfolios require equal-length, non-empty equity curves"
+    );
     let mut rows = String::new();
     let mut svg = String::new();
     {
         let area = SVGBackend::with_string(&mut svg, (960, 400)).into_drawing_area();
         area.fill(&WHITE)?;
-        let values = results.iter().flat_map(|r| &r.equity_curve).copied();
+        let values = results.iter().flat_map(|r| &r.equity).copied();
         let low = values.clone().fold(f64::INFINITY, f64::min);
         let high = values.fold(f64::NEG_INFINITY, f64::max);
         let pad = ((high - low) * 0.05).max(0.01);
@@ -121,7 +228,7 @@ fn comparison_section(results: &[BacktestResult]) -> Result<String> {
             .margin(12)
             .x_label_area_size(40)
             .y_label_area_size(70)
-            .build_cartesian_2d(0..dca.equity_curve.len().max(2) - 1, low - pad..high + pad)?;
+            .build_cartesian_2d(0..bars.max(2) - 1, low - pad..high + pad)?;
         chart
             .configure_mesh()
             .x_desc("Hours from start")
@@ -131,21 +238,21 @@ fn comparison_section(results: &[BacktestResult]) -> Result<String> {
             let color = Palette99::pick(i).to_rgba();
             chart
                 .draw_series(LineSeries::new(
-                    r.equity_curve.iter().copied().enumerate(),
+                    r.equity.iter().copied().enumerate(),
                     color.stroke_width(2),
                 ))?
-                .label(r.strategy_name.as_str())
+                .label(r.name.as_str())
                 .legend(move |(x, y)| {
                     PathElement::new([(x, y), (x + 18, y)], color.stroke_width(2))
                 });
             writeln!(
                 rows,
                 "<tr><td>{}</td><td>${:.2}</td><td>{:+.2}</td><td>{:.2}%</td><td>{:.2}%</td><td>{}</td><td>{}</td></tr>",
-                r.strategy_name,
-                r.final_value,
-                r.final_value - dca.final_value,
+                escape_html(&r.name),
+                r.final_equity,
+                r.difference_vs_dca,
                 r.max_drawdown * 100.0,
-                r.mean_asset_weight.unwrap_or_default() * 100.0,
+                r.mean_asset_weight * 100.0,
                 r.skipped_buys,
                 r.below_minimum_buys
             )?;
