@@ -3,7 +3,7 @@ name: Compose deployment
 on:
   pull_request:
     branches: [master, main]
-    paths:
+    paths: &stack_paths
       - '.dockerignore'
       - 'Dockerfile'
       - 'compose.yaml'
@@ -14,6 +14,9 @@ on:
       - 'crates/**'
       - 'data/sample_btc_1h.csv'
       - '.github/workflows/compose.yml'
+  push:
+    branches: [master, main]
+    paths: *stack_paths
   workflow_dispatch:
 
 permissions:
