@@ -4,6 +4,7 @@ header strong{font:750 1.5rem ui-monospace,monospace;color:#9ef0c9}header a{marg
 h1{font-size:clamp(2rem,5vw,3.25rem);letter-spacing:-.055em;margin:0 0 1.5rem}h2{font-size:1.35rem;margin:0 0 1.3rem}
 .layout{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:1.25rem;align-items:start}
 form,section{padding:clamp(1rem,3vw,2rem);background:white;border:1px solid var(--line);border-radius:12px}section{border-top:4px solid var(--accent)}
+#run-inputs{border:0;margin:0;min-width:0;padding:0}
 label{display:block;font-weight:600;font-size:.9rem;margin-top:1rem}input,select,button{font:inherit}
 #project-control[hidden]{display:none}#project-control{max-width:20rem;margin:0 0 1.25rem}
 input:not([type=checkbox]),select{width:100%;display:block;padding:.65rem;margin-top:.3rem;border:1px solid #879c9d;color:var(--ink);border-radius:5px;background:#fff}
@@ -40,6 +41,7 @@ a{color:var(--accent)}nav a{display:block;border-top:1px solid var(--line);paddi
 .run-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 #run-action-error { color: #953426; overflow-wrap: anywhere; }
 #copy-note { overflow-wrap: anywhere; }
+#submission-progress:empty { display: block; margin: 0; }
 
 #run-progress { border-block: 1px solid var(--line); padding: .6rem 0; }
 #run-progress p { margin: .35rem 0; }

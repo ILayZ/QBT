@@ -57,7 +57,10 @@ const projectReady = selectProject().catch(error => {
 });
 
 async function request(path, options) {
-  const project = await projectReady;
+  return requestForProject(await projectReady, path, options);
+}
+
+function requestForProject(project, path, options) {
   if (!project) return fetchJson(path, options);
   const url = new URL(path, location.origin);
   url.searchParams.set("project", project);
@@ -415,7 +418,8 @@ function addStrategyParameter(parameter) {
 }
 
 async function setup() {
-  const schema = await request("/v1/run-options");
+  const project = await projectReady;
+  const schema = await requestForProject(project, "/v1/run-options");
   const catalog = schema.strategy_catalog;
   const strategy = form.elements.strategy;
   strategy.replaceChildren();
@@ -453,15 +457,17 @@ async function setup() {
     formDefaults.set(input.name, input.type === "checkbox" ? input.checked : input.value);
   }
   optionsReady = true;
+  form.onsubmit = event => submitRun(event, project);
   updateRunActions();
 }
 
-form.onsubmit = async event => {
+async function submitRun(event, project) {
   event.preventDefault();
   if (working || !optionsReady) return;
   const file = el("file").files[0];
+  const datasetId = datasetSelect.value;
   el("error").textContent = "";
-  if (!datasetSelect.value && (!file || file.size === 0 || file.size > 8 * 1024 * 1024)) {
+  if (!datasetId && (!file || file.size === 0 || file.size > 8 * 1024 * 1024)) {
     el("error").textContent = "Select a saved dataset or choose a non-empty CSV or Parquet file up to 8 MiB.";
     return;
   }
@@ -469,37 +475,46 @@ form.onsubmit = async event => {
   for (const input of form.querySelectorAll('input[name][type="number"]')) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }
+  const payload = {dataset: datasetId, options};
+  if (el("evaluation").value === "windows") {
+    payload.windows = {train_months: el("train-months").valueAsNumber,
+                      test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
+  }
+  const uploadQuery = new URLSearchParams();
+  const symbol = el("symbol").value.trim();
+  const quote = el("quote-currency").value.trim();
+  if (symbol) uploadQuery.set("symbol", symbol);
+  if (quote) uploadQuery.set("quote_currency", quote);
+  const progress = el("submission-progress");
   setWorking(true);
+  el("run-inputs").disabled = true;
+  el("project").disabled = true;
   try {
-    let datasetId = datasetSelect.value;
     if (!datasetId) {
+      progress.textContent = "Uploading dataset…";
       const contentType = /\.parquet$/i.test(file.name) ? "application/vnd.apache.parquet" : "text/csv";
-      const query = new URLSearchParams();
-      const symbol = el("symbol").value.trim();
-      const quote = el("quote-currency").value.trim();
-      if (symbol) query.set("symbol", symbol);
-      if (quote) query.set("quote_currency", quote);
-      const dataset = await request("/v1/datasets?" + query, {method:"POST", headers:{"Content-Type":contentType}, body:file});
-      datasetId = dataset.id;
+      const dataset = await requestForProject(project, "/v1/datasets?" + uploadQuery,
+        {method:"POST", headers:{"Content-Type":contentType}, body:file});
+      payload.dataset = dataset.id;
       rememberDataset(dataset);
-      datasetSelect.value = datasetId;
+      datasetSelect.value = dataset.id;
       el("file").value = "";
       showCoverage();
       el("symbol").value = "";
       el("quote-currency").value = "";
     }
-    const payload = {dataset: datasetId, options};
-    if (el("evaluation").value === "windows") {
-      payload.windows = {train_months: el("train-months").valueAsNumber,
-                        test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
-    }
-    const run = await request("/v1/runs", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+    progress.textContent = "Submitting run…";
+    const run = await requestForProject(project, "/v1/runs",
+      {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     el("copy-note").textContent = "";
     await openRun(run);
   } catch (err) {
     el("error").textContent = err.message;
   } finally {
+    progress.textContent = "";
+    el("run-inputs").disabled = false;
+    el("project").disabled = false;
     setWorking(false);
   }
-};
+}
 setup().catch(err => { el("error").textContent = "Could not load run options. Reload to retry. " + err.message; });

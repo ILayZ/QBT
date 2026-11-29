@@ -3,6 +3,7 @@ import csv
 import hashlib
 import shutil
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -44,6 +45,83 @@ def verify_strategy_fields(page):
     page.get_by_text("Execution and strategy settings", exact=True).click()
 
 
+def submit_with_delayed_upload(page):
+    start = page.get_by_role("button", name="Start backtest")
+    evaluation = page.get_by_label("Evaluation", exact=True)
+    strategy = page.get_by_label("Strategy", exact=True)
+    file = page.get_by_label("Market data")
+    progress = page.locator("#submission-progress")
+    upload_url = "**/v1/datasets?*"
+    uploads = []
+
+    def hold_upload(route):
+        uploads.append(route)
+
+    page.route(upload_url, hold_upload)
+    page.get_by_text("Upload metadata", exact=True).click()
+    symbol = page.get_by_label("Symbol")
+    quote = page.get_by_label("Quote currency")
+    symbol.fill(" BTC ")
+    quote.fill(" USD ")
+
+    def is_upload(request):
+        return request.method == "POST" and urlsplit(request.url).path == "/v1/datasets"
+
+    with page.expect_request(is_upload):
+        start.click()
+    expect(progress).to_have_text("Uploading dataset…")
+    expect(progress).to_be_visible()
+    for control in (start, evaluation, strategy, file, symbol, quote):
+        expect(control).to_be_disabled()
+
+    uploads.pop().fulfill(status=503, json={"detail": "Upload temporarily unavailable"})
+    expect(page.locator("#error")).to_have_text("Upload temporarily unavailable")
+    expect(progress).to_be_empty()
+    expect(start).to_be_enabled()
+    expect(evaluation).to_have_value("standard")
+    expect(strategy).to_have_value("all")
+    expect(symbol).to_have_value(" BTC ")
+    expect(quote).to_have_value(" USD ")
+    assert file.evaluate("input => input.files[0].name") == "sample_btc_1h.csv"
+
+    with page.expect_request(is_upload) as uploaded:
+        start.click()
+    expect(progress).to_have_text("Uploading dataset…")
+    assert parse_qs(urlsplit(uploaded.value.url).query) == {"symbol": ["BTC"], "quote_currency": ["USD"]}
+    content = Path("data/sample_btc_1h.csv").read_bytes()
+    assert uploaded.value.post_data_buffer == content
+
+    # Scripted changes bypass the disabled controls and must still leave the payload frozen.
+    evaluation.evaluate("""select => {
+        select.value = "windows";
+        select.dispatchEvent(new Event("change"));
+    }""")
+    expect(strategy).to_have_value("DCA")
+    with page.expect_response(lambda response: response.request.method == "POST"
+                              and urlsplit(response.url).path == "/v1/runs") as received:
+        uploads.pop().continue_()
+    page.unroute(upload_url)
+    response = received.value
+    assert response.status == 202, response.text()
+    payload = response.request.post_data_json
+    assert payload["dataset"] == hashlib.sha256(content).hexdigest()
+    assert "windows" not in payload
+    expected_options = {"strategy": "all", "capital": 1800, "order_amount": 10, "daily_limit": 10,
+                        "min_notional": 1, "limit_includes_fees": False}
+    for name, value in expected_options.items():
+        assert payload["options"][name] == value
+
+    expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+    saved = page.request.get("http://127.0.0.1:8765/v1/runs/" + response.json()["id"]).json()
+    assert saved["dataset"] == payload["dataset"]
+    assert saved["options"].get("windows") is None
+    assert saved["symbol"] == "BTC" and saved["quote_currency"] == "USD"
+    for name, value in payload["options"].items():
+        assert saved["options"][name] == value
+    expect(progress).to_be_empty()
+    expect(evaluation).to_be_enabled()
+
+
 with sync_playwright() as playwright:
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     browser = playwright.chromium.launch(executable_path=chrome)
@@ -56,8 +134,7 @@ with sync_playwright() as playwright:
     page.get_by_label("Order amount").fill("10")
     page.get_by_label("Daily buy limit").fill("10")
     page.get_by_role("spinbutton", name="Minimum order", exact=True).fill("1")
-    page.get_by_role("button", name="Start backtest").click()
-    expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+    submit_with_delayed_upload(page)
     expect(page.get_by_text("Attempt 1 · Artifacts published")).to_be_visible()
     expect(page.get_by_role("progressbar", name="Run progress")).to_be_hidden()
     assert "?run=" in page.url

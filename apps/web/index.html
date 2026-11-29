@@ -13,6 +13,7 @@
 <form id="run-form">
 <h2>New run</h2>
 <p id="copy-note" aria-live="polite"></p>
+<fieldset id="run-inputs">
 <label for="dataset">Saved dataset</label>
 <select id="dataset" aria-describedby="dataset-note"><option value="">Choose a saved dataset</option></select>
 <small id="dataset-note"></small>
@@ -46,7 +47,9 @@
 <label>Slippage (fraction) <input name="slippage" type="number" step="any" min="0" required></label>
 <label>Annual risk-free rate <input name="risk_free" type="number" step="any" required></label>
 </div><label class="check"><input name="limit_includes_fees" type="checkbox"> Include fees in daily limit</label></details>
+</fieldset>
 <button id="start" disabled>Start backtest</button>
+<p id="submission-progress" aria-live="polite"></p>
 <p role="alert" id="error"></p>
 </form>
 <section aria-labelledby="result-title">
