@@ -248,3 +248,23 @@ List available strategies. Use `--verbose` for parameter details.
 ## License
 
 Open-source core. See `LICENSE` (TBD — MIT planned).
+
+### Define a named buy rule
+
+In the workspace, select the user-defined bar rule, set its name, revision, condition and buy amount, then select or upload hourly data. **Edit a copy** opens the original definition for editing. Increase its revision when changing the amount or condition. **Repeat exactly** uses the definition frozen in the original run.
+
+For the CLI, copy `examples/close-above-open.json` and edit its four fields:
+
+```json
+{"name":"CloseAboveOpen","revision":1,"buy_when":"close_above_open","amount":100}
+```
+
+Use a positive integer revision, a positive quote-currency amount and a name starting with an ASCII letter (up to 64 letters, digits or underscores). The two conditions are `close_above_open` and `close_below_open`. Each matching bar schedules one buy at the following open. A flat bar holds and the last bar cannot fill a new signal.
+
+```sh
+qbt run --strategy @examples/close-above-open.json --input data/bar-rule-hourly.csv \
+  --fee 0 --slippage 0 --ledger orders.csv --save-manifest run.json
+qbt replay --manifest run.json --input data/bar-rule-hourly.csv --ledger repeated.csv
+```
+
+The sample's 00:00 UTC close of 12 exceeds its open of 10. At 01:00 the order buys 5 units at 20. Changing the amount to 200 buys 10 units with the same settings. The manifest embeds the complete versioned definition, so replay needs only the dataset and matching QBT executable. To validate without simulating, use `--manifest-only --save-manifest validation.json` with a new output path. Use the same `--strategy @file.json` selection with `qbt walk-forward` on a longer dataset. Each test window starts with an independent account and only uses signals from within that window.

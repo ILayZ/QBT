@@ -29,6 +29,12 @@ if [[ -x "$BIN" ]]; then
   fi
 fi
 
+if python3 scripts/check_bar_rule.py "$BIN"; then
+  ok "versioned bar rule execution, validation and replay"
+else
+  bad "versioned bar rule execution, validation and replay"
+fi
+
 # 2. run (DCA) -> HTML report
 if [[ -x "$BIN" ]]; then
   if "$BIN" run --input "$DATA" --strategy DCA --dca-interval 24 --dca-amount 100 \
