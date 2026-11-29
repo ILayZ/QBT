@@ -21,6 +21,8 @@ from projects import AccountID, ProjectID, access_mode, router
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
 MAX_BYTES = 8 * 1024 * 1024
+OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
+TIMESTAMP_EXAMPLE = "2024-01-01T00:00:00Z"
 DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
@@ -170,7 +172,16 @@ def inspect_dataset(content, file_format):
             raise HTTPException(503, "Dataset validation timed out") from exc
     if result.returncode:
         diagnostic = result.stderr.removeprefix("Error: ").strip()
-        raise HTTPException(422, diagnostic[:2000] or "Invalid dataset")
+        summary = diagnostic.split("\n\nCaused by:", 1)[0]
+        if summary.startswith("Missing ") and summary.endswith(" column"):
+            diagnostic = f"{summary}. Use these exact lowercase column names: {OHLCV_COLUMNS}."
+        elif summary.endswith(": invalid timestamp"):
+            timestamp_type = "an ISO 8601 timestamp" if file_format == "csv" else "a datetime column or ISO 8601 text"
+            diagnostic = f"{summary}. Use {timestamp_type}, for example {TIMESTAMP_EXAMPLE}."
+        elif not diagnostic.startswith(("Bar ", "Price series")) and not summary.endswith("must be numeric"):
+            export = "a comma-separated CSV with a header row" if file_format == "csv" else "a Parquet file"
+            diagnostic = f"Export the data as {export} with these columns: {OHLCV_COLUMNS}.\n{diagnostic}".strip()
+        raise HTTPException(422, diagnostic[:2000])
     return json.loads(result.stdout)
 
 
@@ -228,7 +239,7 @@ async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel =
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     file_format = DATASET_FORMATS.get(media_type)
     if file_format is None:
-        raise HTTPException(415, "Expected text/csv or application/vnd.apache.parquet")
+        raise HTTPException(415, "Export as CSV (text/csv) or Parquet (application/vnd.apache.parquet).")
     content = bytearray()
     async for chunk in request.stream():
         if len(content) + len(chunk) > MAX_BYTES:

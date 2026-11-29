@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -122,10 +123,73 @@ def submit_with_delayed_upload(page):
     expect(evaluation).to_be_enabled()
 
 
+def verify_dataset_validation(page):
+    page.goto("http://127.0.0.1:8765")
+    chooser = page.get_by_label("Market data")
+    picker = page.get_by_label("Saved dataset")
+    validate = page.get_by_role("button", name="Validate and save dataset")
+    message = page.locator("#validation-message")
+    coverage = page.locator("#dataset-note")
+    start = page.get_by_role("button", name="Start backtest")
+    run_requests = []
+    page.on("request", lambda request: run_requests.append(request)
+            if request.method == "POST" and urlsplit(request.url).path == "/v1/runs" else None)
+
+    with page.expect_download() as downloaded:
+        page.get_by_role("link", name="Download sample CSV").click()
+    sample = Path(downloaded.value.path()).read_bytes()
+    expect(validate).to_be_disabled()
+    chooser.set_input_files({"name": "dataset.xlsx", "mimeType": "application/octet-stream", "buffer": b"example"})
+    validate.click()
+    expect(message).to_contain_text("Export your data as a .csv or .parquet file")
+    chooser.set_input_files({"name": "bad-header.csv", "mimeType": "text/csv",
+                             "buffer": sample.replace(b"timestamp", b"Date", 1)})
+    validate.click()
+    expect(message).to_contain_text("Missing timestamp column. Use these exact lowercase column names")
+    expect(picker).to_have_value("")
+
+    page.get_by_label("Evaluation", exact=True).select_option("windows")
+    page.get_by_text("Upload metadata", exact=True).click()
+
+    def validate_csv(name, content):
+        chooser.set_input_files({"name": name, "mimeType": "text/csv", "buffer": content})
+        page.get_by_label("Symbol").fill("ISSUE42")
+        page.get_by_label("Quote currency").fill("EUR")
+        validate.click()
+        expect(message).to_have_text("Dataset validated and saved.")
+        dataset_id = hashlib.sha256(content).hexdigest()
+        expect(picker).to_have_value(dataset_id)
+        expect(page.locator("#dataset-id")).to_have_text(dataset_id)
+        return dataset_id
+
+    short_id = validate_csv("sample-hourly.csv", sample)
+    expect(coverage).to_contain_text("3 hourly bars · 2024-01-01T00:00:00Z to 2024-01-01T02:00:00Z (UTC)")
+    expect(coverage).to_contain_text("Walk-forward requires at least 1,440 hourly bars")
+    start.click()
+    expect(picker).to_be_focused()
+    expect(coverage).to_contain_text("Choose a longer dataset or shorten")
+
+    begin = datetime(2024, 1, 1, 2, tzinfo=timezone(timedelta(hours=2)))
+    rows = [f"{(begin + timedelta(hours=hour)).isoformat()},40,40,40,40,1\n" for hour in range(1440)]
+    longer = sample.splitlines(keepends=True)[0] + "".join(rows).encode()
+    long_id = validate_csv("two-months.csv", longer)
+    versions = picker.locator("option").filter(has_text="ISSUE42 / EUR")
+    expect(versions).to_have_count(2)
+    expect(versions.filter(has_text="3 hourly bars")).to_have_attribute("value", short_id)
+    expect(versions.filter(has_text="1,440 hourly bars")).to_have_attribute("value", long_id)
+    expect(coverage).to_contain_text("2024-01-01T00:00:00Z to 2024-02-29T23:00:00Z (UTC)")
+    expect(coverage).to_contain_text("Fits the selected walk-forward settings")
+    page.get_by_label("Test length").fill("2")
+    expect(coverage).to_contain_text("Walk-forward requires at least 2,160 hourly bars")
+    page.get_by_label("Evaluation", exact=True).select_option("standard")
+    expect(coverage).to_contain_text("Fits full dataset evaluation")
+    assert not run_requests
+
+
 with sync_playwright() as playwright:
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     browser = playwright.chromium.launch(executable_path=chrome)
-    page = browser.new_page(viewport={"width": 390, "height": 844})
+    page = browser.new_page(viewport={"width": 390, "height": 844}, locale="en-US")
     page.goto("http://127.0.0.1:8765")
     verify_strategy_fields(page)
     page.get_by_label("Market data").set_input_files("data/sample_btc_1h.csv")
@@ -354,4 +418,5 @@ with sync_playwright() as playwright:
     page.get_by_role("button", name="Edit a copy").click()
     expect(page.get_by_label("Evaluation", exact=True)).to_have_value("windows")
     expect(page.get_by_label("Test length")).to_have_value("2")
+    verify_dataset_validation(page.context.new_page())
     browser.close()

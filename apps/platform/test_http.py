@@ -219,11 +219,14 @@ def check_invalid_datasets():
     cases = [
         (header, "text/csv", "no bars"),
         (b"not,a,dataset\n1,2,3\n", "text/csv", "Missing timestamp"),
+        (header.replace(b"timestamp", b"Date") + first, "text/csv",
+         "Missing timestamp column. Use these exact lowercase column names: timestamp,open,high,low,close,volume"),
         (header + first + first, "text/csv", "Bar 2: duplicate timestamp"),
         (header + second + first, "text/csv", "Bar 2: timestamp"),
         (header + first + second.replace(b"T01:", b"T02:"), "text/csv", "Bar 2: expected consecutive hourly bars"),
         (header + first + second.replace(b"01:00:00Z", b"01:00:00.000000001Z"), "text/csv", "Bar 2: expected consecutive hourly bars"),
-        (header + first.replace(b"2024-01-01T00:00:00Z", b"invalid"), "text/csv", "Bar 1: invalid timestamp"),
+        (header + first.replace(b"2024-01-01T00:00:00Z", b"invalid"), "text/csv",
+         "Bar 1: invalid timestamp. Use an ISO 8601 timestamp, for example 2024-01-01T00:00:00Z"),
         (header + first.replace(b",40,40,40,40,", b",0,40,40,40,"), "text/csv", "Bar 1: open must be finite and positive"),
         (header + first.replace(b",40,40,40,40,", b",NaN,40,40,40,"), "text/csv", "Bar 1: open must be finite and positive"),
         (header + first.replace(b",40,40,40,40,", b",oops,40,40,40,"), "text/csv", "Bar 1: open must be numeric"),
@@ -231,6 +234,7 @@ def check_invalid_datasets():
         (header + first.replace(b",1\n", b",\n"), "text/csv", "Bar 1: missing volume"),
         ((FIXTURES / "invalid_ohlc.csv").read_bytes(), "text/csv", "Bar 2: low and high must bound open and close"),
         ((FIXTURES / "invalid_ohlc.parquet").read_bytes(), PARQUET, "Bar 2: low and high must bound open and close"),
+        (b"not a Parquet file", PARQUET, "Export the data as a Parquet file"),
     ]
     for data, media_type, diagnostic in cases:
         error = upload(data, media_type, expected=422)
