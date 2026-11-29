@@ -14,6 +14,45 @@ let working = false;
 const formDefaults = new Map();
 const POLL_INTERVAL_MS = 1000;
 
+let invalidField;
+let previousDescription;
+
+function clearFieldError() {
+  if (!invalidField) return;
+  invalidField.removeAttribute("aria-invalid");
+  if (previousDescription === null) invalidField.removeAttribute("aria-describedby");
+  else invalidField.setAttribute("aria-describedby", previousDescription);
+  invalidField = null;
+  el("error").textContent = "";
+}
+
+form.addEventListener("invalid", event => {
+  event.preventDefault();
+  const field = event.target;
+  const firstInvalid = Array.from(form.elements).find(control => control.willValidate && !control.validity.valid);
+  if (field !== firstInvalid) return;
+
+  clearFieldError();
+  for (let section = field.closest("details"); section; section = section.parentElement.closest("details")) {
+    section.open = true;
+  }
+  invalidField = field;
+  previousDescription = field.getAttribute("aria-describedby");
+  field.setAttribute("aria-describedby", [previousDescription, "error"].filter(Boolean).join(" "));
+  field.setAttribute("aria-invalid", "true");
+  const label = field.labels[0]?.firstChild?.textContent.trim();
+  el("error").textContent = label ? label + ": " + field.validationMessage : field.validationMessage;
+  field.focus();
+}, true);
+
+function clearCorrectedFieldError() {
+  if (invalidField && (!invalidField.willValidate || invalidField.validity.valid)) clearFieldError();
+}
+
+form.addEventListener("input", clearCorrectedFieldError);
+form.addEventListener("change", clearCorrectedFieldError);
+form.addEventListener("submit", clearFieldError);
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
@@ -320,6 +359,7 @@ el("edit-copy").onclick = async () => {
     el("symbol").value = "";
     el("quote-currency").value = "";
     showCoverage();
+    clearFieldError();
     el("error").textContent = "";
     el("copy-note").textContent = "Editing a copy of run " + source.id.slice(0, 8) + ".";
     strategy.focus();
