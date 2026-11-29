@@ -540,6 +540,6 @@ with sync_playwright() as playwright:
     expect(page.get_by_label("Test length")).to_have_value("2")
     page.unroute("**/v1/datasets?*")
     verify_dataset_validation(page)
-    page.close()
-    verify_rule_workflow(browser.new_page())
+    page.unroute_all()
+    verify_rule_workflow(page)
     browser.close()
