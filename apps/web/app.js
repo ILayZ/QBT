@@ -326,6 +326,7 @@ function updateRunActions() {
   el("edit-copy").disabled = !optionsReady || working;
   el("repeat-run").disabled = working;
   el("start").disabled = !optionsReady || working;
+  el("validate-dataset").disabled = working || !el("file").files.length;
 }
 
 function setWorking(value) {
@@ -467,7 +468,9 @@ const datasetSelect = el("dataset");
 
 function rememberDataset(dataset) {
   const name = [dataset.symbol, dataset.quote_currency].filter(Boolean).join(" / ");
-  const label = [name, dataset.format.toUpperCase(), dataset.id.slice(0, 12)].filter(Boolean).join(" · ");
+  const coverage = dataset.row_count == null ? "Coverage unknown" :
+    `${hourlyBars(dataset.row_count)} (${dataset.start.slice(0, 10)} to ${dataset.end.slice(0, 10)} UTC)`;
+  const label = [name, coverage, dataset.format.toUpperCase(), dataset.id.slice(0, 12)].filter(Boolean).join(" · ");
   let option = catalog.get(dataset.id)?.option;
   if (option) option.text = label;
   else {
@@ -477,22 +480,60 @@ function rememberDataset(dataset) {
   catalog.set(dataset.id, {dataset, option});
 }
 
+function hourlyBars(count) {
+  return `${count.toLocaleString()} hourly ${count === 1 ? "bar" : "bars"}`;
+}
+
+function selectedWindows() {
+  if (el("evaluation").value !== "windows") return null;
+  return {train_months: el("train-months").valueAsNumber,
+          test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
+}
+
+function requiredBars(windows) {
+  return (windows.train_months + windows.test_months) * 30 * 24;
+}
+
+function coverageError(dataset, windows) {
+  if (!dataset || !windows) return "";
+  if (dataset.row_count == null) return "Re-upload this dataset to validate its coverage for walk-forward.";
+  const required = requiredBars(windows);
+  if (dataset.row_count >= required) return "";
+  return `Walk-forward requires at least ${hourlyBars(required)}. Choose a longer dataset or shorten the history offset or test length.`;
+}
+
 function showCoverage() {
   const saved = catalog.get(datasetSelect.value)?.dataset;
-  el("dataset-note").textContent = !saved ? "" : saved.schema_version === null
-    ? "Saved before upload validation was introduced."
-    : `${saved.row_count.toLocaleString()} hourly bars · ${saved.start} to ${saved.end}`;
+  const windows = selectedWindows();
+  const validMonths = !windows || ["train-months", "test-months", "step-months"].every(id => el(id).validity.valid);
+  let note = "";
+  if (saved) {
+    note = saved.row_count == null ? "Coverage is unavailable for this dataset." :
+      `${hourlyBars(saved.row_count)} · ${saved.start} to ${saved.end} (UTC).`;
+    if (!validMonths) note += " Enter valid window lengths to check coverage.";
+    else if (windows) note += " " + (coverageError(saved, windows) ||
+      `Fits the selected walk-forward settings (${hourlyBars(requiredBars(windows))} required).`);
+    else if (saved.row_count != null) note += " Fits full dataset evaluation.";
+  }
+  el("dataset-note").textContent = note;
+  el("dataset-identity").hidden = !saved;
+  el("dataset-id").textContent = saved?.id ?? "";
+  updateRunActions();
 }
 
 datasetSelect.onchange = () => {
   if (datasetSelect.value) el("file").value = "";
+  el("validation-message").textContent = "";
   showCoverage();
 };
 
 el("file").onchange = () => {
   if (el("file").files.length) datasetSelect.value = "";
+  el("validation-message").textContent = "";
   showCoverage();
 };
+
+el("window-options").addEventListener("input", showCoverage);
 
 request("/v1/datasets").then(({datasets}) => {
   for (const dataset of datasets) {
@@ -563,6 +604,7 @@ async function setup() {
     strategy.options[strategy.options.length - 1].disabled = windows;
     if (windows && strategy.value === catalog.comparison_id) strategy.value = catalog.default_strategy;
     showStrategyFields();
+    showCoverage();
   };
   strategy.addEventListener("change", showStrategyFields);
   showStrategyFields();
@@ -575,6 +617,53 @@ async function setup() {
   updateRunActions();
 }
 
+function setSubmitting(value) {
+  el("run-inputs").disabled = value;
+  el("project").disabled = value;
+  setWorking(value);
+  if (!value) showCoverage();
+}
+
+async function uploadDataset(project, file) {
+  if (!file || file.size === 0 || file.size > 8 * 1024 * 1024) {
+    throw new Error("Select a saved dataset or choose a non-empty CSV or Parquet file up to 8 MiB.");
+  }
+  const extension = file.name.match(/\.(csv|parquet)$/i)?.[1].toLowerCase();
+  if (!extension) {
+    throw new Error("Export your data as a .csv or .parquet file, then choose the exported file.");
+  }
+  const contentType = extension === "parquet" ? "application/vnd.apache.parquet" : "text/csv";
+  const uploadQuery = new URLSearchParams();
+  const symbol = el("symbol").value.trim();
+  const quote = el("quote-currency").value.trim();
+  if (symbol) uploadQuery.set("symbol", symbol);
+  if (quote) uploadQuery.set("quote_currency", quote);
+  const dataset = await requestForProject(project, "/v1/datasets?" + uploadQuery,
+    {method:"POST", headers:{"Content-Type":contentType}, body:file});
+  rememberDataset(dataset);
+  datasetSelect.value = dataset.id;
+  el("file").value = "";
+  el("symbol").value = "";
+  el("quote-currency").value = "";
+  return dataset;
+}
+
+el("validate-dataset").onclick = async () => {
+  if (working) return;
+  const file = el("file").files[0];
+  const message = el("validation-message");
+  message.textContent = "Validating dataset…";
+  setSubmitting(true);
+  try {
+    await uploadDataset(await projectReady, file);
+    message.textContent = "Dataset validated and saved.";
+  } catch (err) {
+    message.textContent = err.message;
+  } finally {
+    setSubmitting(false);
+  }
+};
+
 async function submitRun(event, project) {
   event.preventDefault();
   if (working || !optionsReady) return;
@@ -582,7 +671,7 @@ async function submitRun(event, project) {
   const file = el("file").files[0];
   const datasetId = datasetSelect.value;
   el("error").textContent = "";
-  if (!datasetId && (!file || file.size === 0 || file.size > 8 * 1024 * 1024)) {
+  if (!datasetId && !file) {
     el("error").textContent = "Select a saved dataset or choose a non-empty CSV or Parquet file up to 8 MiB.";
     return;
   }
@@ -591,33 +680,21 @@ async function submitRun(event, project) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }
   const payload = {dataset: datasetId, options};
-  if (el("evaluation").value === "windows") {
-    payload.windows = {train_months: el("train-months").valueAsNumber,
-                      test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
-  }
-  const uploadQuery = new URLSearchParams();
-  const symbol = el("symbol").value.trim();
-  const quote = el("quote-currency").value.trim();
-  if (symbol) uploadQuery.set("symbol", symbol);
-  if (quote) uploadQuery.set("quote_currency", quote);
+  const windows = selectedWindows();
+  if (windows) payload.windows = windows;
   const progress = el("submission-progress");
-  setWorking(true);
-  el("run-inputs").disabled = true;
-  el("project").disabled = true;
+  el("validation-message").textContent = "";
+  setSubmitting(true);
+  let incompatible = false;
   try {
+    let dataset = catalog.get(datasetId)?.dataset;
     if (!datasetId) {
       progress.textContent = "Uploading dataset…";
-      const contentType = /\.parquet$/i.test(file.name) ? "application/vnd.apache.parquet" : "text/csv";
-      const dataset = await requestForProject(project, "/v1/datasets?" + uploadQuery,
-        {method:"POST", headers:{"Content-Type":contentType}, body:file});
+      dataset = await uploadDataset(project, file);
       payload.dataset = dataset.id;
-      rememberDataset(dataset);
-      datasetSelect.value = dataset.id;
-      el("file").value = "";
-      showCoverage();
-      el("symbol").value = "";
-      el("quote-currency").value = "";
     }
+    incompatible = Boolean(coverageError(dataset, windows));
+    if (incompatible) return;
     progress.textContent = "Submitting run…";
     if (copySource) payload.origin_run_id = copySource;
     const run = await requestForProject(project, "/v1/runs",
@@ -631,9 +708,8 @@ async function submitRun(event, project) {
     el("error").textContent = err.message;
   } finally {
     progress.textContent = "";
-    el("run-inputs").disabled = false;
-    el("project").disabled = false;
-    setWorking(false);
+    setSubmitting(false);
+    if (incompatible) datasetSelect.focus();
   }
 }
 setup().catch(err => { el("error").textContent = "Could not load run options. Reload to retry. " + err.message; });

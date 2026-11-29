@@ -15,9 +15,13 @@
 <fieldset id="run-inputs">
 <label for="dataset">Saved dataset</label>
 <select id="dataset" aria-describedby="dataset-note"><option value="">Choose a saved dataset</option></select>
-<small id="dataset-note"></small>
+<small id="dataset-note" aria-live="polite"></small>
+<small id="dataset-identity" hidden>Dataset ID <code id="dataset-id"></code></small>
 <label>Market data <input type="file" id="file" accept=".csv,.parquet,text/csv,application/vnd.apache.parquet" aria-describedby="file-note"></label>
-<small id="file-note">Upload hourly OHLCV data in CSV or Parquet, up to 8 MiB.</small>
+<p id="file-note"><small>Upload a CSV or Parquet file up to 8 MiB with these exact column names.<br>
+<code>timestamp,open,high,low,close,volume</code><br>
+Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalizes timestamps to UTC. List bars in order, exactly one hour apart.</small></p>
+<a href="/ui/sample-hourly.csv" download>Download sample CSV</a>
 <details>
 <summary>Upload metadata</summary>
 <div class="fields">
@@ -25,12 +29,14 @@
 <label>Quote currency <input id="quote-currency" maxlength="64" placeholder="Optional"></label>
 </div>
 </details>
+<button type="button" id="validate-dataset" disabled>Validate and save dataset</button>
+<p id="validation-message" aria-live="polite"></p>
 <label for="evaluation">Evaluation</label>
 <select id="evaluation"><option value="standard">Full dataset</option><option value="windows">Walk-forward</option></select>
 <fieldset id="window-options" hidden disabled><legend>Windows (30-day months)</legend>
-<label>History offset <input id="train-months" type="number" min="1" step="1" required value="1"></label>
-<label>Test length <input id="test-months" type="number" min="1" step="1" required value="1"></label>
-<label>Window step <input id="step-months" type="number" min="1" step="1" required value="1"></label>
+<label>History offset <input id="train-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
+<label>Test length <input id="test-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
+<label>Window step <input id="step-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
 </fieldset>
 <p id="copy-note" aria-live="polite"></p>
 <label for="strategy">Strategy</label>

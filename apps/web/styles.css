@@ -7,6 +7,7 @@ form,section{padding:clamp(1rem,3vw,2rem);background:white;border:1px solid var(
 #run-inputs{border:0;margin:0;min-width:0;padding:0}
 label{display:block;font-weight:600;font-size:.9rem;margin-top:1rem}input,select,button{font:inherit}
 #project-control[hidden]{display:none}#project-control{max-width:20rem;margin:0 0 1.25rem}
+#file-note{margin:.4rem 0}#file-note code,#dataset-id{overflow-wrap:anywhere}#dataset-identity:not([hidden]){display:block}
 input:not([type=checkbox]),select{width:100%;display:block;padding:.65rem;margin-top:.3rem;border:1px solid #879c9d;color:var(--ink);border-radius:5px;background:#fff}
 .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1rem}small,dt{color:#455d62}details{margin:1.3rem 0;border-block:1px solid var(--line);padding:.9rem 0}summary{cursor:pointer;font-weight:600}
 button{border:0;border-radius:5px;padding:.65rem 1rem;background:var(--accent);color:white;cursor:pointer;font-weight:600}button:disabled{opacity:.55;cursor:wait}
