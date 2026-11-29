@@ -45,6 +45,9 @@ impl RunSpec {
         );
         ensure!(!self.strategies.is_empty(), "Select at least one strategy");
         for strategy in &self.strategies {
+            if let Strategy::BarRuleV1(rule) = strategy {
+                rule.validate()?;
+            }
             if let Strategy::Custom { name, .. } = strategy {
                 bail!(
                     "Unsupported Custom strategy {name:?}. Use a built-in strategy listed by `qbt strategies`."

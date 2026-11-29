@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
 use qbt_engine::data::PriceSeries;
@@ -8,6 +8,7 @@ use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
     DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, strategy_catalog,
 };
+use qbt_engine::strategy::{BarRule, Strategy};
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{RunManifest, distinct_paths};
@@ -67,7 +68,7 @@ pub struct RunArgs {
     /// percent below trailing high required by DipDCA
     #[argh(option, default = "DEFAULT_DIP_PERCENT")]
     pub dip_percent: f64,
-    /// strategy name
+    /// built-in strategy name or @path to a user rule JSON file
     #[argh(option, default = "DEFAULT_STRATEGY.to_string()")]
     pub strategy: String,
     /// DCA interval in hours
@@ -183,7 +184,7 @@ pub struct WalkForwardArgs {
     /// percent below trailing high required by DipDCA
     #[argh(option, default = "DEFAULT_DIP_PERCENT")]
     pub dip_percent: f64,
-    /// strategy name
+    /// built-in strategy name or @path to a user rule JSON file
     #[argh(option, default = r#""MomentumSMA".to_string()"#)]
     pub strategy: String,
     /// DCA interval in hours
@@ -304,6 +305,18 @@ impl SimulationOptions {
         let strategies = names
             .iter()
             .map(|name| {
+                if let Some(path) = name.strip_prefix('@') {
+                    anyhow::ensure!(
+                        self.budget.entry_amount.is_none(),
+                        "Set amount in the rule definition"
+                    );
+                    let file =
+                        std::fs::File::open(path).with_context(|| format!("Open rule {path}"))?;
+                    let rule: BarRule =
+                        serde_json::from_reader(file).context("Invalid bar rule JSON")?;
+                    rule.validate()?;
+                    return Ok(Strategy::BarRuleV1(rule));
+                }
                 builtin_strategy(
                     name,
                     self.dca_interval,
@@ -358,6 +371,7 @@ impl RunArgs {
         };
         let series = PriceSeries::from_path(&self.input, series_symbol(&dataset_metadata))?;
         distinct_paths(&[
+            self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
             Some(&self.output),
             self.ledger.as_deref(),
@@ -523,6 +537,7 @@ fn render(
 impl WalkForwardArgs {
     pub fn execute(&self) -> Result<()> {
         distinct_paths(&[
+            self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
             Some(&self.output),
             self.summary.as_deref(),
@@ -652,6 +667,7 @@ impl StrategiesArgs {
             println!("{}", serde_json::to_string_pretty(&strategy_catalog())?);
             return Ok(());
         }
+        println!("• User rule - pass --strategy @path/to/rule.json (see README)");
         for strategy in &STRATEGIES {
             println!("• {} - {}", strategy.id, strategy.description);
             if self.verbose {
