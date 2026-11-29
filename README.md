@@ -30,14 +30,18 @@ Fast, reproducible, and yours.
 
 ## Install
 
-Build from source (requires Rust stable):
+On Debian or Ubuntu, install the native build dependencies and make sure Rust stable is available (for example, through [rustup](https://rustup.rs/)):
 
 ```bash
-git clone <repo-url> qbt
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libfontconfig1-dev
+git clone https://github.com/ILayZ/QBT.git qbt
 cd qbt
 cargo build --release
-# binary at: target/release/qbt
+export PATH="$PWD/target/release:$PATH"
 ```
+
+The build creates `target/release/qbt`. The `PATH` command makes `qbt` available to the examples below while you remain in this repository. Each run writes its HTML report to the path given by `--output` (or `report.html` by default).
 
 The [local HTTP service](apps/platform/README.md) validates and catalogs CSV and Parquet datasets, queues runs and serves reports, order ledgers and replay manifests.
 
@@ -68,6 +72,8 @@ qbt walk-forward \
   --train 1 --test 1 --step 1 \
   --output wf_report.html
 ```
+
+The DCA run writes `report.html` in the repository directory. Change `--output` to choose another report path.
 
 ## Input data format
 
@@ -149,13 +155,14 @@ A set of only break-even trades leaves profit factor undefined.
 ### Save and replay a run
 
 ```bash
-qbt run --input data/sample_btc_1h.csv --strategy all --capital 1800 \\
-  --order-amount 10 --daily-limit 10 --save-manifest experiment.json
-qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \\
+qbt run --input data/sample_btc_1h.csv --strategy all --capital 1800 \
+  --order-amount 10 --daily-limit 10 --ledger orders.csv \
+  --output comparison.html --save-manifest experiment.json
+qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
   --ledger replay.csv --output replay.html
 ```
 
-Choose a new manifest filename for each saved run. The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Preserve the binary and the dataset with the manifest. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
+The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
 
 ### Strategy catalog
 
