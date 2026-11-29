@@ -135,6 +135,34 @@ jobs:
           python apps/platform/test_worker_recovery.py
           python apps/platform/test_project_isolation.py
 
+      - name: Verify private object publication and signed link expiration
+        env:
+          DATABASE_URL: postgresql://postgres:qbt@127.0.0.1:5432/qbt
+          QBT_TEST_OBJECT_ENDPOINT: http://127.0.0.1:19000
+          QBT_TEST_OBJECT_BUCKET: qbt-test
+          AWS_ACCESS_KEY_ID: qbt-ci-user
+          AWS_SECRET_ACCESS_KEY: qbt-ci-test-only-secret
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          python -m pip install 'httpx>=0.27,<1'
+          storage_dir=$(mktemp -d)
+          cd "$storage_dir"
+          curl -fLsS --retry 3 -o rustfs.zip \
+            https://github.com/rustfs/rustfs/releases/download/1.0.5/rustfs-linux-x86_64-gnu-v1.0.5.zip
+          echo '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0  rustfs.zip' | sha256sum -c -
+          unzip -q rustfs.zip rustfs
+          chmod +x rustfs
+          mkdir data
+          RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+            ./rustfs server --address 127.0.0.1:19000 "$storage_dir/data" >rustfs.log 2>&1 &
+          storage_pid=$!
+          trap 'kill "$storage_pid" 2>/dev/null || true' EXIT
+          cd "$GITHUB_WORKSPACE"
+          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
+            "$QBT_TEST_OBJECT_ENDPOINT/health" || { cat "$storage_dir/rustfs.log"; exit 1; }
+          python -c 'import boto3, os; boto3.client("s3", endpoint_url=os.environ["QBT_TEST_OBJECT_ENDPOINT"]).create_bucket(Bucket=os.environ["QBT_TEST_OBJECT_BUCKET"])'
+          python apps/platform/test_object_storage.py -v
+
       - name: Save sample comparison report and order journal
         uses: actions/upload-artifact@v4
         with:

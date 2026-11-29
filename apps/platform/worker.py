@@ -15,6 +15,7 @@ from uuid import uuid4
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
+import object_storage as storage
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
 MAX_ATTEMPTS = 3
@@ -123,11 +124,12 @@ def read_progress(path):
 
 def simulate(run, work, settings):
     with connect(connect_timeout=5) as db:
-        dataset = db.execute("""
-            SELECT csv, format, symbol, quote_currency FROM qbt_datasets WHERE project_id = %s AND id = %s
+        dataset = db.execute(f"""
+            SELECT csv, format, symbol, quote_currency, {storage.REFERENCE_FIELDS}
+            FROM qbt_datasets WHERE project_id = %s AND id = %s
         """, (run["project_id"], run["dataset"])).fetchone()
     source = work / f"input.{dataset['format']}"
-    source.write_bytes(dataset["csv"])
+    source.write_bytes(storage.read_content(dataset, "csv"))
     manifest = work / "manifest.json"
     if run["resolved_spec"] is None:
         options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
@@ -187,8 +189,24 @@ def simulate(run, work, settings):
                 proc.communicate()
 
 
-def finish(run, work, error=None, *, error_class=None):
-    with connect(connect_timeout=5) as db:
+def stage_run_artifacts(db, store, run, work, names, settings):
+    keys = storage.artifact_keys(db, run["project_id"], run["id"], run["attempt"], names)
+    references = {}
+    for name, key in keys.items():
+        if settings and not renew(run, settings.lease, timeout=min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)):
+            return None
+        references[name] = storage.stage(db, store, key, (work / name).read_bytes(), ARTIFACTS[name], attachment=name)
+    return references
+
+
+def finish(run, work, error=None, *, error_class=None, settings=None):
+    names = ("report.html", "summary.json", "manifest.json") if "windows" in run["options"] else ARTIFACTS
+    store = storage.configured_store() if error is None else None
+    with connect(connect_timeout=5) as db, db.transaction():
+        if store is not None:
+            references = stage_run_artifacts(db, store, run, work, names, settings)
+            if references is None:
+                return False
         if not lock_attempt(db, run):
             return False
         current = db.execute("""
@@ -198,10 +216,14 @@ def finish(run, work, error=None, *, error_class=None):
         """, ("failed" if error is not None else "succeeded", error, error_class, run["id"])).fetchone()
         if current is None:
             return False
-        if error is None:
-            names = ("report.html", "summary.json", "manifest.json") if "windows" in run["options"] else ARTIFACTS
+        if store is not None:
+            with db.cursor() as cursor:
+                cursor.executemany(f"""
+                    INSERT INTO qbt_artifacts (run_id, name, {storage.REFERENCE_FIELDS}) VALUES (%s, %s, %s, %s, %s)
+                """, [(run["id"], name, *ref) for name, ref in references.items()])
+        elif error is None:
             for name in names:
-                db.execute("INSERT INTO qbt_artifacts VALUES (%s, %s, %s)",
+                db.execute("INSERT INTO qbt_artifacts (run_id, name, content) VALUES (%s, %s, %s)",
                            (run["id"], name, (work / name).read_bytes()))
         return True
 
@@ -213,7 +235,10 @@ def process(run, settings):
             work = Path(tmp)
             if simulate(run, work, settings):
                 error_class = "publication"
-                finish(run, work)
+                finish(run, work, settings=settings)
+    except storage.StorageError as exc:
+        # Let the lease expire so a transient storage failure can be retried.
+        LOGGER.warning("Worker object operation failed for run %s: %s", run["id"], exc)
     except subprocess.TimeoutExpired as exc:
         finish(run, None, str(exc), error_class="execution_timeout")
     except ValueError as exc:

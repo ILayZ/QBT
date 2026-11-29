@@ -6,6 +6,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
+from object_storage import initialize_storage
+
 BINARY = Path(os.environ.get("QBT_BINARY", "target/release/qbt")).resolve()
 LOCAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
 ARTIFACTS = {
@@ -111,6 +113,7 @@ def initialize():
                     WHERE idempotency_key IS NOT NULL;
                 CREATE INDEX qbt_runs_history ON qbt_runs (project_id, created_at DESC, id DESC);
             """)
+        initialize_storage(db)
 
 
 def option_flags(options):
