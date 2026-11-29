@@ -337,6 +337,7 @@ impl ReplayArgs {
         let series =
             PriceSeries::from_path(&self.input, series_symbol(&manifest.dataset_metadata))?;
         manifest.verify(&series)?;
+        manifest.spec.validate()?;
         if let Some(windows) = &manifest.windows {
             anyhow::ensure!(
                 self.ledger.is_none() && self.equity.is_none(),

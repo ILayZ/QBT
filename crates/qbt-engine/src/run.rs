@@ -1,7 +1,7 @@
 use crate::backtest::{BacktestConfig, BacktestResult, Backtester, BuyBudget, OrderEvent};
 use crate::data::PriceSeries;
 use crate::strategy::Strategy;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub use crate::strategy::catalog::{BUILTINS, builtin_strategy};
@@ -36,6 +36,24 @@ pub struct RunSpec {
 impl RunSpec {
     pub const VERSION: u32 = 1;
 
+    /// Check that all requested strategies can run before starting simulation or creating reports.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == Self::VERSION,
+            "Unsupported RunSpec version {}",
+            self.version
+        );
+        ensure!(!self.strategies.is_empty(), "Select at least one strategy");
+        for strategy in &self.strategies {
+            if let Strategy::Custom { name, .. } = strategy {
+                bail!(
+                    "Unsupported Custom strategy {name:?}. Use a built-in strategy listed by `qbt strategies`."
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Execute strategies on independent accounts. Emit ledger events only for selected strategies.
     pub fn execute(
         &self,
@@ -52,12 +70,7 @@ impl RunSpec {
         mut record: impl FnMut(&str, OrderEvent) -> Result<()>,
         mut progress: impl FnMut(RunProgress),
     ) -> Result<Vec<BacktestResult>> {
-        ensure!(
-            self.version == Self::VERSION,
-            "Unsupported RunSpec version {}",
-            self.version
-        );
-        ensure!(!self.strategies.is_empty(), "Select at least one strategy");
+        self.validate()?;
         let bt = Backtester::new(self.config.clone());
         let total = self.strategies.len() + usize::from(self.include_benchmarks) * 2;
         if total == 1 {
