@@ -418,5 +418,6 @@ with sync_playwright() as playwright:
     page.get_by_role("button", name="Edit a copy").click()
     expect(page.get_by_label("Evaluation", exact=True)).to_have_value("windows")
     expect(page.get_by_label("Test length")).to_have_value("2")
-    verify_dataset_validation(page.context.new_page())
+    page.unroute("**/v1/datasets?*")
+    verify_dataset_validation(page)
     browser.close()
