@@ -173,9 +173,21 @@ of hourly execution bars with a funded reserve and no purchase.
 | `--test` | `6` | Test window (months) |
 | `--step` | `6` | Step (months) |
 | `--output` | `walk_forward_report.html` | Output HTML |
-| `--summary` | optional | Versioned JSON with UTC window boundaries and metrics |
+| `--summary` | optional | Versioned JSON with resolved settings, UTC window boundaries and metrics |
 
-Each window starts with fresh capital and strategy state. One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
+Pass the same strategy and simulation flags to `run` and `walk-forward` to evaluate the same setup across independent windows.
+
+```bash
+qbt run --input data/sample_btc_1h.csv --strategy DCA --capital 1800 \
+  --order-amount 10 --daily-limit 10 --output full.html
+qbt walk-forward --input data/sample_btc_1h.csv --strategy DCA --capital 1800 \
+  --order-amount 10 --daily-limit 10 --train 1 --test 1 --step 1 \
+  --output windows.html --summary windows.json
+```
+
+Each window starts with fresh capital, budget and strategy state. In this example, each test starts with 1,800 in cash and a 10-unit buy cap per UTC execution day. `walk-forward` also accepts `--dca-interval`, `--dca-amount`, `--dip-lookback`, `--dip-percent`, `--fee`, `--slippage`, `--risk-free`, `--min-notional`, and `--limit-includes-fees` with the same meanings and defaults as `run`. Use `--summary` to record the resolved strategy, capital, fees, slippage, and budget under `spec`.
+
+One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
 ### `report`
 
