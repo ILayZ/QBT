@@ -130,6 +130,22 @@ Buy and hold invests the initial balance at the first executable open, with the
 same fee, slippage and order minimum; the daily allocation limit applies only
 to the five strategies.
 
+### Performance ratios
+
+Undefined ratios appear as `N/A` in HTML and `null` in JSON. Sharpe requires
+positive return volatility, Sortino requires positive downside deviation, and
+Calmar requires positive maximum drawdown. A constant equity curve has zero
+return, volatility, and drawdown, so all three ratios are undefined. The engine's
+walk-forward mean Sharpe uses windows with finite Sharpe values and is undefined
+when every window has an undefined Sharpe ratio.
+
+Win rate and profit factor are undefined until the first closed trade. Win rate
+counts profitable closes as a fraction of all closes, including losses and
+break-even trades. Profit factor divides realized gains by absolute realized
+losses. Closed losses with zero gains yield a profit factor of zero. Realized gains
+with zero losses yield `∞ (no realized losses)` in HTML and `"infinite"` in JSON.
+A set of only break-even trades leaves profit factor undefined.
+
 ### Save and replay a run
 
 ```bash

@@ -524,7 +524,9 @@ fn render_windows(
                     "bounds": bounds, "strategy": run.strategy_name,
                     "initial_capital": run.initial_capital, "final_equity": run.final_value,
                     "total_return": run.total_return, "max_drawdown": run.max_drawdown,
-                    "sharpe_ratio": run.sharpe_ratio, "completed_trades": run.num_trades
+                    "sharpe_ratio": run.sharpe_ratio, "sortino_ratio": run.sortino_ratio,
+                    "calmar_ratio": run.calmar_ratio, "win_rate": run.win_rate,
+                    "profit_factor": run.profit_factor, "completed_trades": run.num_trades
                 })
             })
             .collect();
