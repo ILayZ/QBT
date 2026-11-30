@@ -2,13 +2,13 @@ use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
 use qbt_engine::data::PriceSeries;
-use qbt_engine::report::json::DatasetMetadata;
 use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy};
 use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
     DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, strategy_catalog,
 };
 use qbt_engine::strategy::{BarRule, Strategy};
+use qbt_report::json::DatasetMetadata;
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{RunManifest, distinct_paths};
@@ -473,7 +473,7 @@ fn render(
     metadata: &DatasetMetadata,
     paths: &ReportPaths<'_>,
 ) -> Result<()> {
-    use qbt_engine::report::ReportData;
+    use qbt_report::ReportData;
     use std::io::{BufWriter, Write};
 
     let mut progress = ProgressFile::from_environment();
@@ -515,10 +515,10 @@ fn render(
         w.flush()?;
     }
     if let Some(path) = paths.summary {
-        qbt_engine::report::json::summary_with_metadata(path, &results, metadata)?;
+        qbt_report::json::summary_with_metadata(path, &results, metadata)?;
     }
     if let Some(path) = paths.equity {
-        qbt_engine::report::json::equity(path, series, &results)?;
+        qbt_report::json::equity(path, series, &results)?;
     }
     let report = ReportData::with_currency(
         &results,
@@ -616,7 +616,7 @@ fn render_windows(
     progress.rendering();
 
     let results = &result.out_of_sample_results;
-    qbt_engine::report::ReportData::walk_forward(&result, quote_currency)?.write_html(output)?;
+    qbt_report::ReportData::walk_forward(&result, quote_currency)?.write_html(output)?;
     if let Some(path) = summary {
         use serde_json::json;
         let windows: Vec<_> = results

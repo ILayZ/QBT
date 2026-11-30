@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use qbt_engine::backtest::BacktestResult;
-use qbt_engine::report::{HtmlReport, ReportData};
+use qbt_report::{HtmlReport, ReportData};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::fs::{self, File};
