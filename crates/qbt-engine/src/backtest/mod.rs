@@ -642,14 +642,7 @@ impl Backtester {
                         amount,
                         minimum,
                     ) {
-                        SellDecision::NoPosition => record(event(
-                            "sell",
-                            "no_position",
-                            exec_price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?,
+                        SellDecision::NoPosition => {}
                         SellDecision::BelowMinimum { price } => {
                             record(event(
                                 "sell",
@@ -679,18 +672,7 @@ impl Backtester {
                         }
                     }
                 }
-                Signal::Buy { .. } | Signal::BuyReserve => {
-                    skipped_buys += 1;
-                    record(event(
-                        "buy",
-                        "position_open",
-                        exec_price,
-                        0.0,
-                        0.0,
-                        portfolio.cash,
-                    ))?;
-                }
-                Signal::Hold => {}
+                Signal::Buy { .. } | Signal::BuyReserve | Signal::Hold => {}
             }
 
             if execution.reserve > 0.0 && !dip_filled {
@@ -869,8 +851,7 @@ impl Backtester {
 fn calculate_metrics(equity: &[f64], trades: &[Trade], risk_free_rate: f64) -> BacktestResult {
     let returns: Vec<_> = equity.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
     let pnls: Vec<_> = trades.iter().filter_map(|t| t.pnl).collect();
-    let metrics =
-        PerformanceMetrics::calculate(equity, &returns, risk_free_rate, 8760.0, &[], &pnls);
+    let metrics = PerformanceMetrics::calculate(equity, &returns, risk_free_rate, 8760.0, &pnls);
 
     BacktestResult {
         strategy_name: String::new(),
@@ -1307,5 +1288,72 @@ mod tests {
         let result = bt.run(&series, &strategy).unwrap();
         assert_eq!(result.final_value, bt.config.initial_capital);
         assert_eq!(result.total_return, 0.0);
+    }
+
+    #[test]
+    fn single_position_buys_while_holding_are_not_journaled() {
+        let series = make_series(vec![100.0, 100.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0]);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 2,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            initial_capital: 1000.0,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            risk_free_rate: 0.0,
+        });
+        let mut events = Vec::new();
+        let result = bt
+            .run_with_budget(&series, &strategy, &BuyBudget::default(), |e| {
+                events.push((e.side, e.status));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(events, vec![("buy", "filled")]);
+        assert_eq!(result.skipped_buys, 0);
+    }
+
+    #[test]
+    fn sell_while_flat_is_not_journaled() {
+        let series = make_series(vec![100.0, 100.0, 100.0, 90.0, 80.0, 70.0]);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 2,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::default();
+        let mut events = Vec::new();
+        let result = bt
+            .run_with_budget(&series, &strategy, &BuyBudget::default(), |e| {
+                events.push((e.side, e.status));
+                Ok(())
+            })
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(result.skipped_buys, 0);
+    }
+
+    #[test]
+    fn vol_adjusted_dca_rejects_invalid_settings_before_simulation() {
+        let series = make_series(vec![100.0; 30]);
+        let bt = Backtester::default();
+        let invalid = [
+            (0.0, 24, 2.0),
+            (f64::NAN, 24, 2.0),
+            (-1.0, 24, 2.0),
+            (1.0, 0, 2.0),
+            (1.0, 24, -0.5),
+            (1.0, 24, f64::INFINITY),
+        ];
+        for (base_amount, vol_lookback, vol_multiplier_max) in invalid {
+            let strategy = Strategy::VolAdjustedDCA {
+                base_amount,
+                vol_lookback,
+                vol_multiplier_max,
+            };
+            assert!(bt.run(&series, &strategy).is_err(), "{strategy:?}");
+        }
     }
 }

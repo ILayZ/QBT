@@ -214,6 +214,8 @@ Each window starts with fresh capital, budget and strategy state. In this exampl
 
 One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
+`walk-forward` evaluates fixed parameters on rolling test windows. The train window is only a history offset: nothing is fitted on it, and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
+
 ### `report`
 
 Save the report data with `run --report-data`, then regenerate the HTML

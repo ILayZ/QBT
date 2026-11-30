@@ -202,6 +202,25 @@ impl Strategy {
                 "DipDCA requires at least two closes and a drop between 0 and 100 percent"
             );
         }
+        if let Strategy::VolAdjustedDCA {
+            base_amount,
+            vol_lookback,
+            vol_multiplier_max,
+        } = self
+        {
+            anyhow::ensure!(
+                base_amount.is_finite() && *base_amount > 0.0,
+                "VolAdjustedDCA base amount must be finite and positive"
+            );
+            anyhow::ensure!(
+                *vol_lookback >= 1,
+                "VolAdjustedDCA volatility lookback must be at least one hour"
+            );
+            anyhow::ensure!(
+                vol_multiplier_max.is_finite() && *vol_multiplier_max >= 0.0,
+                "VolAdjustedDCA volatility multiplier maximum must be finite and non-negative"
+            );
+        }
         Ok(())
     }
 }
