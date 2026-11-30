@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
+TOKEN_PBKDF2_ITERATIONS = int(os.environ.get("QBT_TOKEN_PBKDF2_ITERATIONS", "600000"))
+TOKEN_PBKDF2_DKLEN = 32
+TOKEN_PEPPER = os.environ.get("QBT_TOKEN_PEPPER", "qbt-default-token-pepper").encode("utf-8")
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
@@ -17,7 +21,13 @@ Credentials = Annotated[HTTPBasicCredentials | None, Depends(basic)]
 
 
 def token_digest(token):
-    return hashlib.sha256(token.encode("ascii")).digest()
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        token.encode("utf-8"),
+        TOKEN_PEPPER,
+        TOKEN_PBKDF2_ITERATIONS,
+        dklen=TOKEN_PBKDF2_DKLEN,
+    )
 
 
 def access_mode():
