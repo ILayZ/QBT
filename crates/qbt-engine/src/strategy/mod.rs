@@ -1,20 +1,29 @@
 mod bar_rule;
 pub mod catalog;
 pub use bar_rule::BarRule;
+#[cfg(test)]
 mod dca;
+#[cfg(test)]
 mod dip_dca;
 mod indicators;
+#[cfg(test)]
 mod momentum_sma;
+#[cfg(test)]
 mod regime_switch;
+mod runtime;
+#[cfg(test)]
 mod vol_adjusted_dca;
 
 pub use indicators::{detect_regime, rolling_vol, sma};
 
 use self::catalog::{DCA_ID, DIP_DCA_ID, MOMENTUM_SMA_ID, REGIME_SWITCH_ID, VOL_ADJUSTED_DCA_ID};
+#[cfg(test)]
 use crate::data::PriceSeries;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt;
+
+pub use runtime::{BarContext, PortfolioView, PositionPolicy, StrategyRuntime};
+pub(crate) use runtime::{buy_and_hold_runtime, cash_runtime};
 
 /// Strategy definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,12 +100,6 @@ impl Signal {
 /// The backtester treats any Sell amount >= f64::MAX / 2 as a full-position exit.
 pub const SELL_ALL: f64 = f64::MAX;
 
-/// Strategy trait (for future extensibility)
-pub trait StrategyEngine: Send + Sync {
-    fn name(&self) -> &str;
-    fn generate_signals(&self, series: &PriceSeries, params: &HashMap<String, f64>) -> Vec<Signal>;
-}
-
 impl Strategy {
     pub fn name(&self) -> &str {
         match self {
@@ -110,7 +113,8 @@ impl Strategy {
         }
     }
 
-    pub fn generate_signals(&self, series: &PriceSeries) -> Vec<Signal> {
+    #[cfg(test)]
+    pub(crate) fn generate_signals(&self, series: &PriceSeries) -> Vec<Signal> {
         match self {
             Strategy::DipDCA {
                 lookback_hours,
@@ -160,6 +164,45 @@ impl Strategy {
                 vec![Signal::Hold; series.len()]
             }
         }
+    }
+
+    pub fn runtime(&self) -> Box<dyn StrategyRuntime> {
+        runtime::for_strategy(self)
+    }
+
+    pub fn position_policy(&self) -> PositionPolicy {
+        match self {
+            Strategy::MomentumSMA { .. } | Strategy::RegimeSwitch { .. } => PositionPolicy::Single,
+            _ => PositionPolicy::Accumulate,
+        }
+    }
+
+    pub fn daily_reserve(&self) -> Option<f64> {
+        match self {
+            Strategy::DipDCA {
+                daily_allocation, ..
+            } => Some(*daily_allocation),
+            _ => None,
+        }
+    }
+
+    pub fn validate_runtime(&self) -> anyhow::Result<()> {
+        if let Strategy::DipDCA {
+            daily_allocation,
+            lookback_hours,
+            drop_fraction,
+        } = self
+        {
+            anyhow::ensure!(
+                daily_allocation.is_finite() && *daily_allocation > 0.0,
+                "Daily allocation must be finite and positive"
+            );
+            anyhow::ensure!(
+                *lookback_hours >= 2 && *drop_fraction > 0.0 && *drop_fraction < 1.0,
+                "DipDCA requires at least two closes and a drop between 0 and 100 percent"
+            );
+        }
+        Ok(())
     }
 }
 
