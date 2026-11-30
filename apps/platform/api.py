@@ -414,7 +414,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
             SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy, options->'windows' AS windows,
-                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind
+                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()

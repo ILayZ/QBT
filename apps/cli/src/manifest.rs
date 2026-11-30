@@ -67,15 +67,28 @@ impl RunManifest {
     }
 
     pub fn verify(&self, series: &PriceSeries) -> Result<()> {
-        ensure!(self.version == 1, "Unsupported manifest version");
+        ensure!(
+            self.version == 1,
+            "Unsupported manifest version {} (this QBT reads version 1)",
+            self.version
+        );
         ensure!(
             self.spec.version == RunSpec::VERSION,
-            "Unsupported run spec"
+            "Unsupported run spec version {} (this QBT reads version {})",
+            self.spec.version,
+            RunSpec::VERSION
         );
-        ensure!(self.bars_xxh3_128 == bars_hash(series), "Dataset mismatch");
+        let bars = bars_hash(series);
         ensure!(
-            self.executable_xxh3_128 == executable_hash()?,
-            "QBT build mismatch"
+            self.bars_xxh3_128 == bars,
+            "Dataset mismatch: manifest expects {}, input hashes to {bars}",
+            self.bars_xxh3_128
+        );
+        let executable = executable_hash()?;
+        ensure!(
+            self.executable_xxh3_128 == executable,
+            "QBT build mismatch: manifest was saved by build {}, this binary is {executable}",
+            self.executable_xxh3_128
         );
         Ok(())
     }
@@ -94,7 +107,8 @@ fn resolved(path: &Path) -> Result<PathBuf> {
     }
     ensure!(
         fs::symlink_metadata(path).is_err(),
-        "Dangling output symlink"
+        "Dangling output symlink: {}",
+        path.display()
     );
     let parent = path
         .parent()
