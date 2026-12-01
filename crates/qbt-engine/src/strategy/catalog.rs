@@ -86,6 +86,12 @@ impl StrategyDefinition {
             .any(|parameter| parameter.id == id)
     }
 
+    pub fn integer_parameter(&self, id: &str) -> bool {
+        self.tunable_parameters
+            .iter()
+            .any(|parameter| parameter.id == id && parameter.kind == "integer")
+    }
+
     pub fn fixed_settings(&self) -> impl Iterator<Item = (&'static str, Value)> {
         self.fixed_parameters
             .iter()
