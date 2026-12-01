@@ -328,6 +328,7 @@ if __name__ == "__main__":
         "format": "csv",
         "symbol": "BTC",
         "quote_currency": "USD",
+        "source": None,
         "schema_version": 1,
         "timeframe": "1h",
         "row_count": 4320,

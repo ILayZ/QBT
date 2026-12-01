@@ -31,7 +31,7 @@ Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `
 
 The catalog uses the SHA-256 of the uploaded bytes as the dataset ID. Uploading the same bytes to the same project returns the existing ID. Changing the bytes creates a new entry. Optional `symbol` and `quote_currency` query parameters can fill missing metadata. Changing a recorded value for the same ID within a project returns HTTP 409. Values must start with an ASCII letter or digit and may include periods, underscores, colons, slashes and hyphens, up to 64 characters.
 
-Use `GET /v1/datasets` to list saved datasets and `GET /v1/datasets/{id}` for one entry. The response includes format, symbol, quote currency, validation schema version, timeframe, row count and inclusive UTC start and end. Datasets saved before validation have null validation fields and their IDs remain usable. Reuploading their original bytes records validation metadata if the bars pass.
+Use `GET /v1/datasets` to list saved datasets and `GET /v1/datasets/{id}` for one entry. The response includes format, symbol, quote currency, validation schema version, timeframe, row count, inclusive UTC start and end, and `source`. An ordinary upload has `source: null` until an operator imports the same bytes from Binance. Datasets saved before validation have null validation fields and their IDs remain usable. Reuploading their original bytes records validation metadata if the bars pass.
 
 To retry a submission safely, send an optional `Idempotency-Key` header with `POST /v1/runs`. Use one case-sensitive key of 1 to 128 visible ASCII characters without commas, such as a UUID. The key applies within the selected project. A retry with the same dataset ID and validated options, including defaults, returns HTTP 202 with the original run ID and its current state, even after completion. Reusing a key with a different dataset or options returns HTTP 409. Each request without the header creates a new run. Keys are retained with their runs.
 
@@ -131,6 +131,22 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
 ```
 
 `apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. For rollback before shared writes, restore the pre-upgrade backup into a fresh database and start the previous image against it, following the restore procedure below.
+
+## Import Binance spot candles
+
+Operators can import hourly Binance spot candles into an existing project. Run the command with the platform Python dependencies, `DATABASE_URL`, and `QBT_BINARY` set as for the API. `QBT_BINARY` defaults to `target/release/qbt`. Use the deployment's shared access, quota, and object storage settings. The command needs HTTPS access to `api.binance.com`.
+
+```bash
+python apps/platform/manage_market_data.py import \
+  --project 00000000-0000-0000-0000-000000000001 \
+  --symbol BTCUSDT --interval 1h \
+  --start 2024-01-01T00:00:00Z --end 2024-02-01T00:00:00Z \
+  --dataset-symbol BTC --quote-currency USDT
+```
+
+For Compose, run the same command with `docker compose exec -T api` before `python`. The example project ID selects the reserved Local project. The requested range includes `--start` and excludes `--end`. The command prints dataset JSON after validation and storage. Its `source` records the Binance symbol and interval, adapter and version, requested range, first and last candle times, row count, and CSV SHA-256. Identical CSV bytes in the same project reuse the dataset ID and preserve any recorded source. Failed imports leave the dataset catalog unchanged. Runs use the saved CSV bytes and can replay offline.
+
+The test fixtures split five recorded hourly candles into overlapping pages. The conflict fixture changes the 02:00 close. [Recorded BTCUSDT candles](https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&startTime=1704067200000&endTime=1704081600000&limit=5)
 
 ## Private object storage
 

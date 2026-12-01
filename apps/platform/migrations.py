@@ -112,6 +112,8 @@ ACTIVE_RUN_QUOTA = """
         WHERE state IN ('queued', 'running');
 """
 
+DATASET_SOURCE = "ALTER TABLE qbt_datasets ADD COLUMN IF NOT EXISTS source jsonb;"
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
@@ -119,6 +121,7 @@ MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (4, "object_storage", storage.initialize_storage),
     (5, "workers", WORKERS),
     (6, "active_run_quota", ACTIVE_RUN_QUOTA),
+    (7, "dataset_source", DATASET_SOURCE),
 )
 
 

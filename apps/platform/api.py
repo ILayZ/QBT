@@ -28,7 +28,7 @@ DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
 }
-DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation")
+DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation", "source")
 DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -261,13 +261,13 @@ def dataset_metadata(row):
     return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
 
 
-def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas):
+def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas, *, source=None):
     dataset_id = hashlib.sha256(content).hexdigest()
     with connect() as db:
         row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
                          (project_id, dataset_id)).fetchone()
     if row and row["format"] == file_format and row["validation"] is not None:
-        if symbol is None and quote_currency is None:
+        if symbol is None and quote_currency is None and (source is None or row["source"] is not None):
             return dataset_metadata(row)
         validation = row["validation"]
     else:
@@ -301,14 +301,15 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency, quot
         # Backfill metadata even if a concurrent upload recorded the hash.
         # Keep the winning immutable bytes and let collection remove a losing upload.
         row = db.execute(f"""
-            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation,
+            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation, source,
                                       {storage.REFERENCE_FIELDS})
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (project_id, id) DO UPDATE SET
                 format = EXCLUDED.format,
                 symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
                 quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
-                validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation)
+                validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation),
+                source = COALESCE(qbt_datasets.source, EXCLUDED.source)
             WHERE (qbt_datasets.validation IS NULL OR qbt_datasets.format = EXCLUDED.format)
                 AND (qbt_datasets.symbol IS NULL OR EXCLUDED.symbol IS NULL
                      OR qbt_datasets.symbol = EXCLUDED.symbol)
@@ -316,7 +317,7 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency, quot
                      OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
             RETURNING {DATASET_FIELDS}
         """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
-              *ref)).fetchone()
+              Jsonb(source) if source is not None else None, *ref)).fetchone()
         if row is None:
             raise HTTPException(409, "Conflicting metadata for this dataset")
     return dataset_metadata(row)
