@@ -109,6 +109,17 @@ qbt search --input data/sample_btc_1h.csv --spec search.json \
 
 Random sampling uses `"method": {"random": {"seed": 7, "samples": 20}}`. Supported objectives are `total_return`, `cagr`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `ulcer_index`, `win_rate`, and `final_value`; direction is `maximize` or `minimize`. `max_trials` defaults to 1,000 (hard cap 10,000). Grid candidates may not exceed it; random search accepts up to 1,000,000 possible candidates. Results include each trial's strategy, metrics, errors and deterministic ranking. The output path must not already exist.
 
+### `search-report`
+
+Render the saved search results as a self-contained HTML heatmap:
+
+```bash
+qbt search-report --input search-results.json --output heatmap.html \
+  --x lookback --y buy_threshold
+```
+
+The first two search dimensions are the default axes. A one-dimensional search uses a single row. Use `--fix id=value` for each non-axis dimension you want to hold at a domain value. The report shows a table for each combination of the remaining values, up to 50 tables. Cells distinguish unsampled combinations, failed trials, undefined scores and measured values. Select a trial cell to see its parameters and effective strategy.
+
 ## Input data format
 
 CSV with header row and these columns:

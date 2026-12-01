@@ -2,8 +2,9 @@ use crate::backtest::{BacktestConfig, BacktestResult, BuyBudget};
 use crate::data::PriceSeries;
 use crate::rng::SplitMix64;
 use crate::strategy::Strategy;
-use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, builtin_strategy};
+use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy};
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,22 +91,31 @@ pub enum SearchDirection {
     Minimize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialMetrics {
+    #[serde(deserialize_with = "nullable_metric")]
     pub total_return: f64,
+    #[serde(deserialize_with = "nullable_metric")]
     pub cagr: f64,
     pub sharpe_ratio: Option<f64>,
     pub sortino_ratio: Option<f64>,
     pub calmar_ratio: Option<f64>,
+    #[serde(deserialize_with = "nullable_metric")]
     pub max_drawdown: f64,
+    #[serde(deserialize_with = "nullable_metric")]
     pub ulcer_index: f64,
     pub win_rate: Option<f64>,
+    #[serde(deserialize_with = "nullable_metric")]
     pub final_value: f64,
     pub num_trades: usize,
     pub executed_orders: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+fn nullable_metric<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Trial {
     pub id: usize,
     pub parameters: BTreeMap<String, Value>,
@@ -115,12 +125,32 @@ pub struct Trial {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchOutcome {
     pub candidates: usize,
     pub trials: Vec<Trial>,
     pub ranking: Vec<usize>,
     pub best: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOutput {
+    pub version: u32,
+    pub spec: SearchSpec,
+    pub dataset: SearchDataset,
+    pub executable_xxh3_128: String,
+    #[serde(flatten)]
+    pub outcome: SearchOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchDataset {
+    pub bars_xxh3_128: String,
+    pub rows: usize,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_currency: Option<String>,
 }
 
 struct PreparedSearch {
@@ -134,6 +164,30 @@ fn default_max_trials() -> usize {
 }
 
 impl SearchSpec {
+    pub fn domain_values(&self) -> Result<Vec<Vec<Value>>> {
+        self.space
+            .iter()
+            .map(|domain| {
+                let integer = domain.range.is_some()
+                    && self.strategy_definition()?.integer_parameter(&domain.id);
+                domain_values(domain, integer)
+            })
+            .collect()
+    }
+
+    fn strategy_definition(&self) -> Result<&'static StrategyDefinition> {
+        STRATEGIES
+            .iter()
+            .find(|definition| {
+                definition.id.eq_ignore_ascii_case(&self.strategy)
+                    || definition
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&self.strategy))
+            })
+            .with_context(|| format!("Unknown built-in strategy: {}", self.strategy))
+    }
+
     fn prepare(&self) -> Result<PreparedSearch> {
         ensure!(
             self.version == 1,
@@ -173,16 +227,7 @@ impl SearchSpec {
                 "Budget must be finite and positive"
             );
         }
-        let definition = STRATEGIES
-            .iter()
-            .find(|definition| {
-                definition.id.eq_ignore_ascii_case(&self.strategy)
-                    || definition
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.eq_ignore_ascii_case(&self.strategy))
-            })
-            .with_context(|| format!("Unknown built-in strategy: {}", self.strategy))?;
+        let definition = self.strategy_definition()?;
 
         let fixed = self.fixed.clone();
         ensure!(
@@ -255,7 +300,7 @@ impl SearchSpec {
 }
 
 fn validate_parameter_ids<'a>(
-    definition: &crate::strategy::catalog::StrategyDefinition,
+    definition: &StrategyDefinition,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
     for id in ids {
