@@ -117,6 +117,14 @@ def initialize():
                     WHERE idempotency_key IS NOT NULL;
                 CREATE INDEX qbt_runs_history ON qbt_runs (project_id, created_at DESC, id DESC);
             """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS qbt_workers (
+                id uuid PRIMARY KEY,
+                build text NOT NULL,
+                last_seen timestamptz NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS qbt_workers_build_seen ON qbt_workers (build, last_seen)
+        """)
         initialize_storage(db)
 
 
