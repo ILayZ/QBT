@@ -46,6 +46,8 @@ The build creates `target/release/qbt`. The `PATH` command makes `qbt` available
 
 The [local HTTP service](apps/platform/README.md) validates and catalogs CSV and Parquet datasets, queues runs and serves reports, order ledgers and replay manifests.
 
+Use the [Python SDK](sdk/python/README.md) to submit runs and download artifacts from that service.
+
 ## Repository layout
 
 The root Cargo workspace builds `qbt-engine` (`crates/qbt-engine`), `qbt-report` (`crates/qbt-report`) and `qbt-cli` (`apps/cli`). Run `cargo test --workspace --locked` to test all packages, or `cargo run -p qbt-cli -- strategies` to launch the CLI during development.
