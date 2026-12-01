@@ -420,8 +420,7 @@ def enforce_active_run_quota(db, project_id, quotas):
 
 
 @app.post("/v1/runs", status_code=202)
-def submit(request: Request, submission: Submission, project_id: ProjectID,
-           idempotency_key: Annotated[list[str] | None, Header()] = None):
+def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
     key = None
     if idempotency_key is not None:
         if len(idempotency_key) != 1:
@@ -463,7 +462,7 @@ def submit(request: Request, submission: Submission, project_id: ProjectID,
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
                 return replayed
-        enforce_active_run_quota(db, project_id, request.app.state.project_quotas)
+        enforce_active_run_quota(db, project_id, app.state.project_quotas)
         row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
                                   resolved_spec, request_options, origin_run_id, origin_kind)
@@ -474,7 +473,7 @@ def submit(request: Request, submission: Submission, project_id: ProjectID,
 
 
 @app.post("/v1/runs/{run_id}/repeat", status_code=202)
-def repeat(request: Request, run_id: UUID, project_id: ProjectID):
+def repeat(run_id: UUID, project_id: ProjectID):
     with connect() as db:
         source = db.execute("""
             SELECT build, resolved_spec IS NOT NULL AS frozen FROM qbt_runs WHERE project_id = %s AND id = %s
@@ -485,7 +484,7 @@ def repeat(request: Request, run_id: UUID, project_id: ProjectID):
             raise HTTPException(409, "This run has no saved specification")
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
-        enforce_active_run_quota(db, project_id, request.app.state.project_quotas)
+        enforce_active_run_quota(db, project_id, app.state.project_quotas)
         return db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec, origin_run_id, origin_kind)
             SELECT %s, project_id, dataset, options, build, resolved_spec, id, 'repeat'
