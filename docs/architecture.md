@@ -6,7 +6,8 @@ QBT is a local-first backtesting platform. The Rust engine implements strategy d
 
 | Component | Ownership and interface |
 | --- | --- |
-| `crates/qbt-engine` | `run::RunSpec`, strategy registry, simulation, window evaluation, metrics and report data |
+| `crates/qbt-engine` | `run::RunSpec`, strategy registry, simulation, window evaluation and metrics |
+| `crates/qbt-report` | Saved report data, JSON exports and self-contained HTML rendering |
 | `apps/cli` | Dataset inspection, run resolution, execution, replay and report generation |
 | `apps/platform` | Web form and history, project membership, dataset catalog, submission, leases, cancellation and artifact publication |
 | PostgreSQL and optional private object storage | Project-scoped catalog and transactional publication state. Dataset and artifact bytes may use private object storage. |

@@ -1,11 +1,44 @@
 use crate::data::PriceSeries;
 use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
 use crate::run::{ProgressUnit, RunProgress};
-use crate::strategy::{Signal, Strategy};
+use crate::strategy::{
+    BarContext, PortfolioView, PositionPolicy, Signal, Strategy, StrategyRuntime,
+};
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::{info, instrument};
+
+/// A runtime with the account policies it trades under.
+pub(crate) struct StrategyRun<'a> {
+    name: &'a str,
+    strategy: Option<&'a Strategy>,
+    runtime: Box<dyn StrategyRuntime>,
+    position_policy: PositionPolicy,
+    allocation: Option<f64>,
+}
+
+impl<'a> StrategyRun<'a> {
+    pub(crate) fn for_strategy(strategy: &'a Strategy) -> Self {
+        Self {
+            name: strategy.name(),
+            strategy: Some(strategy),
+            runtime: strategy.runtime(),
+            position_policy: strategy.position_policy(),
+            allocation: strategy.daily_reserve(),
+        }
+    }
+
+    pub(crate) fn benchmark(name: &'a str, runtime: Box<dyn StrategyRuntime>) -> Self {
+        Self {
+            name,
+            strategy: None,
+            runtime,
+            position_policy: PositionPolicy::Accumulate,
+            allocation: None,
+        }
+    }
+}
 
 /// A single buy lot with cost basis including fees (for FIFO P&L)
 #[derive(Debug, Clone)]
@@ -13,6 +46,242 @@ struct Lot {
     quantity: f64,
     cost_per_unit: f64, // includes entry fee
     entry_time: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug)]
+struct Portfolio {
+    cash: f64,
+    lots: Vec<Lot>,
+    position_quantity: f64,
+}
+
+impl Portfolio {
+    fn new(cash: f64) -> Self {
+        Self {
+            cash,
+            lots: Vec::new(),
+            position_quantity: 0.0,
+        }
+    }
+
+    fn buy(
+        &mut self,
+        quantity: f64,
+        cost_per_unit: f64,
+        entry_time: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.lots.push(Lot {
+            quantity,
+            cost_per_unit,
+            entry_time,
+        });
+        self.position_quantity += quantity;
+    }
+
+    fn sell(
+        &mut self,
+        quantity: f64,
+        sell_price: f64,
+        fee_rate: f64,
+        exit_time: chrono::DateTime<chrono::Utc>,
+        trades: &mut Vec<Trade>,
+    ) -> f64 {
+        let mut remaining_to_sell = quantity;
+        let mut remaining_lots = Vec::new();
+        for lot in self.lots.drain(..) {
+            if remaining_to_sell <= 1e-9 {
+                remaining_lots.push(lot);
+                continue;
+            }
+            let take = lot.quantity.min(remaining_to_sell);
+            let exit_fee_per_unit = sell_price * fee_rate;
+            let net_sell_per_unit = sell_price - exit_fee_per_unit;
+            let pnl = (net_sell_per_unit - lot.cost_per_unit) * take;
+            trades.push(Trade {
+                entry_time: lot.entry_time,
+                exit_time: Some(exit_time),
+                entry_price: lot.cost_per_unit,
+                exit_price: Some(net_sell_per_unit),
+                quantity: take,
+                pnl: Some(pnl),
+            });
+
+            remaining_to_sell -= take;
+            let lot_remain = lot.quantity - take;
+            if lot_remain > 1e-9 {
+                remaining_lots.push(Lot {
+                    quantity: lot_remain,
+                    cost_per_unit: lot.cost_per_unit,
+                    entry_time: lot.entry_time,
+                });
+            }
+        }
+        self.lots = remaining_lots;
+        self.position_quantity = self.lots.iter().map(|lot| lot.quantity).sum();
+
+        let proceeds = quantity * sell_price;
+        let fee = proceeds * fee_rate;
+        self.cash += proceeds - fee;
+        fee
+    }
+
+    fn value_at(&self, price: f64) -> f64 {
+        self.cash + self.position_quantity * price
+    }
+}
+
+struct NextOpenExecution {
+    trading_fee: f64,
+    slippage: f64,
+    spent: f64,
+    reserve: f64,
+    allocation: Option<f64>,
+    day: chrono::NaiveDate,
+}
+
+struct BuyQuote {
+    price: f64,
+    amount: f64,
+    fee: f64,
+    total_cost: f64,
+    spent_after: f64,
+}
+
+enum BuyDecision {
+    EmptyReserve(BuyQuote),
+    DailyLimit(BuyQuote),
+    BelowMinimum(BuyQuote),
+    InsufficientCash(BuyQuote),
+    Filled(BuyQuote),
+}
+
+enum SellDecision {
+    NoPosition,
+    BelowMinimum { price: f64 },
+    Filled { price: f64, quantity: f64 },
+}
+
+impl NextOpenExecution {
+    fn new(
+        trading_fee: f64,
+        slippage: f64,
+        allocation: Option<f64>,
+        initial_cash: f64,
+        first_day: chrono::NaiveDate,
+    ) -> Self {
+        Self {
+            trading_fee,
+            slippage,
+            spent: 0.0,
+            reserve: allocation.unwrap_or_default().min(initial_cash),
+            allocation,
+            day: first_day,
+        }
+    }
+
+    fn begin_bar(&mut self, timestamp: chrono::DateTime<chrono::Utc>, cash: f64) {
+        let day = timestamp.date_naive();
+        if day != self.day {
+            self.day = day;
+            self.spent = 0.0;
+            self.reserve = (self.reserve + self.allocation.unwrap_or_default()).min(cash);
+        }
+    }
+
+    fn buy_decision(
+        &self,
+        open: f64,
+        requested: f64,
+        cash: f64,
+        minimum: f64,
+        budget: &BuyBudget,
+    ) -> BuyDecision {
+        let price = open * (1.0 + self.slippage);
+        let fee_factor = if budget.include_fees {
+            1.0 + self.trading_fee
+        } else {
+            1.0
+        };
+        let remaining = budget.daily_limit.unwrap_or(f64::INFINITY) - self.spent;
+        let amount = requested.min(remaining / fee_factor);
+        let fee = amount * self.trading_fee;
+        let total_cost = if budget.include_fees {
+            (amount * fee_factor).min(remaining)
+        } else {
+            amount + fee
+        };
+        let total_cost = if self.allocation.is_some() {
+            total_cost.min(self.reserve)
+        } else {
+            total_cost
+        };
+        let spent_after = if requested >= remaining / fee_factor {
+            budget.daily_limit.unwrap_or(f64::INFINITY)
+        } else {
+            self.spent + amount * fee_factor
+        };
+        let quote = BuyQuote {
+            price,
+            amount,
+            fee,
+            total_cost,
+            spent_after,
+        };
+        if self.allocation.is_some() && self.reserve == 0.0 {
+            BuyDecision::EmptyReserve(quote)
+        } else if amount <= 0.0 {
+            BuyDecision::DailyLimit(quote)
+        } else if amount < minimum {
+            BuyDecision::BelowMinimum(quote)
+        } else if cash < total_cost {
+            BuyDecision::InsufficientCash(quote)
+        } else {
+            BuyDecision::Filled(quote)
+        }
+    }
+
+    fn record_buy(&mut self, quote: &BuyQuote, requested: f64) {
+        if self.allocation.is_some() {
+            self.reserve = if quote.amount == requested {
+                0.0
+            } else {
+                self.reserve - quote.total_cost
+            };
+        }
+        self.spent = quote.spent_after;
+    }
+
+    fn sell_price(&self, open: f64) -> f64 {
+        open * (1.0 - self.slippage)
+    }
+
+    fn sell_notional(&self, position: f64, sell_price: f64, amount: f64) -> f64 {
+        if amount >= f64::MAX / 2.0 {
+            position * sell_price
+        } else {
+            amount.min(position * sell_price)
+        }
+    }
+
+    fn sell_quantity(&self, notional: f64, sell_price: f64) -> f64 {
+        notional / sell_price
+    }
+
+    fn sell_decision(&self, open: f64, position: f64, amount: f64, minimum: f64) -> SellDecision {
+        if position <= 1e-9 {
+            return SellDecision::NoPosition;
+        }
+        let price = self.sell_price(open);
+        let notional = self.sell_notional(position, price, amount);
+        if notional < minimum {
+            SellDecision::BelowMinimum { price }
+        } else {
+            SellDecision::Filled {
+                price,
+                quantity: self.sell_quantity(notional, price),
+            }
+        }
+    }
 }
 
 /// Backtest result for a single run
@@ -165,9 +434,33 @@ impl Backtester {
         series: &PriceSeries,
         strategy: &Strategy,
         budget: &BuyBudget,
+        record: impl FnMut(OrderEvent) -> Result<()>,
+        progress: impl FnMut(usize),
+    ) -> Result<BacktestResult> {
+        self.run_with_runtime(
+            series,
+            StrategyRun::for_strategy(strategy),
+            budget,
+            record,
+            progress,
+        )
+    }
+
+    pub(crate) fn run_with_runtime(
+        &self,
+        series: &PriceSeries,
+        run: StrategyRun<'_>,
+        budget: &BuyBudget,
         mut record: impl FnMut(OrderEvent) -> Result<()>,
         mut progress: impl FnMut(usize),
     ) -> Result<BacktestResult> {
+        let StrategyRun {
+            name: strategy_name,
+            strategy,
+            mut runtime,
+            position_policy,
+            allocation,
+        } = run;
         for value in [budget.daily_limit, budget.entry_amount, budget.min_notional]
             .into_iter()
             .flatten()
@@ -187,49 +480,31 @@ impl Backtester {
             anyhow::bail!("Slippage must be in [0, 1)");
         }
         series.validate()?;
+        if let Some(strategy) = strategy {
+            strategy.validate_runtime()?;
+        }
 
         info!(
             symbol = %series.symbol,
-            strategy = strategy.name(),
+            strategy = strategy_name,
             bars = series.len(),
             "Starting backtest"
         );
 
-        let allocation = if let Strategy::DipDCA {
-            daily_allocation,
-            lookback_hours,
-            drop_fraction,
-        } = strategy
-        {
+        if let (None, Some(allocation)) = (strategy, allocation) {
             anyhow::ensure!(
-                daily_allocation.is_finite() && *daily_allocation > 0.0,
+                allocation.is_finite() && allocation > 0.0,
                 "Daily allocation must be finite and positive"
             );
-            anyhow::ensure!(
-                *lookback_hours >= 2 && *drop_fraction > 0.0 && *drop_fraction < 1.0,
-                "DipDCA requires at least two closes and a drop between 0 and 100 percent"
-            );
-            Some(*daily_allocation)
-        } else {
-            None
-        };
-        let mut reserve = allocation
-            .unwrap_or_default()
-            .min(self.config.initial_capital);
+        }
         let mut waiting = 0;
         let mut max_waiting = 0;
         let total = series.len();
         let interval = total.div_ceil(100);
         let mut next_report = interval;
         progress(0);
-        let signals = strategy.generate_signals(series);
-        let single_position = matches!(
-            strategy,
-            Strategy::MomentumSMA { .. } | Strategy::RegimeSwitch { .. }
-        );
-        let mut cash = self.config.initial_capital;
-        let mut lots: Vec<Lot> = Vec::new();
-        let mut equity = vec![cash];
+        let mut portfolio = Portfolio::new(self.config.initial_capital);
+        let mut equity = vec![portfolio.cash];
         let mut trades = Vec::new();
         let mut executed_orders = 0;
         let mut record = |order: OrderEvent| {
@@ -241,17 +516,28 @@ impl Backtester {
         let mut weight_sum = 0.0;
         let mut skipped_buys = 0;
         let mut below_minimum_buys = 0;
-        let mut spent = 0.0;
-        let mut day = series.bars[0].timestamp.date_naive();
+        let mut execution = NextOpenExecution::new(
+            self.config.trading_fee,
+            self.config.slippage,
+            allocation,
+            self.config.initial_capital,
+            series.bars[0].timestamp.date_naive(),
+        );
 
         // A close signal can only fill at the following open. Mark each bar at its close.
-        for (signal, pair) in signals.iter().zip(series.bars.windows(2)) {
+        for (signal_index, pair) in series.bars.windows(2).enumerate() {
+            let position_view = PortfolioView {
+                cash: portfolio.cash,
+                position_quantity: portfolio.position_quantity,
+            };
+            let context = BarContext {
+                bars: &series.bars[..=signal_index],
+                index: signal_index,
+                portfolio: position_view,
+            };
+            let signal = runtime.on_bar(&context);
             let bar = &pair[1];
-            if bar.timestamp.date_naive() != day {
-                day = bar.timestamp.date_naive();
-                spent = 0.0;
-                reserve = (reserve + allocation.unwrap_or_default()).min(cash);
-            }
+            execution.begin_bar(bar.timestamp, portfolio.cash);
             let exec_price = bar.open;
             let exec_ts = bar.timestamp;
             let event = |side, status, price, quantity, fee, cash| OrderEvent {
@@ -266,166 +552,137 @@ impl Backtester {
             };
             let mut dip_filled = false;
             match signal {
-                Signal::Buy { .. } | Signal::BuyReserve if !single_position || lots.is_empty() => {
-                    let buy_price = exec_price * (1.0 + self.config.slippage);
+                Signal::Buy { .. } | Signal::BuyReserve
+                    if position_policy != PositionPolicy::Single || portfolio.lots.is_empty() =>
+                {
                     let requested = match signal {
-                        Signal::Buy { amount } if single_position => {
-                            budget.entry_amount.unwrap_or(*amount)
+                        Signal::Buy { amount } if position_policy == PositionPolicy::Single => {
+                            budget.entry_amount.unwrap_or(amount)
                         }
-                        Signal::Buy { amount } => *amount,
-                        _ => reserve / (1.0 + self.config.trading_fee),
+                        Signal::Buy { amount } => amount,
+                        _ => execution.reserve / (1.0 + self.config.trading_fee),
                     };
-                    let fee_factor = if budget.include_fees {
-                        1.0 + self.config.trading_fee
-                    } else {
-                        1.0
-                    };
-                    let remaining = budget.daily_limit.unwrap_or(f64::INFINITY) - spent;
-                    let amount = requested.min(remaining / fee_factor);
-                    let fee = amount * self.config.trading_fee;
-                    // A fee-inclusive cap can round a debit a few ulps above the allowance.
-                    let total_cost = if budget.include_fees {
-                        (amount * fee_factor).min(remaining)
-                    } else {
-                        amount + fee
-                    };
-
-                    let total_cost = if allocation.is_some() {
-                        total_cost.min(reserve)
-                    } else {
-                        total_cost
-                    };
-                    if allocation.is_some() && reserve == 0.0 {
-                        skipped_buys += 1;
-                        record(event("buy", "empty_reserve", buy_price, 0.0, 0.0, cash))?;
-                    } else if amount <= 0.0 {
-                        skipped_buys += 1;
-                        record(event("buy", "daily_limit", buy_price, 0.0, 0.0, cash))?;
-                    } else if amount < minimum {
-                        skipped_buys += 1;
-                        below_minimum_buys += 1;
-                        record(event(
-                            "buy",
-                            "below_min_notional",
-                            buy_price,
-                            0.0,
-                            0.0,
-                            cash,
-                        ))?;
-                    } else if cash < total_cost {
-                        skipped_buys += 1;
-                        record(event("buy", "insufficient_cash", buy_price, 0.0, 0.0, cash))?;
-                    } else {
-                        cash -= total_cost;
-                        if allocation.is_some() {
-                            reserve = if amount == requested {
-                                0.0
-                            } else {
-                                reserve - total_cost
-                            };
-                            dip_filled = true;
+                    let decision = execution.buy_decision(
+                        exec_price,
+                        requested,
+                        portfolio.cash,
+                        minimum,
+                        budget,
+                    );
+                    match decision {
+                        BuyDecision::EmptyReserve(quote) => {
+                            skipped_buys += 1;
+                            record(event(
+                                "buy",
+                                "empty_reserve",
+                                quote.price,
+                                0.0,
+                                0.0,
+                                portfolio.cash,
+                            ))?;
                         }
-                        spent = if requested >= remaining / fee_factor {
-                            budget.daily_limit.unwrap_or(f64::INFINITY)
-                        } else {
-                            spent + amount * fee_factor
-                        };
-                        let qty = amount / buy_price;
-                        record(event("buy", "filled", buy_price, qty, fee, cash))?;
-                        // Cost per unit includes entry fee pro-rated
-                        let cost_per_unit = buy_price * (1.0 + self.config.trading_fee);
-                        lots.push(Lot {
-                            quantity: qty,
-                            cost_per_unit,
-                            entry_time: exec_ts,
-                        });
+                        BuyDecision::DailyLimit(quote) => {
+                            skipped_buys += 1;
+                            record(event(
+                                "buy",
+                                "daily_limit",
+                                quote.price,
+                                0.0,
+                                0.0,
+                                portfolio.cash,
+                            ))?;
+                        }
+                        BuyDecision::BelowMinimum(quote) => {
+                            skipped_buys += 1;
+                            below_minimum_buys += 1;
+                            record(event(
+                                "buy",
+                                "below_min_notional",
+                                quote.price,
+                                0.0,
+                                0.0,
+                                portfolio.cash,
+                            ))?;
+                        }
+                        BuyDecision::InsufficientCash(quote) => {
+                            skipped_buys += 1;
+                            record(event(
+                                "buy",
+                                "insufficient_cash",
+                                quote.price,
+                                0.0,
+                                0.0,
+                                portfolio.cash,
+                            ))?;
+                        }
+                        BuyDecision::Filled(quote) => {
+                            portfolio.cash -= quote.total_cost;
+                            if allocation.is_some() {
+                                dip_filled = true;
+                            }
+                            execution.record_buy(&quote, requested);
+                            let qty = quote.amount / quote.price;
+                            record(event(
+                                "buy",
+                                "filled",
+                                quote.price,
+                                qty,
+                                quote.fee,
+                                portfolio.cash,
+                            ))?;
+                            let cost_per_unit = quote.price * (1.0 + self.config.trading_fee);
+                            portfolio.buy(qty, cost_per_unit, exec_ts);
+                        }
                     }
                 }
                 Signal::Sell { amount } => {
-                    // Total position from lots
-                    let position: f64 = lots.iter().map(|l| l.quantity).sum();
-                    if position > 1e-9 {
-                        let sell_price = exec_price * (1.0 - self.config.slippage);
-                        let sell_all = *amount >= f64::MAX / 2.0;
-                        let notional = if sell_all {
-                            position * sell_price
-                        } else {
-                            (*amount).min(position * sell_price)
-                        };
-                        if notional < minimum {
+                    match execution.sell_decision(
+                        exec_price,
+                        portfolio.position_quantity,
+                        amount,
+                        minimum,
+                    ) {
+                        SellDecision::NoPosition => {}
+                        SellDecision::BelowMinimum { price } => {
                             record(event(
                                 "sell",
                                 "below_min_notional",
-                                sell_price,
+                                price,
                                 0.0,
                                 0.0,
-                                cash,
+                                portfolio.cash,
                             ))?;
-                        } else {
-                            let qty_to_sell = notional / sell_price;
-
-                            // FIFO lot consumption
-                            let mut remaining_to_sell = qty_to_sell;
-                            let mut consumed_lots: Vec<Lot> = Vec::new();
-
-                            for lot in lots.drain(..) {
-                                if remaining_to_sell <= 1e-9 {
-                                    consumed_lots.push(lot);
-                                    continue;
-                                }
-                                let take = lot.quantity.min(remaining_to_sell);
-                                // P&L = (sell_price - cost_per_unit) * take
-                                // cost_per_unit already includes entry fee; subtract exit fee from proceeds
-                                let exit_fee_per_unit = sell_price * self.config.trading_fee;
-                                let net_sell_per_unit = sell_price - exit_fee_per_unit;
-                                let pnl = (net_sell_per_unit - lot.cost_per_unit) * take;
-                                trades.push(Trade {
-                                    entry_time: lot.entry_time,
-                                    exit_time: Some(exec_ts),
-                                    entry_price: lot.cost_per_unit, // cost basis includes entry fee
-                                    exit_price: Some(net_sell_per_unit), // net of exit fee
-                                    quantity: take,
-                                    pnl: Some(pnl),
-                                });
-
-                                remaining_to_sell -= take;
-                                let lot_remain = lot.quantity - take;
-                                if lot_remain > 1e-9 {
-                                    consumed_lots.push(Lot {
-                                        quantity: lot_remain,
-                                        cost_per_unit: lot.cost_per_unit,
-                                        entry_time: lot.entry_time,
-                                    });
-                                }
-                            }
-                            // Put back unconsumed lots
-                            lots = consumed_lots;
-
-                            let proceeds = qty_to_sell * sell_price;
-                            let fee = proceeds * self.config.trading_fee;
-                            cash += proceeds - fee;
-                            record(event("sell", "filled", sell_price, qty_to_sell, fee, cash))?;
                         }
-                    } else {
-                        record(event("sell", "no_position", exec_price, 0.0, 0.0, cash))?;
+                        SellDecision::Filled { price, quantity } => {
+                            let fee = portfolio.sell(
+                                quantity,
+                                price,
+                                self.config.trading_fee,
+                                exec_ts,
+                                &mut trades,
+                            );
+                            record(event(
+                                "sell",
+                                "filled",
+                                price,
+                                quantity,
+                                fee,
+                                portfolio.cash,
+                            ))?;
+                        }
                     }
                 }
-                Signal::Buy { .. } | Signal::BuyReserve => {
-                    skipped_buys += 1;
-                    record(event("buy", "position_open", exec_price, 0.0, 0.0, cash))?;
-                }
-                Signal::Hold => {}
+                Signal::Buy { .. } | Signal::BuyReserve | Signal::Hold => {}
             }
 
-            if reserve > 0.0 && !dip_filled {
+            if execution.reserve > 0.0 && !dip_filled {
                 waiting += 1;
                 max_waiting = max_waiting.max(waiting);
             } else {
                 waiting = 0;
             }
-            let position_qty: f64 = lots.iter().map(|l| l.quantity).sum();
-            let asset_value = position_qty * bar.close;
-            let value = cash + asset_value;
+            let asset_value = portfolio.position_quantity * bar.close;
+            let value = portfolio.value_at(bar.close);
             weight_sum += asset_value / value;
             equity.push(value);
             if equity.len() >= next_report && equity.len() < total {
@@ -435,13 +692,13 @@ impl Backtester {
         }
 
         let mut metrics = calculate_metrics(&equity, &trades, self.config.risk_free_rate);
-        metrics.dip_reserve = allocation.map(|_| reserve);
+        metrics.dip_reserve = allocation.map(|_| execution.reserve);
         metrics.max_reserve_wait_hours = max_waiting;
         metrics.mean_asset_weight = Some(weight_sum / equity.len() as f64);
         metrics.skipped_buys = skipped_buys;
         metrics.below_minimum_buys = below_minimum_buys;
         metrics.executed_orders = Some(executed_orders);
-        metrics.strategy_name = strategy.name().to_string();
+        metrics.strategy_name = strategy_name.to_string();
 
         info!(
             final_value = metrics.final_value,
@@ -594,8 +851,7 @@ impl Backtester {
 fn calculate_metrics(equity: &[f64], trades: &[Trade], risk_free_rate: f64) -> BacktestResult {
     let returns: Vec<_> = equity.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
     let pnls: Vec<_> = trades.iter().filter_map(|t| t.pnl).collect();
-    let metrics =
-        PerformanceMetrics::calculate(equity, &returns, risk_free_rate, 8760.0, &[], &pnls);
+    let metrics = PerformanceMetrics::calculate(equity, &returns, risk_free_rate, 8760.0, &pnls);
 
     BacktestResult {
         strategy_name: String::new(),
@@ -648,10 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_distinguish_undefined_ratios_and_realized_results() -> Result<()> {
-        use crate::report::{HtmlReport, json::summary};
-        use serde_json::{Value, json};
-
+    fn metrics_distinguish_undefined_ratios_and_realized_results() -> Result<()> {
         let bt = Backtester::new(BacktestConfig {
             initial_capital: 1000.0,
             trading_fee: 0.0,
@@ -660,7 +913,7 @@ mod tests {
         });
         let cash = Strategy::Custom {
             name: "Cash".into(),
-            config: Value::Null,
+            config: serde_json::Value::Null,
         };
         let dca = Strategy::DCA {
             interval_hours: 24,
@@ -743,78 +996,17 @@ mod tests {
         assert_eq!(win.sortino_ratio, None);
         assert_eq!(win.calmar_ratio, None);
 
-        let base_path = std::env::temp_dir().join(format!("qbt-ratios-{}", std::process::id()));
-        let html_path = base_path.with_extension("html");
-        let json_path = base_path.with_extension("json");
-        for (result, rate, factor, html_win_rate, html_factor) in [
-            (
-                &idle,
-                None,
-                None,
-                "N/A (no closed trades)",
-                "N/A (no closed trades)",
-            ),
-            (
-                &open,
-                None,
-                None,
-                "N/A (no closed trades)",
-                "N/A (no closed trades)",
-            ),
-            (
-                &loss,
-                Some(0.0),
-                Some(ProfitFactor::Finite(0.0)),
-                "0.0%",
-                "0.00",
-            ),
-            (
-                &win,
-                Some(1.0),
-                Some(ProfitFactor::Infinite),
-                "100.0%",
-                "∞ (no realized losses)",
-            ),
+        for (result, rate, factor) in [
+            (&idle, None, None),
+            (&open, None, None),
+            (&loss, Some(0.0), Some(ProfitFactor::Finite(0.0))),
+            (&win, Some(1.0), Some(ProfitFactor::Infinite)),
         ] {
             assert_eq!(result.win_rate, rate);
             assert_eq!(result.profit_factor, factor);
-            let reported = std::slice::from_ref(result);
-            HtmlReport::generate(reported, &html_path)?;
-            let html = std::fs::read_to_string(&html_path)?;
-            for (label, expected) in [("Win Rate", html_win_rate), ("Profit Factor", html_factor)] {
-                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
-            }
-            for (label, ratio) in [
-                ("Sharpe Ratio", result.sharpe_ratio),
-                ("Sortino Ratio", result.sortino_ratio),
-                ("Calmar Ratio", result.calmar_ratio),
-            ] {
-                let expected = ratio.map_or_else(|| "N/A".into(), |value| format!("{value:.2}"));
-                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
-            }
-
-            summary(&json_path, reported)?;
-            let data: Value = serde_json::from_slice(&std::fs::read(&json_path)?)?;
-            let portfolio = &data["portfolios"][0];
-            assert_eq!(portfolio.get("win_rate"), Some(&json!(rate)));
-            let expected_factor = match factor {
-                None => Value::Null,
-                Some(ProfitFactor::Finite(value)) => json!(value),
-                Some(ProfitFactor::Infinite) => json!("infinite"),
-            };
-            assert_eq!(portfolio.get("profit_factor"), Some(&expected_factor));
-            for (field, expected) in [
-                ("sharpe_ratio", result.sharpe_ratio),
-                ("sortino_ratio", result.sortino_ratio),
-                ("calmar_ratio", result.calmar_ratio),
-            ] {
-                assert_eq!(portfolio.get(field), Some(&json!(expected)));
-            }
             let reloaded: BacktestResult = serde_json::from_value(serde_json::to_value(result)?)?;
             assert_eq!(reloaded.profit_factor, factor);
         }
-        std::fs::remove_file(html_path)?;
-        std::fs::remove_file(json_path)?;
         Ok(())
     }
 
@@ -1027,5 +1219,72 @@ mod tests {
         let result = bt.run(&series, &strategy).unwrap();
         assert_eq!(result.final_value, bt.config.initial_capital);
         assert_eq!(result.total_return, 0.0);
+    }
+
+    #[test]
+    fn single_position_buys_while_holding_are_not_journaled() {
+        let series = make_series(vec![100.0, 100.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0]);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 2,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            initial_capital: 1000.0,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            risk_free_rate: 0.0,
+        });
+        let mut events = Vec::new();
+        let result = bt
+            .run_with_budget(&series, &strategy, &BuyBudget::default(), |e| {
+                events.push((e.side, e.status));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(events, vec![("buy", "filled")]);
+        assert_eq!(result.skipped_buys, 0);
+    }
+
+    #[test]
+    fn sell_while_flat_is_not_journaled() {
+        let series = make_series(vec![100.0, 100.0, 100.0, 90.0, 80.0, 70.0]);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 2,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::default();
+        let mut events = Vec::new();
+        let result = bt
+            .run_with_budget(&series, &strategy, &BuyBudget::default(), |e| {
+                events.push((e.side, e.status));
+                Ok(())
+            })
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(result.skipped_buys, 0);
+    }
+
+    #[test]
+    fn vol_adjusted_dca_rejects_invalid_settings_before_simulation() {
+        let series = make_series(vec![100.0; 30]);
+        let bt = Backtester::default();
+        let invalid = [
+            (0.0, 24, 2.0),
+            (f64::NAN, 24, 2.0),
+            (-1.0, 24, 2.0),
+            (1.0, 0, 2.0),
+            (1.0, 24, -0.5),
+            (1.0, 24, f64::INFINITY),
+        ];
+        for (base_amount, vol_lookback, vol_multiplier_max) in invalid {
+            let strategy = Strategy::VolAdjustedDCA {
+                base_amount,
+                vol_lookback,
+                vol_multiplier_max,
+            };
+            assert!(bt.run(&series, &strategy).is_err(), "{strategy:?}");
+        }
     }
 }
