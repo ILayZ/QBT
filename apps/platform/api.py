@@ -372,6 +372,20 @@ def freeze_run(dataset, options):
         return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
 
 
+def replay_existing(db, project_id, key, submission, explicit, options):
+    db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
+    existing = db.execute("""
+        SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
+               AND origin_run_id IS NOT DISTINCT FROM %s AS matches
+        FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
+    """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
+    if existing is None:
+        return None
+    if not existing["matches"]:
+        raise HTTPException(409, "Idempotency-Key already used for a different run request")
+    return {"id": existing["id"], "state": existing["state"]}
+
+
 @app.post("/v1/runs", status_code=202)
 def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
     key = None
@@ -391,17 +405,9 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
-            # Serialize submissions for this key before resolving defaults or reading input bytes.
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
-            existing = db.execute("""
-                SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
-                       AND origin_run_id IS NOT DISTINCT FROM %s AS matches
-                FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
-            """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
-            if existing:
-                if not existing["matches"]:
-                    raise HTTPException(409, "Idempotency-Key already used for a different run request")
-                return {"id": existing["id"], "state": existing["state"]}
+            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            if replayed is not None:
+                return replayed
 
         if submission.origin_run_id is not None and db.execute(
             "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
@@ -415,7 +421,14 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         """, (project_id, submission.dataset)).fetchone()
         if dataset is None:
             raise HTTPException(404, "Unknown dataset")
-        snapshot = freeze_run(dataset, options)
+
+    snapshot = freeze_run(dataset, options)
+    with connect() as db:
+        # A concurrent request may have inserted this key while the run was resolved.
+        if key is not None:
+            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            if replayed is not None:
+                return replayed
         row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
                                   resolved_spec, request_options, origin_run_id, origin_kind)

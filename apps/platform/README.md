@@ -176,7 +176,7 @@ docker compose exec -T postgres psql -U qbt -d qbt \
   -c "SELECT state, count(*) FROM qbt_runs WHERE state IN ('queued', 'running') GROUP BY state;"
 ```
 
-Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services initialize the schema and apply the release's schema upgrades transactionally under a PostgreSQL advisory lock, preserving existing runs. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
+Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
 
 ## Machine-readable results
 
