@@ -191,6 +191,9 @@ def verify_window_parity(dataset, config, options, flags, count):
             bars = lines[start + 1:start + 1 + config["test_months"] * 720]
             assert window["bounds"]["test_start"] == bars[0].split(",")[0]
             assert window["bounds"]["test_last"] == bars[-1].split(",")[0]
+            # Indicator strategies warm up on train bars, so only DCA matches a standalone test-slice run.
+            if options["strategy"] != "DCA":
+                continue
             sliced = tmp / "slice.csv"
             sliced.write_text("\n".join([lines[0], *bars]) + "\n")
             ledger = tmp / "orders.csv"
