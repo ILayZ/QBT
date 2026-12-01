@@ -1271,18 +1271,22 @@ mod tests {
         let series = make_series(vec![100.0; 30]);
         let bt = Backtester::default();
         let invalid = [
-            (0.0, 24, 2.0),
-            (f64::NAN, 24, 2.0),
-            (-1.0, 24, 2.0),
-            (1.0, 0, 2.0),
-            (1.0, 24, -0.5),
-            (1.0, 24, f64::INFINITY),
+            (0.0, 24, 2.0, 10.0),
+            (f64::NAN, 24, 2.0, 10.0),
+            (-1.0, 24, 2.0, 10.0),
+            (1.0, 0, 2.0, 10.0),
+            (1.0, 24, -0.5, 10.0),
+            (1.0, 24, f64::INFINITY, 10.0),
+            (1.0, 24, 2.0, -1.0),
+            (1.0, 24, 2.0, f64::NAN),
+            (1.0, 24, 2.0, f64::INFINITY),
         ];
-        for (base_amount, vol_lookback, vol_multiplier_max) in invalid {
+        for (base_amount, vol_lookback, vol_multiplier_max, vol_scale) in invalid {
             let strategy = Strategy::VolAdjustedDCA {
                 base_amount,
                 vol_lookback,
                 vol_multiplier_max,
+                vol_scale,
             };
             assert!(bt.run(&series, &strategy).is_err(), "{strategy:?}");
         }

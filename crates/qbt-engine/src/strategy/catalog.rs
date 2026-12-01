@@ -23,6 +23,7 @@ const MOMENTUM_LOOKBACK: u32 = 20;
 const MOMENTUM_THRESHOLD: f64 = 0.01;
 const VOL_LOOKBACK: u32 = 30;
 const VOL_MULTIPLIER_MAX: f64 = 2.0;
+pub(super) const DEFAULT_VOL_SCALE: f64 = 10.0;
 const FAST_SMA: u32 = 10;
 const SLOW_SMA: u32 = 50;
 const BUY_REGIME: Regime = Regime::Bull;
@@ -203,6 +204,10 @@ pub const STRATEGIES: [StrategyDefinition; 5] = [
                 id: "vol_multiplier_max",
                 default: Setting::Number(VOL_MULTIPLIER_MAX),
             },
+            FixedParameter {
+                id: "vol_scale",
+                default: Setting::Number(DEFAULT_VOL_SCALE),
+            },
         ],
         tunable_parameters: &[
             TunableParameter {
@@ -214,7 +219,7 @@ pub const STRATEGIES: [StrategyDefinition; 5] = [
                 exclusive_minimum: Some(0.0),
                 exclusive_maximum: None,
                 allowed_values: None,
-                description: "Daily reserve allocation; VolAdjustedDCA uses one twenty-fourth as the hourly base.",
+                description: "Daily reserve allocation; VolAdjustedDCA evaluates every hourly bar with one twenty-fourth as its base.",
             },
             TunableParameter {
                 id: DCA_AMOUNT,
@@ -248,6 +253,17 @@ pub const STRATEGIES: [StrategyDefinition; 5] = [
                 exclusive_maximum: None,
                 allowed_values: None,
                 description: "Maximum volatility multiplier applied to the hourly base amount.",
+            },
+            TunableParameter {
+                id: "vol_scale",
+                kind: "number",
+                default: Setting::Number(DEFAULT_VOL_SCALE),
+                minimum: Some(0.0),
+                maximum: None,
+                exclusive_minimum: None,
+                exclusive_maximum: None,
+                allowed_values: None,
+                description: "Multiplier from hourly volatility to the volatility adjustment, capped by vol_multiplier_max.",
             },
         ],
     },
@@ -659,6 +675,7 @@ pub fn builtin_strategy(name: &str, parameters: &HashMap<String, Value>) -> Resu
             },
             vol_lookback: integer("vol_lookback")?,
             vol_multiplier_max: number("vol_multiplier_max")?,
+            vol_scale: number("vol_scale")?,
         },
         MOMENTUM_SMA_ID => Strategy::MomentumSMA {
             lookback: integer("lookback")?,
