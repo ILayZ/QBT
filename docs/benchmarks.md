@@ -23,7 +23,7 @@ Build profile for the harness: `cargo build --release --locked`. Each scenario r
 | `single` | `qbt run --strategy MomentumSMA` (one simulation) |
 | `comparison` | `qbt run --strategy all` |
 | `walk_forward` | `qbt walk-forward --train 1 --test 1 --step 1` |
-| `search` | Parameter search. Marked `unmeasured` until `qbt search` exists in the build |
+| `search` | 4×5 MomentumSMA grid search using the requested worker count. Marked `unmeasured` until `qbt search` exists in the build |
 
 Per scenario the JSON records `seconds`, `median`, `min`, `max`, `spread_pct`, `peak_rss_kib` and `checksum` (SHA-256 of the primary output). A checksum that differs between repeats marks the scenario `nondeterministic`.
 
@@ -59,6 +59,5 @@ The `indicators` row is the sum of the first timed pass over the three indicator
 - Portfolio (#74): one row per portfolio command.
 - Stress (#77): one row per stress scenario.
 - Paper trading (#82): one row per paper-trading command.
-- Search (#69): replace the `unmeasured` row with a 4×5 MomentumSMA grid once `qbt search` is in the build.
 
 Each new feature PR should add its scenario row.

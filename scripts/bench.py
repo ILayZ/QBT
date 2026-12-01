@@ -71,7 +71,12 @@ def run_timed(cmd, env, work):
 
 
 def trial(scenario, env, work):
-    run = run_timed(scenario["cmd"], env, work)
+    cmd = scenario["cmd"]
+    primary = scenario["primary"]
+    if scenario["id"] == "search":
+        primary = Path(tempfile.mkdtemp(prefix="search-", dir=work)) / "results.json"
+        cmd = [*cmd, "--output", primary, "--workers", env["RAYON_NUM_THREADS"]]
+    run = run_timed(cmd, env, work)
     if run["returncode"] != 0:
         lines = run["stderr"].strip().splitlines() or [f"exit {run['returncode']}"]
         return {"error": lines[-1]}
@@ -83,7 +88,7 @@ def trial(scenario, env, work):
             "peak": None,
             "checksum": hashlib.sha256(digest.encode()).hexdigest(),
         }
-    data = Path(scenario["primary"]).read_bytes() if scenario["primary"] else run["stdout"]
+    data = primary.read_bytes() if primary else run["stdout"]
     return {
         "seconds": run["seconds"],
         "peak": run["peak"],
@@ -91,7 +96,7 @@ def trial(scenario, env, work):
     }
 
 
-def scenarios(fixture, work, search_present):
+def scenarios(fixture, work, search_spec):
     def out(name):
         return work / name
 
@@ -119,12 +124,9 @@ def scenarios(fixture, work, search_present):
         },
         {
             "id": "search",
-            "cmd": None,
+            "cmd": [QBT, "search", "--input", fixture, "--spec", search_spec],
             "primary": None,
-            "unmeasured": (
-                "qbt search not available in this build" if not search_present
-                else "search grid interface not wired into the harness yet"
-            ),
+            "unmeasured": None if search_spec else "qbt search not available in this build",
         },
     ]
 
@@ -194,26 +196,41 @@ def main():
     if args.repeats < 1 or not workers or min(workers) < 1:
         parser.error("--repeats and --workers must be positive")
 
+    git_sha = command_output(["git", "rev-parse", "HEAD"])
+    short_sha = command_output(["git", "rev-parse", "--short", "HEAD"])
+    git_dirty = bool(command_output(["git", "status", "--porcelain"]))
+
     for cmd in (["cargo", "build", "--release", "--locked"],
                 ["cargo", "build", "--release", "--locked", "-p", "qbt-engine", "--example", "bench_indicators"]):
         subprocess.run(cmd, cwd=REPO, check=True)
 
-    short_sha = command_output(["git", "rev-parse", "--short", "HEAD"])
     now = datetime.now(timezone.utc)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         fixture = work / "fixture.csv"
         fixture_sha = generate(args.bars, args.seed, fixture)
-        has_search = search_present()
+        search_spec = None
+        if search_present():
+            search_spec = work / "search-spec.json"
+            search_spec.write_text(json.dumps({
+                "version": 1,
+                "strategy": "MomentumSMA",
+                "space": [
+                    {"id": "lookback", "values": [10, 20, 30, 40]},
+                    {"id": "buy_threshold", "values": [0.0, 0.005, 0.01, 0.015, 0.02]},
+                ],
+                "method": {"grid": {}},
+                "objective": {"metric": "sharpe_ratio", "direction": "maximize"},
+            }), encoding="utf-8")
         results = []
         for w in workers:
-            for scenario in scenarios(fixture, work, has_search):
+            for scenario in scenarios(fixture, work, search_spec):
                 results.append(measure(scenario, w, args.repeats, work))
 
     metadata = {
         "utc": now.isoformat(timespec="seconds"),
-        "git_sha": command_output(["git", "rev-parse", "HEAD"]),
-        "git_dirty": bool(command_output(["git", "status", "--porcelain"])),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
         "rustc": command_output(["rustc", "-V"]),
         "cargo": command_output(["cargo", "-V"]),
         "build": "cargo build --release --locked",
