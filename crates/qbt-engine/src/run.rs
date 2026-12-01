@@ -176,7 +176,7 @@ mod tests {
         let series = hourly_series(2160);
         let mut spec = RunSpec {
             version: RunSpec::VERSION,
-            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            strategies: vec![builtin_strategy("dca", &Default::default())?],
             config: BacktestConfig::default(),
             budget: BuyBudget::default(),
             include_benchmarks: false,
@@ -234,7 +234,7 @@ mod tests {
     fn replay_resolved_spec() -> Result<()> {
         let spec = RunSpec {
             version: RunSpec::VERSION,
-            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            strategies: vec![builtin_strategy("dca", &Default::default())?],
             config: BacktestConfig::default(),
             budget: BuyBudget::default(),
             include_benchmarks: true,
