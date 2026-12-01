@@ -214,11 +214,11 @@ qbt walk-forward --input data/sample_btc_1h.csv --strategy DCA --capital 1800 \
   --output windows.html --summary windows.json
 ```
 
-Each window starts with fresh capital, budget and strategy state. In this example, each test starts with 1,800 in cash and a 10-unit buy cap per UTC execution day. `walk-forward` also accepts `--dca-interval`, `--dca-amount`, `--dip-lookback`, `--dip-percent`, `--fee`, `--slippage`, `--risk-free`, `--min-notional`, and `--limit-includes-fees` with the same meanings and defaults as `run`. Use `--summary` to record the resolved strategy, capital, fees, slippage, and budget under `spec`.
+Each window starts with fresh capital and budget. Strategy indicators are warmed by observing the preceding train window's bars, but orders, account state and reported metrics cover only the test window. Signals from train bars, including the final train bar, cannot execute. DCA intervals remain relative to the start of the test window. In this example, each test starts with 1,800 in cash and a 10-unit buy cap per UTC execution day. `walk-forward` also accepts `--dca-interval`, `--dca-amount`, `--dip-lookback`, `--dip-percent`, `--fee`, `--slippage`, `--risk-free`, `--min-notional`, and `--limit-includes-fees` with the same meanings and defaults as `run`. Use `--summary` to record the resolved strategy, capital, fees, slippage, and budget under `spec`.
 
 One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
-`walk-forward` evaluates fixed parameters on rolling test windows. The train window is only a history offset: nothing is fitted on it, and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
+`walk-forward` evaluates fixed parameters on rolling test windows. Train-window bars warm indicator and lookback state, but nothing is fitted on them and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
 
 ### `report`
 
@@ -273,4 +273,4 @@ qbt run --strategy @examples/close-above-open.json --input data/bar-rule-hourly.
 qbt replay --manifest run.json --input data/bar-rule-hourly.csv --ledger repeated.csv
 ```
 
-The sample's 00:00 UTC close of 12 exceeds its open of 10. At 01:00 the order buys 5 units at 20. Changing the amount to 200 buys 10 units with the same settings. The manifest embeds the complete versioned definition, so replay needs only the dataset and matching QBT executable. To validate without simulating, use `--manifest-only --save-manifest validation.json` with a new output path. Use the same `--strategy @file.json` selection with `qbt walk-forward` on a longer dataset. Each test window starts with an independent account and only uses signals from within that window.
+The sample's 00:00 UTC close of 12 exceeds its open of 10. At 01:00 the order buys 5 units at 20. Changing the amount to 200 buys 10 units with the same settings. The manifest embeds the complete versioned definition, so replay needs only the dataset and matching QBT executable. To validate without simulating, use `--manifest-only --save-manifest validation.json` with a new output path. Use the same `--strategy @file.json` selection with `qbt walk-forward` on a longer dataset. Train bars warm indicator state; each test window has an independent account and only test-window signals can place orders.

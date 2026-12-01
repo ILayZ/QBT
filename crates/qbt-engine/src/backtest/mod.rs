@@ -441,6 +441,7 @@ impl Backtester {
             series,
             StrategyRun::for_strategy(strategy),
             budget,
+            0,
             record,
             progress,
         )
@@ -451,6 +452,7 @@ impl Backtester {
         series: &PriceSeries,
         run: StrategyRun<'_>,
         budget: &BuyBudget,
+        trade_from: usize,
         mut record: impl FnMut(OrderEvent) -> Result<()>,
         mut progress: impl FnMut(usize),
     ) -> Result<BacktestResult> {
@@ -461,6 +463,7 @@ impl Backtester {
             position_policy,
             allocation,
         } = run;
+        runtime.set_schedule_offset(trade_from);
         for value in [budget.daily_limit, budget.entry_amount, budget.min_notional]
             .into_iter()
             .flatten()
@@ -480,6 +483,10 @@ impl Backtester {
             anyhow::bail!("Slippage must be in [0, 1)");
         }
         series.validate()?;
+        anyhow::ensure!(
+            trade_from < series.len(),
+            "Trade offset exceeds series length"
+        );
         if let Some(strategy) = strategy {
             strategy.validate_runtime()?;
         }
@@ -499,7 +506,7 @@ impl Backtester {
         }
         let mut waiting = 0;
         let mut max_waiting = 0;
-        let total = series.len();
+        let total = series.len() - trade_from;
         let interval = total.div_ceil(100);
         let mut next_report = interval;
         progress(0);
@@ -521,7 +528,7 @@ impl Backtester {
             self.config.slippage,
             allocation,
             self.config.initial_capital,
-            series.bars[0].timestamp.date_naive(),
+            series.bars[trade_from].timestamp.date_naive(),
         );
 
         // A close signal can only fill at the following open. Mark each bar at its close.
@@ -536,6 +543,9 @@ impl Backtester {
                 portfolio: position_view,
             };
             let signal = runtime.on_bar(&context);
+            if signal_index < trade_from {
+                continue;
+            }
             let bar = &pair[1];
             execution.begin_bar(bar.timestamp, portfolio.cash);
             let exec_price = bar.open;
@@ -803,13 +813,20 @@ impl Backtester {
             // Resolve the strategy for this window before evaluating it.
             let strategy = strategy_factory(train_end as u32, test_end as u32);
 
-            // Test: run OOS on the test window [train_end, test_end)
-            let oos_bars: Vec<crate::data::Bar> = series.bars[train_end..test_end].to_vec();
-            let oos_series = crate::data::PriceSeries {
+            // Warm strategy state on the train window, but trade only the test window.
+            let window_bars = series.bars[start..test_end].to_vec();
+            let window_series = crate::data::PriceSeries {
                 symbol: series.symbol.clone(),
-                bars: oos_bars,
+                bars: window_bars,
             };
-            let oos_result = self.run_with_budget(&oos_series, &strategy, budget, |_| Ok(()))?;
+            let oos_result = self.run_with_runtime(
+                &window_series,
+                StrategyRun::for_strategy(&strategy),
+                budget,
+                train_bars,
+                |_| Ok(()),
+                |_| {},
+            )?;
             bounds.push(WindowBounds {
                 history_start: series.bars[start].timestamp,
                 test_start: series.bars[train_end].timestamp,
@@ -901,6 +918,78 @@ mod tests {
             symbol: "TEST".into(),
             bars,
         }
+    }
+
+    #[test]
+    fn walk_forward_warms_momentum_from_train_bars() -> Result<()> {
+        let mut prices = vec![100.0; 1440];
+        prices[720] = 102.0;
+        let series = make_series(prices);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 3,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            initial_capital: 1000.0,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            risk_free_rate: 0.0,
+        });
+        let result = bt.walk_forward(
+            &series,
+            |_, _| strategy.clone(),
+            &WalkForwardConfig {
+                train_months: 1,
+                test_months: 1,
+                step_months: 1,
+            },
+        )?;
+
+        let [window] = result.out_of_sample_results.as_slice() else {
+            panic!("expected one test window");
+        };
+        assert_eq!(window.executed_orders, Some(1));
+        assert_eq!(window.initial_capital, 1000.0);
+        assert_eq!(window.equity_curve.len(), 720);
+        Ok(())
+    }
+
+    #[test]
+    fn walk_forward_ignores_train_signals_and_starts_each_window_fresh() -> Result<()> {
+        let mut prices = vec![100.0; 2160];
+        prices[719] = 120.0;
+        prices[1439] = 120.0;
+        let series = make_series(prices);
+        let strategy = Strategy::MomentumSMA {
+            lookback: 3,
+            buy_threshold: 0.01,
+            sell_threshold: 0.01,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            initial_capital: 1000.0,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            risk_free_rate: 0.0,
+        });
+        let result = bt.walk_forward(
+            &series,
+            |_, _| strategy.clone(),
+            &WalkForwardConfig {
+                train_months: 1,
+                test_months: 1,
+                step_months: 1,
+            },
+        )?;
+
+        assert_eq!(result.out_of_sample_results.len(), 2);
+        for window in result.out_of_sample_results {
+            assert_eq!(window.executed_orders, Some(0));
+            assert_eq!(window.initial_capital, 1000.0);
+            assert_eq!(window.equity_curve.first(), Some(&1000.0));
+            assert_eq!(window.equity_curve.len(), 720);
+        }
+        Ok(())
     }
 
     #[test]

@@ -121,6 +121,7 @@ impl RunSpec {
                 series,
                 StrategyRun::benchmark("Cash", crate::strategy::cash_runtime()),
                 &BuyBudget::default(),
+                0,
                 |_| Ok(()),
                 |_| {},
             )?);
@@ -140,6 +141,7 @@ impl RunSpec {
                     crate::strategy::buy_and_hold_runtime(amount),
                 ),
                 &benchmark_budget,
+                0,
                 |_| Ok(()),
                 |_| {},
             )?);
@@ -277,6 +279,7 @@ mod tests {
             &series,
             StrategyRun::benchmark("Cash", crate::strategy::cash_runtime()),
             &BuyBudget::default(),
+            0,
             |_| Ok(()),
             |_| {},
         )?;
@@ -310,6 +313,7 @@ mod tests {
                 crate::strategy::buy_and_hold_runtime(amount),
             ),
             &benchmark_budget,
+            0,
             |_| Ok(()),
             |_| {},
         )?;
