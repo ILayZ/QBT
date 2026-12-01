@@ -109,8 +109,10 @@ def verify_idempotency():
 def verify_frozen_defaults(dataset):
     from api import BUILD, Options, Submission, app, submit
     from pydantic import create_model
+    from shared import project_quotas
 
     app.state.build = BUILD
+    app.state.project_quotas = project_quotas(False)
     key = uuid4().hex
     original = submit(Submission(dataset=dataset), LOCAL_PROJECT_ID, [key])
     changed = create_model("ChangedDefaults", __base__=Options, capital=(float, 5000.0))
