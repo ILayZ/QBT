@@ -5,7 +5,7 @@ pub use bar_rule::BarRule;
 mod dca;
 #[cfg(test)]
 mod dip_dca;
-mod indicators;
+pub mod indicators;
 #[cfg(test)]
 mod momentum_sma;
 #[cfg(test)]

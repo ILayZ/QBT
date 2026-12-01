@@ -1,5 +1,9 @@
 use super::Regime;
 
+pub mod streaming;
+
+pub use streaming::{Indicator, IndicatorSpec};
+
 /// Simple SMA calculator
 pub fn sma(series: &[f64], window: usize) -> Vec<f64> {
     if window == 0 || series.len() < window {
