@@ -11,6 +11,8 @@
 !crates/
 !crates/qbt-engine/
 !crates/qbt-engine/**
+!crates/qbt-report/
+!crates/qbt-report/**
 **/__pycache__/
 **/.env*
 apps/platform/test_*.py

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr, create_model, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
@@ -59,6 +60,10 @@ STRATEGY_ENTRY_DEFAULTS = {
     for parameter in strategy["fixed_parameters"]
     if parameter["id"] == "default_entry_amount"
 }
+TUNABLE_PARAMETERS = {
+    strategy["id"]: {parameter["id"]: parameter for parameter in strategy["tunable_parameters"]}
+    for strategy in STRATEGY_CATALOG["strategies"]
+}
 
 
 class BarRule(BaseModel):
@@ -72,6 +77,7 @@ class BarRule(BaseModel):
 class ExecutionOptions(BaseModel):
     rule: BarRule | None = None
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    params: dict[str, StrictInt | StrictFloat | StrictStr] = Field(default_factory=dict)
     capital: float = Field(default=10000, gt=0)
     daily_limit: float | None = Field(default=None, gt=0)
     min_notional: float | None = Field(default=None, gt=0)
@@ -87,6 +93,45 @@ class ExecutionOptions(BaseModel):
             raise ValueError("Select UserRule and provide its definition together")
         if self.rule and self.order_amount is not None:
             raise ValueError("Set amount in the rule definition")
+        strategies = STRATEGY_CATALOG["strategies"]
+        if self.strategy == COMPARISON_ID:
+            applicable = {
+                parameter["id"]: parameter
+                for strategy in strategies
+                for parameter in strategy["tunable_parameters"]
+            }
+            selected = strategies
+        else:
+            selected = [strategy for strategy in strategies if strategy["id"] == self.strategy]
+            applicable = TUNABLE_PARAMETERS.get(self.strategy, {})
+        for key, value in self.params.items():
+            parameter = applicable.get(key)
+            if parameter is None:
+                if key not in {item["id"] for strategy in strategies for item in strategy["tunable_parameters"]}:
+                    raise ValueError(f"Unknown strategy parameter '{key}'")
+                raise ValueError(f"Strategy '{self.strategy}' does not declare parameter '{key}'")
+            if parameter["type"] == "integer":
+                valid_type = type(value) is int
+            elif parameter["type"] == "number":
+                valid_type = type(value) in (int, float) and math.isfinite(value)
+            else:
+                valid_type = isinstance(value, str) and value in parameter.get("allowed_values", [])
+            if not valid_type:
+                raise ValueError(f"Invalid {parameter['type']} value for strategy parameter '{key}'")
+            bounds = (
+                ("minimum", lambda actual, bound: actual >= bound),
+                ("maximum", lambda actual, bound: actual <= bound),
+                ("exclusive_minimum", lambda actual, bound: actual > bound),
+                ("exclusive_maximum", lambda actual, bound: actual < bound),
+            )
+            if parameter["type"] != "enum":
+                for bound_name, test in bounds:
+                    bound = parameter.get(bound_name)
+                    if bound is not None and not test(value, bound):
+                        comparator = {"minimum": "at least", "maximum": "at most", "exclusive_minimum": "greater than", "exclusive_maximum": "less than"}[bound_name]
+                        raise ValueError(f"Strategy parameter '{key}' must be {comparator} {bound}")
+            if self.strategy == COMPARISON_ID and not any(key in TUNABLE_PARAMETERS[item["id"]] for item in selected):
+                raise ValueError(f"No compared strategy declares parameter '{key}'")
         return self
 
     @field_validator("strategy", mode="before", check_fields=False)
@@ -327,6 +372,20 @@ def freeze_run(dataset, options):
         return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
 
 
+def replay_existing(db, project_id, key, submission, explicit, options):
+    db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
+    existing = db.execute("""
+        SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
+               AND origin_run_id IS NOT DISTINCT FROM %s AS matches
+        FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
+    """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
+    if existing is None:
+        return None
+    if not existing["matches"]:
+        raise HTTPException(409, "Idempotency-Key already used for a different run request")
+    return {"id": existing["id"], "state": existing["state"]}
+
+
 @app.post("/v1/runs", status_code=202)
 def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
     key = None
@@ -346,17 +405,9 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
-            # Serialize submissions for this key before resolving defaults or reading input bytes.
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
-            existing = db.execute("""
-                SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
-                       AND origin_run_id IS NOT DISTINCT FROM %s AS matches
-                FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
-            """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
-            if existing:
-                if not existing["matches"]:
-                    raise HTTPException(409, "Idempotency-Key already used for a different run request")
-                return {"id": existing["id"], "state": existing["state"]}
+            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            if replayed is not None:
+                return replayed
 
         if submission.origin_run_id is not None and db.execute(
             "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
@@ -370,7 +421,14 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         """, (project_id, submission.dataset)).fetchone()
         if dataset is None:
             raise HTTPException(404, "Unknown dataset")
-        snapshot = freeze_run(dataset, options)
+
+    snapshot = freeze_run(dataset, options)
+    with connect() as db:
+        # A concurrent request may have inserted this key while the run was resolved.
+        if key is not None:
+            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            if replayed is not None:
+                return replayed
         row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
                                   resolved_spec, request_options, origin_run_id, origin_kind)
@@ -414,7 +472,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
             SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy, options->'windows' AS windows,
-                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind
+                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()

@@ -1,6 +1,6 @@
-use crate::backtest::BacktestResult;
-use crate::data::PriceSeries;
 use anyhow::{Result, ensure};
+use qbt_engine::backtest::BacktestResult;
+use qbt_engine::data::PriceSeries;
 use serde::Serialize;
 use serde_json::json;
 use std::fs::File;
@@ -38,15 +38,24 @@ pub fn summary_with_metadata(
     results: &[BacktestResult],
     metadata: &DatasetMetadata,
 ) -> Result<()> {
-    let dca = results.iter().find(|r| r.strategy_name == "DCA");
+    let baseline = results
+        .iter()
+        .find(|result| result.strategy_name == "DCA")
+        .or_else(|| results.first());
+    let difference_key = baseline.map(|result| {
+        if result.strategy_name == "DCA" {
+            "difference_vs_dca".to_owned()
+        } else {
+            format!("difference_vs_{}", result.strategy_name.to_lowercase())
+        }
+    });
     let portfolios: Vec<_> = results
         .iter()
         .map(|r| {
-            json!({
+            let mut portfolio = json!({
                 "name": r.strategy_name,
                 "initial_capital": r.initial_capital,
                 "final_equity": r.final_value,
-                "difference_vs_dca": dca.map(|baseline| r.final_value - baseline.final_value),
                 "total_return": r.total_return,
                 "max_drawdown": r.max_drawdown,
                 "sharpe_ratio": r.sharpe_ratio,
@@ -61,7 +70,11 @@ pub fn summary_with_metadata(
                 "mean_asset_weight": r.mean_asset_weight,
                 "unspent_reserve": r.dip_reserve,
                 "max_reserve_wait_hours": r.dip_reserve.map(|_| r.max_reserve_wait_hours),
-            })
+            });
+            if let (Some(key), Some(baseline)) = (&difference_key, baseline) {
+                portfolio[key] = json!(r.final_value - baseline.final_value);
+            }
+            portfolio
         })
         .collect();
     let mut report = json!({"version": 1, "portfolios": portfolios});

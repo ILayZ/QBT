@@ -52,7 +52,7 @@ The workspace polls run status once a second while the selected run is queued or
 | `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
 | `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
 | `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
-| `error_class` | Null in normal operation. Possible values are `lease_expired`, `retry_limit`, `engine_error`, `execution_timeout`, `worker_io`, and `publication`. The existing `error` field includes any available diagnostic. |
+| `error_class` | Null in normal operation. Possible values are `lease_expired`, `build_unavailable` (a queued run whose build no live worker serves), `retry_limit`, `engine_error`, `execution_timeout`, `worker_io`, and `publication`. The existing `error` field includes any available diagnostic. |
 
 Timing fields can be null on runs created before progress tracking. An expired lease moves the display to `retrying` while the run state stays `running`. Claiming a replacement clears the previous attempt's measured progress. A short run can finish between polls. The worker samples the CLI's latest progress snapshot on its existing heartbeat and only the current attempt can save it. `published` appears once the artifact transaction commits.
 
@@ -176,7 +176,7 @@ docker compose exec -T postgres psql -U qbt -d qbt \
   -c "SELECT state, count(*) FROM qbt_runs WHERE state IN ('queued', 'running') GROUP BY state;"
 ```
 
-Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services initialize the schema and apply the release's schema upgrades transactionally under a PostgreSQL advisory lock, preserving existing runs. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
+Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
 
 ## Machine-readable results
 

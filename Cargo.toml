@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/qbt-engine", "apps/cli"]
+members = ["crates/qbt-engine", "crates/qbt-report", "apps/cli"]
 resolver = "3"
 
 [workspace.package]
