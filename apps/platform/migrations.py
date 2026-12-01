@@ -107,12 +107,18 @@ WORKERS = """
     CREATE INDEX IF NOT EXISTS qbt_workers_build_seen ON qbt_workers (build, last_seen);
 """
 
+ACTIVE_RUN_QUOTA = """
+    CREATE INDEX IF NOT EXISTS qbt_runs_active_project ON qbt_runs (project_id)
+        WHERE state IN ('queued', 'running');
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
     (3, "project_scoping", scope_projects),
     (4, "object_storage", storage.initialize_storage),
     (5, "workers", WORKERS),
+    (6, "active_run_quota", ACTIVE_RUN_QUOTA),
 )
 
 
