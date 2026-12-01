@@ -136,6 +136,8 @@ jobs:
           python -m pip install -e sdk/python
           python sdk/python/tests/test_client.py
           python sdk/python/tests/test_live.py
+          python -m pip install -r apps/mcp/requirements.txt
+          python apps/mcp/test_mcp.py
           python apps/platform/test_browser.py
           python apps/platform/test_cancel.py
           python apps/platform/test_worker_recovery.py

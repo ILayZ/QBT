@@ -391,6 +391,35 @@ def freeze_run(dataset, options):
         return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
 
 
+def public_snapshot(snapshot):
+    return {**snapshot, "manifest": json.loads(snapshot["manifest"])}
+
+
+def submission_options(submission):
+    options = submission.options.model_dump()
+    if options["rule"] is None:
+        del options["rule"]
+    if submission.windows is not None:
+        options["windows"] = submission.windows.model_dump()
+    return options
+
+
+def submission_dataset(db, project_id, submission):
+    if submission.origin_run_id is not None and db.execute(
+        "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
+        (project_id, submission.origin_run_id),
+    ).fetchone() is None:
+        raise HTTPException(404, "Unknown origin run")
+
+    dataset = db.execute(f"""
+        SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
+        FROM qbt_datasets WHERE project_id = %s AND id = %s
+    """, (project_id, submission.dataset)).fetchone()
+    if dataset is None:
+        raise HTTPException(404, "Unknown dataset")
+    return dataset
+
+
 def replay_existing(db, project_id, key, submission, explicit, options):
     db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
     existing = db.execute("""
@@ -429,12 +458,10 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         if not 1 <= len(key) <= 128 or any(not "!" <= char <= "~" or char == "," for char in key):
             raise HTTPException(422, "Idempotency-Key must contain 1–128 visible ASCII characters without commas")
 
-    options = submission.options.model_dump()
-    if options["rule"] is None:
-        del options["rule"]
+    options = submission_options(submission)
     explicit_options = submission.options.model_dump(exclude_unset=True)
-    if submission.windows is not None:
-        options["windows"] = explicit_options["windows"] = submission.windows.model_dump()
+    if "windows" in options:
+        explicit_options["windows"] = options["windows"]
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
@@ -442,18 +469,7 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
             if replayed is not None:
                 return replayed
 
-        if submission.origin_run_id is not None and db.execute(
-            "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
-            (project_id, submission.origin_run_id),
-        ).fetchone() is None:
-            raise HTTPException(404, "Unknown origin run")
-
-        dataset = db.execute(f"""
-            SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
-            FROM qbt_datasets WHERE project_id = %s AND id = %s
-        """, (project_id, submission.dataset)).fetchone()
-        if dataset is None:
-            raise HTTPException(404, "Unknown dataset")
+        dataset = submission_dataset(db, project_id, submission)
 
     snapshot = freeze_run(dataset, options)
     with connect() as db:
@@ -470,6 +486,14 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit,
               submission.origin_run_id, "copy" if submission.origin_run_id is not None else None)).fetchone()
     return {"id": row["id"], "state": row["state"]}
+
+
+@app.post("/v1/runs/validate")
+def validate_run(submission: Submission, project_id: ProjectID):
+    with connect() as db:
+        dataset = submission_dataset(db, project_id, submission)
+    snapshot = freeze_run(dataset, submission_options(submission))
+    return {"valid": True, "resolved_spec": public_snapshot(snapshot.obj) if snapshot is not None else None}
 
 
 @app.post("/v1/runs/{run_id}/repeat", status_code=202)
@@ -536,7 +560,7 @@ def status(run_id: UUID, project_id: ProjectID, request: Request):
             raise HTTPException(404, "Unknown run")
         links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
     if row["resolved_spec"] is not None:
-        row["resolved_spec"]["manifest"] = json.loads(row["resolved_spec"]["manifest"])
+        row["resolved_spec"] = public_snapshot(row["resolved_spec"])
         if row["build"] == app.state.build:
             row["strategy_entry_defaults"] = STRATEGY_ENTRY_DEFAULTS
     snapshot = row.pop("run_progress")
