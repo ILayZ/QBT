@@ -2,7 +2,7 @@ use crate::backtest::{BacktestConfig, BacktestResult, BuyBudget};
 use crate::data::PriceSeries;
 use crate::rng::SplitMix64;
 use crate::strategy::Strategy;
-use crate::strategy::catalog::{STRATEGIES, builtin_strategy};
+use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, builtin_strategy};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -186,11 +186,11 @@ impl SearchSpec {
 
         let fixed = self.fixed.clone();
         ensure!(
-            !fixed.contains_key("order_amount"),
+            !fixed.contains_key(ORDER_AMOUNT),
             "Set budget.entry_amount instead of order_amount"
         );
         validate_parameter_ids(definition, fixed.keys().map(String::as_str))?;
-        build_strategy(&self.strategy, &fixed)?;
+        build_strategy(&self.strategy, &fixed, self.budget.entry_amount)?;
 
         let mut seen = std::collections::HashSet::new();
         let mut domains = Vec::with_capacity(self.space.len());
@@ -206,7 +206,7 @@ impl SearchSpec {
                 domain.id
             );
             ensure!(
-                domain.id != "order_amount",
+                domain.id != ORDER_AMOUNT,
                 "Set budget.entry_amount instead of order_amount"
             );
             validate_parameter_ids(definition, [domain.id.as_str()])?;
@@ -219,7 +219,7 @@ impl SearchSpec {
             for value in &values {
                 let mut parameters = fixed.clone();
                 parameters.insert(domain.id.clone(), value.clone());
-                build_strategy(&self.strategy, &parameters)?;
+                build_strategy(&self.strategy, &parameters, self.budget.entry_amount)?;
             }
             domains.push(values);
         }
@@ -268,12 +268,21 @@ fn validate_parameter_ids<'a>(
     Ok(())
 }
 
-fn build_strategy(name: &str, parameters: &BTreeMap<String, Value>) -> Result<Strategy> {
-    let parameters = parameters
+fn build_strategy(
+    name: &str,
+    parameters: &BTreeMap<String, Value>,
+    entry_amount: Option<f64>,
+) -> Result<Strategy> {
+    let mut parameters: std::collections::HashMap<_, _> = parameters
         .iter()
         .map(|(id, value)| (id.clone(), value.clone()))
         .collect();
-    builtin_strategy(name, &parameters)
+    if let Some(amount) = entry_amount {
+        parameters.insert(ORDER_AMOUNT.to_owned(), Value::from(amount));
+    }
+    let strategy = builtin_strategy(name, &parameters)?;
+    strategy.validate_runtime()?;
+    Ok(strategy)
 }
 
 fn domain_values(domain: &ParameterDomain, integer_parameter: bool) -> Result<Vec<Value>> {
@@ -408,7 +417,8 @@ pub fn run_trials(
             for (domain, value) in spec.space.iter().zip(values) {
                 parameters.insert(domain.id.clone(), value);
             }
-            let strategy = build_strategy(&prepared.strategy_name, &parameters)?;
+            let strategy =
+                build_strategy(&prepared.strategy_name, &parameters, spec.budget.entry_amount)?;
             Ok(Trial {
                 id,
                 parameters,

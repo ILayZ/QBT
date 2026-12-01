@@ -197,3 +197,87 @@ fn oversized_grid_fails_before_creating_output() -> Result<()> {
     assert!(!dir.0.join("large-output.json").exists());
     Ok(())
 }
+
+#[test]
+fn dca_entry_amount_matches_qbt_run_order_amount() -> Result<()> {
+    let dir = TestDir::new()?;
+    dir.write_spec(
+        "dca.json",
+        &json!({
+            "version": 1,
+            "strategy": "DCA",
+            "budget": {"entry_amount": 37.0, "include_fees": false},
+            "space": [{"id": "dca_interval", "values": [24]}],
+            "objective": {"metric": "final_value", "direction": "maximize"},
+        }),
+    )?;
+    let search = dir.qbt(&[
+        "search",
+        "--input",
+        "prices.csv",
+        "--spec",
+        "dca.json",
+        "--output",
+        "search.json",
+    ])?;
+    assert!(
+        search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search.stderr)
+    );
+    let run = dir.qbt(&[
+        "run",
+        "--input",
+        "prices.csv",
+        "--strategy",
+        "DCA",
+        "--dca-interval",
+        "24",
+        "--order-amount",
+        "37",
+        "--summary",
+        "summary.json",
+        "--output",
+        "report.html",
+    ])?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let search: Value = serde_json::from_slice(&fs::read(dir.0.join("search.json"))?)?;
+    let summary: Value = serde_json::from_slice(&fs::read(dir.0.join("summary.json"))?)?;
+    assert_eq!(
+        search["trials"][0]["metrics"]["final_value"],
+        summary["portfolios"][0]["final_equity"],
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_dip_lookback_is_rejected_before_output() -> Result<()> {
+    let dir = TestDir::new()?;
+    dir.write_spec(
+        "dip.json",
+        &json!({
+            "version": 1,
+            "strategy": "DipDCA",
+            "space": [{"id": "dip_lookback", "values": [1, 24]}],
+            "objective": {"metric": "final_value", "direction": "maximize"},
+        }),
+    )?;
+    let output = dir.qbt(&[
+        "search",
+        "--input",
+        "prices.csv",
+        "--spec",
+        "dip.json",
+        "--output",
+        "search.json",
+    ])?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("DipDCA requires at least two closes"), "{stderr}");
+    assert!(!dir.0.join("search.json").exists());
+    Ok(())
+}
