@@ -26,22 +26,34 @@ pub enum PositionPolicy {
 
 pub trait StrategyRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal;
+
+    fn set_schedule_offset(&mut self, _offset: usize) {}
 }
 
 struct DcaRuntime {
     interval_hours: usize,
     amount: f64,
+    schedule_offset: usize,
 }
 
 impl StrategyRuntime for DcaRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
-        if self.interval_hours != 0 && context.index.is_multiple_of(self.interval_hours) {
+        if self.interval_hours != 0
+            && context
+                .index
+                .saturating_sub(self.schedule_offset)
+                .is_multiple_of(self.interval_hours)
+        {
             Signal::Buy {
                 amount: self.amount,
             }
         } else {
             Signal::Hold
         }
+    }
+
+    fn set_schedule_offset(&mut self, offset: usize) {
+        self.schedule_offset = offset;
     }
 }
 
@@ -251,6 +263,7 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
         } => Box::new(DcaRuntime {
             interval_hours: *interval_hours as usize,
             amount: *amount,
+            schedule_offset: 0,
         }),
         Strategy::DipDCA {
             lookback_hours,
