@@ -417,8 +417,11 @@ pub fn run_trials(
             for (domain, value) in spec.space.iter().zip(values) {
                 parameters.insert(domain.id.clone(), value);
             }
-            let strategy =
-                build_strategy(&prepared.strategy_name, &parameters, spec.budget.entry_amount)?;
+            let strategy = build_strategy(
+                &prepared.strategy_name,
+                &parameters,
+                spec.budget.entry_amount,
+            )?;
             Ok(Trial {
                 id,
                 parameters,
