@@ -66,6 +66,27 @@ The worker accepts these environment variables, in seconds.
 
 Use a heartbeat shorter than the lease. Increase the timeout for simulations that need more than five minutes. For Compose, set these variables in the shell or the project's `.env` file before starting the stack.
 
+In shared mode, the API enforces per-project storage and active-run quotas. Set these environment variables on the API service to override the defaults. Unset variables leave local (single-user) mode unchanged; explicitly set limits also apply in local mode. Values are non-negative integers.
+
+For Compose, add the desired values under the API service in a `compose.override.yaml` file. Omit any setting you do not want to override:
+
+```yaml
+services:
+  api:
+    environment:
+      QBT_MAX_DATASETS_PER_PROJECT: "100"
+      QBT_MAX_DATASET_BYTES_PER_PROJECT: "1073741824"
+      QBT_MAX_ACTIVE_RUNS_PER_PROJECT: "10"
+```
+
+| Variable | Shared-mode default | Purpose |
+| --- | ---: | --- |
+| `QBT_MAX_DATASETS_PER_PROJECT` | 100 | Maximum number of distinct stored datasets per project. A new upload over this limit returns HTTP 409. |
+| `QBT_MAX_DATASET_BYTES_PER_PROJECT` | 1073741824 | Maximum total stored dataset bytes per project (1 GiB). A new upload over this limit returns HTTP 413. |
+| `QBT_MAX_ACTIVE_RUNS_PER_PROJECT` | 10 | Maximum queued and running runs per project. New submissions and repeats over this limit return HTTP 429. |
+
+Reuploading an existing dataset and retrying an existing run with its `Idempotency-Key` remain successful at the limit. Quota checks and writes are serialized per project in PostgreSQL, so concurrent requests cannot exceed a configured limit.
+
 Use **Cancel run** in the workspace or `POST /v1/runs/{id}/cancel` to cancel a queued or running job. A successful cancellation immediately revokes the attempt and prevents artifact publication. The worker checks ownership at each heartbeat during execution. Repeating a cancellation succeeds. If completion won the race, the API returns HTTP 409 and preserves the result.
 
 ## Project access

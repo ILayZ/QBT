@@ -18,6 +18,28 @@ ARTIFACTS = {
     "equity.json": "application/json",
     "manifest.json": "application/json",
 }
+PROJECT_QUOTA_DEFAULTS = {
+    "datasets": ("QBT_MAX_DATASETS_PER_PROJECT", 100),
+    "dataset_bytes": ("QBT_MAX_DATASET_BYTES_PER_PROJECT", 1024 * 1024 * 1024),
+    "active_runs": ("QBT_MAX_ACTIVE_RUNS_PER_PROJECT", 10),
+}
+
+
+def project_quotas(shared_access):
+    quotas = {}
+    for name, (variable, default) in PROJECT_QUOTA_DEFAULTS.items():
+        value = os.environ.get(variable)
+        if value is None:
+            quotas[name] = default if shared_access else None
+            continue
+        try:
+            limit = int(value)
+        except ValueError as exc:
+            raise RuntimeError(f"{variable} must be a non-negative integer") from exc
+        if limit < 0:
+            raise RuntimeError(f"{variable} must be a non-negative integer")
+        quotas[name] = limit
+    return quotas
 
 
 def build_id():

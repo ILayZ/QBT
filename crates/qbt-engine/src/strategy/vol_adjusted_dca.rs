@@ -5,6 +5,7 @@ pub(super) fn signals(
     base_amount: f64,
     vol_lookback: u32,
     vol_multiplier_max: f64,
+    vol_scale: f64,
 ) -> Vec<Signal> {
     let vols = rolling_vol(closes, vol_lookback as usize);
     let mut signals = Vec::with_capacity(closes.len());
@@ -12,7 +13,7 @@ pub(super) fn signals(
         if vol.is_nan() {
             signals.push(Signal::Hold);
         } else {
-            let mult = (vol * 10.0).min(vol_multiplier_max);
+            let mult = (vol * vol_scale).min(vol_multiplier_max);
             let amount = base_amount * (1.0 + mult);
             signals.push(Signal::Buy { amount });
         }

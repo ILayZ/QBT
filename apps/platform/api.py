@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
 from projects import AccountID, ProjectID, access_mode, router
-from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
+from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags, project_quotas
 
 MAX_BYTES = 8 * 1024 * 1024
 OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
@@ -185,6 +185,7 @@ class Submission(BaseModel):
 async def lifespan(app):
     initialize()
     app.state.shared_access = access_mode()
+    app.state.project_quotas = project_quotas(app.state.shared_access)
     app.state.build = BUILD
     yield
 
@@ -260,7 +261,7 @@ def dataset_metadata(row):
     return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
 
 
-def store_dataset(project_id, content, file_format, symbol, quote_currency):
+def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas):
     dataset_id = hashlib.sha256(content).hexdigest()
     with connect() as db:
         row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
@@ -274,6 +275,23 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency):
 
     store = storage.configured_store() if row is None else None
     with connect() as db, db.transaction():
+        if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
+            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                       (str(project_id), "project-quota"))
+            exists = db.execute("SELECT 1 FROM qbt_datasets WHERE project_id = %s AND id = %s",
+                                (project_id, dataset_id)).fetchone()
+            if exists is None:
+                stored = db.execute("""
+                    SELECT count(*) AS dataset_count,
+                           COALESCE(sum(COALESCE(object_size, octet_length(csv))), 0) AS dataset_bytes
+                    FROM qbt_datasets WHERE project_id = %s
+                """, (project_id,)).fetchone()
+                dataset_limit = quotas["datasets"]
+                if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
+                    raise HTTPException(409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded")
+                byte_limit = quotas["dataset_bytes"]
+                if byte_limit is not None and stored["dataset_bytes"] + len(content) > byte_limit:
+                    raise HTTPException(413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded")
         ref = (None, None, None)
         if store is not None:
             key = storage.dataset_key(db, project_id, dataset_id)
@@ -317,7 +335,8 @@ async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel =
         content.extend(chunk)
     if not content:
         raise HTTPException(422, "Empty dataset")
-    return await run_in_threadpool(store_dataset, project_id, bytes(content), file_format, symbol, quote_currency)
+    return await run_in_threadpool(store_dataset, project_id, bytes(content), file_format, symbol, quote_currency,
+                                   request.app.state.project_quotas)
 
 
 @app.get("/v1/datasets")
@@ -386,6 +405,20 @@ def replay_existing(db, project_id, key, submission, explicit, options):
     return {"id": existing["id"], "state": existing["state"]}
 
 
+def enforce_active_run_quota(db, project_id, quotas):
+    limit = quotas["active_runs"]
+    if limit is None:
+        return
+    db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+               (str(project_id), "project-quota"))
+    active = db.execute("""
+        SELECT count(*) AS active_count FROM qbt_runs
+        WHERE project_id = %s AND state IN ('queued', 'running')
+    """, (project_id,)).fetchone()["active_count"]
+    if active >= limit:
+        raise HTTPException(429, f"Project active run limit QBT_MAX_ACTIVE_RUNS_PER_PROJECT={limit} exceeded")
+
+
 @app.post("/v1/runs", status_code=202)
 def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
     key = None
@@ -429,6 +462,7 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
                 return replayed
+        enforce_active_run_quota(db, project_id, app.state.project_quotas)
         row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, idempotency_key,
                                   resolved_spec, request_options, origin_run_id, origin_kind)
@@ -450,6 +484,7 @@ def repeat(run_id: UUID, project_id: ProjectID):
             raise HTTPException(409, "This run has no saved specification")
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
+        enforce_active_run_quota(db, project_id, app.state.project_quotas)
         return db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec, origin_run_id, origin_kind)
             SELECT %s, project_id, dataset, options, build, resolved_spec, id, 'repeat'
