@@ -1,4 +1,6 @@
-use crate::backtest::{BacktestConfig, BacktestResult, Backtester, BuyBudget, OrderEvent};
+use crate::backtest::{
+    BacktestConfig, BacktestResult, Backtester, BuyBudget, OrderEvent, StrategyRun,
+};
 use crate::data::PriceSeries;
 use crate::strategy::Strategy;
 use anyhow::{Result, bail, ensure};
@@ -115,11 +117,13 @@ impl RunSpec {
                 min_notional: self.budget.min_notional,
                 ..BuyBudget::default()
             };
-            let cash = Strategy::Custom {
-                name: "Cash".into(),
-                config: serde_json::Value::Null,
-            };
-            results.push(bt.run(series, &cash)?);
+            results.push(bt.run_with_runtime(
+                series,
+                StrategyRun::benchmark("Cash", crate::strategy::cash_runtime()),
+                &BuyBudget::default(),
+                |_| Ok(()),
+                |_| {},
+            )?);
             report_portfolios(results.len());
             let capital = self.config.initial_capital;
             let fee = self.config.trading_fee;
@@ -129,13 +133,16 @@ impl RunSpec {
             } else {
                 affordable
             };
-            let lump_sum = Strategy::DCA {
-                interval_hours: u32::MAX,
-                amount,
-            };
-            let mut hold = bt.run_with_budget(series, &lump_sum, &benchmark_budget, |_| Ok(()))?;
-            hold.strategy_name = "Buy and hold".into();
-            results.push(hold);
+            results.push(bt.run_with_runtime(
+                series,
+                StrategyRun::benchmark(
+                    "Buy and hold",
+                    crate::strategy::buy_and_hold_runtime(amount),
+                ),
+                &benchmark_budget,
+                |_| Ok(()),
+                |_| {},
+            )?);
             report_portfolios(results.len());
         }
         Ok(results)
@@ -169,7 +176,7 @@ mod tests {
         let series = hourly_series(2160);
         let mut spec = RunSpec {
             version: RunSpec::VERSION,
-            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            strategies: vec![builtin_strategy("dca", &Default::default())?],
             config: BacktestConfig::default(),
             budget: BuyBudget::default(),
             include_benchmarks: false,
@@ -227,7 +234,7 @@ mod tests {
     fn replay_resolved_spec() -> Result<()> {
         let spec = RunSpec {
             version: RunSpec::VERSION,
-            strategies: vec![builtin_strategy("dca", 24, 10.0, 0.0, 168, 5.0)?],
+            strategies: vec![builtin_strategy("dca", &Default::default())?],
             config: BacktestConfig::default(),
             budget: BuyBudget::default(),
             include_benchmarks: true,
@@ -248,6 +255,68 @@ mod tests {
         assert_eq!(actual.1.len(), 1);
         replay.version += 1;
         assert!(run(&replay).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_runtimes_match_legacy_results() -> Result<()> {
+        let series = hourly_series(48);
+        let config = BacktestConfig {
+            initial_capital: 1800.0,
+            trading_fee: 0.001,
+            slippage: 0.0005,
+            risk_free_rate: 0.03,
+        };
+        let bt = Backtester::new(config.clone());
+        let cash_strategy = Strategy::Custom {
+            name: "Cash".into(),
+            config: serde_json::Value::Null,
+        };
+        let cash = bt.run(&series, &cash_strategy)?;
+        let cash_runtime = bt.run_with_runtime(
+            &series,
+            StrategyRun::benchmark("Cash", crate::strategy::cash_runtime()),
+            &BuyBudget::default(),
+            |_| Ok(()),
+            |_| {},
+        )?;
+        assert_eq!(
+            serde_json::to_value(cash)?,
+            serde_json::to_value(cash_runtime)?
+        );
+
+        let fee = config.trading_fee;
+        let affordable = config.initial_capital / (1.0 + fee);
+        let amount = if affordable + affordable * fee > config.initial_capital {
+            affordable.next_down()
+        } else {
+            affordable
+        };
+        let legacy = Strategy::DCA {
+            interval_hours: u32::MAX,
+            amount,
+        };
+        let benchmark_budget = BuyBudget {
+            min_notional: Some(1.0),
+            ..BuyBudget::default()
+        };
+        let mut legacy_result =
+            bt.run_with_budget(&series, &legacy, &benchmark_budget, |_| Ok(()))?;
+        legacy_result.strategy_name = "Buy and hold".into();
+        let runtime_result = bt.run_with_runtime(
+            &series,
+            StrategyRun::benchmark(
+                "Buy and hold",
+                crate::strategy::buy_and_hold_runtime(amount),
+            ),
+            &benchmark_budget,
+            |_| Ok(()),
+            |_| {},
+        )?;
+        assert_eq!(
+            serde_json::to_value(legacy_result)?,
+            serde_json::to_value(runtime_result)?
+        );
         Ok(())
     }
 }

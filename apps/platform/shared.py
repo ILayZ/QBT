@@ -123,6 +123,7 @@ def initialize():
 def option_flags(options, work):
     options = options.copy()
     rule = options.pop("rule", None)
+    params = options.pop("params", {})
     if rule is not None:
         path = work / "rule.json"
         path.write_text(json.dumps(rule))
@@ -135,4 +136,6 @@ def option_flags(options, work):
                 flags.append(flag)
         elif value is not None:
             flags.extend((flag, str(value)))
+    for name, value in params.items():
+        flags.extend(("--param", f"{name}={value}"))
     return flags
