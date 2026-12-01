@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   compose:
     name: Build and verify the local stack
@@ -61,9 +65,27 @@ jobs:
             *) exit "$diff_status" ;;
           esac
 
-      - name: Build and start services
+      - name: Set up Docker Buildx
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        run: docker compose up --build --wait --wait-timeout 90
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Compose API image
+        if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
+        uses: docker/bake-action@v6
+        with:
+          source: .
+          files: compose.yaml
+          targets: api
+          load: true
+          # Bake defaults to the project name in compose.yaml. Match the CI project instead.
+          set: |
+            api.tags=${{ env.COMPOSE_PROJECT_NAME }}-platform:local
+            api.cache-from=type=gha,scope=qbt-compose
+            api.cache-to=type=gha,scope=qbt-compose,mode=max,ignore-error=true
+
+      - name: Start services
+        if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
+        run: docker compose up --no-build --wait --wait-timeout 90
 
       - name: Verify run artifacts and restore a backup
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
