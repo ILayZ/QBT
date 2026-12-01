@@ -1,2 +1,4 @@
 /target
 build*.log
+bench-results/
+/scripts/__pycache__/
