@@ -261,6 +261,13 @@ def verify_strategy_schema():
         *(strategy["id"] for strategy in catalog["strategies"]), catalog["user_rule_id"], catalog["comparison_id"]
     ]
     assert schema["properties"]["strategy"]["default"] == catalog["default_strategy"]
+    assert all(strategy["tunable_parameters"] for strategy in catalog["strategies"])
+    assert all(
+        parameter["id"] and parameter["type"] in ("integer", "number", "enum")
+        and parameter["description"]
+        for strategy in catalog["strategies"]
+        for parameter in strategy["tunable_parameters"]
+    )
     for parameter in catalog["parameters"]:
         field = schema["properties"][parameter["id"]]
         assert field["default"] == parameter["default"]
@@ -271,6 +278,31 @@ def verify_strategy_schema():
             ("exclusive_minimum", "exclusiveMinimum"), ("exclusive_maximum", "exclusiveMaximum"),
         ):
             assert value.get(key) == parameter.get(bound)
+
+
+def verify_strategy_params(dataset):
+    params = {"lookback": 30, "buy_threshold": 0.02, "sell_threshold": 0.015}
+    result = run(dataset, "succeeded", {"strategy": "MomentumSMA", "params": params})
+    manifest = json.loads(request(result["artifacts"]["manifest.json"]))
+    assert manifest["spec"]["strategies"] == [{"MomentumSMA": {
+        "lookback": 30, "buy_threshold": 0.02, "sell_threshold": 0.015,
+    }}]
+    with connect() as db:
+        queued_before = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+    invalid_cases = (
+        ("MomentumSMA", {"nope": 1}),
+        ("MomentumSMA", {"lookback": 0}),
+        ("MomentumSMA", {"lookback": 1.5}),
+        ("RegimeSwitch", {"buy_regime": "Unknown"}),
+    )
+    for strategy, invalid in invalid_cases:
+        request("/v1/runs", json.dumps({
+            "dataset": dataset,
+            "options": {"strategy": strategy, "params": invalid},
+        }).encode(), expected_status=422)
+    with connect() as db:
+        queued_after = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+    assert queued_after == queued_before
 
 
 if __name__ == "__main__":
@@ -392,5 +424,6 @@ if __name__ == "__main__":
 
     request(f"/v1/runs/{failed['id']}/repeat", b"", expected_status=409)
     verify_idempotency()
+    verify_strategy_params(sample["id"])
     verify_frozen_defaults(sample["id"])
     verify_windows(sample["id"])

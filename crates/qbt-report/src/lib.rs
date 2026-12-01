@@ -1,9 +1,9 @@
 pub mod json;
 
-use crate::backtest::{BacktestResult, WalkForwardResult};
-use crate::metrics::{format_profit_factor, format_ratio, format_win_rate};
 use anyhow::Result;
 use chrono::SecondsFormat;
+use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
+use qbt_engine::metrics::ProfitFactor;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ impl HtmlReport {
 pub struct ReportData {
     portfolios: Vec<PortfolioReport>,
     comparison: Option<Vec<ComparisonPortfolio>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison_baseline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quote_currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +60,28 @@ struct ComparisonPortfolio {
     equity: Vec<f64>,
 }
 
+fn format_ratio(ratio: Option<f64>) -> String {
+    ratio.map_or_else(|| "N/A".into(), |value| format!("{value:.2}"))
+}
+
+fn format_win_rate(rate: Option<f64>, num_trades: usize) -> String {
+    if num_trades == 0 {
+        return "N/A (no closed trades)".into();
+    }
+    rate.map_or_else(|| "N/A".into(), |value| format!("{:.1}%", value * 100.0))
+}
+
+fn format_profit_factor(factor: Option<ProfitFactor>, num_trades: usize) -> String {
+    if num_trades == 0 {
+        return "N/A (no closed trades)".into();
+    }
+    match factor {
+        Some(ProfitFactor::Infinite) => "∞ (no realized losses)".into(),
+        Some(ProfitFactor::Finite(value)) => format_ratio(Some(value)),
+        None => "N/A".into(),
+    }
+}
+
 impl ReportData {
     pub fn new(results: &[BacktestResult], comparison: bool) -> Result<Self> {
         Self::with_currency(results, comparison, None)
@@ -77,18 +101,23 @@ impl ReportData {
             (false, [result]) => Some(result.equity_curve.clone()),
             _ => None,
         };
+        let comparison_baseline = (comparison
+            && !results.iter().any(|result| result.strategy_name == "DCA"))
+        .then(|| results.first().map(|result| result.strategy_name.clone()))
+        .flatten();
         let comparison = if comparison {
-            let dca = results
+            let baseline = results
                 .iter()
-                .find(|r| r.strategy_name == "DCA")
-                .ok_or_else(|| anyhow::anyhow!("Missing DCA baseline"))?;
+                .find(|result| result.strategy_name == "DCA")
+                .or_else(|| results.first())
+                .ok_or_else(|| anyhow::anyhow!("Missing comparison baseline"))?;
             Some(
                 results
                     .iter()
                     .map(|r| ComparisonPortfolio {
                         name: r.strategy_name.clone(),
                         final_equity: r.final_value,
-                        difference_vs_dca: r.final_value - dca.final_value,
+                        difference_vs_dca: r.final_value - baseline.final_value,
                         max_drawdown: r.max_drawdown,
                         mean_asset_weight: r.mean_asset_weight.unwrap_or_default(),
                         skipped_buys: r.skipped_buys,
@@ -103,6 +132,7 @@ impl ReportData {
         Ok(Self {
             portfolios,
             comparison,
+            comparison_baseline,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity,
             window_summary: None,
@@ -143,6 +173,7 @@ impl ReportData {
         Ok(Self {
             portfolios,
             comparison: None,
+            comparison_baseline: None,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity: None,
             window_summary: Some(WindowSummary {
@@ -175,7 +206,11 @@ impl ReportData {
                             .all(|(curve, portfolio)| curve.name == portfolio.name),
                     "Comparison portfolios must match the report portfolios"
                 );
-                comparison_section(curves, unit)
+                comparison_section(
+                    curves,
+                    unit,
+                    self.comparison_baseline.as_deref().unwrap_or("DCA"),
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -330,7 +365,11 @@ fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn comparison_section(results: &[ComparisonPortfolio], unit: &str) -> Result<String> {
+fn comparison_section(
+    results: &[ComparisonPortfolio],
+    unit: &str,
+    baseline_name: &str,
+) -> Result<String> {
     use std::fmt::Write;
 
     let curves: Vec<_> = results
@@ -354,7 +393,8 @@ fn comparison_section(results: &[ComparisonPortfolio], unit: &str) -> Result<Str
         )?;
     }
     Ok(format!(
-        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs DCA ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
+        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs {} ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>",
+        escape_html(baseline_name)
     ))
 }
 
@@ -411,8 +451,8 @@ fn equity_chart(curves: &[(&str, &[f64])], unit: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest::{BacktestResult, Trade};
-    use crate::metrics::ProfitFactor;
+    use qbt_engine::backtest::{BacktestResult, Trade};
+    use qbt_engine::metrics::ProfitFactor;
 
     #[test]
     fn test_generate_report() {
@@ -450,5 +490,146 @@ mod tests {
         let tmp_path = std::env::temp_dir().join("test_report.html");
         HtmlReport::generate(&results, &tmp_path).unwrap();
         assert!(tmp_path.exists());
+    }
+
+    #[test]
+    fn summary_and_html_preserve_metric_edge_cases() {
+        use serde_json::{Value, json};
+
+        let result = |name: &str, win_rate, profit_factor, num_trades| BacktestResult {
+            strategy_name: name.into(),
+            mean_asset_weight: None,
+            dip_reserve: None,
+            max_reserve_wait_hours: 0,
+            skipped_buys: 0,
+            below_minimum_buys: 0,
+            initial_capital: 100.0,
+            final_value: 100.0,
+            total_return: 0.0,
+            cagr: 0.0,
+            sharpe_ratio: None,
+            sortino_ratio: None,
+            calmar_ratio: None,
+            max_drawdown: 0.0,
+            ulcer_index: 0.0,
+            win_rate,
+            profit_factor,
+            num_trades,
+            executed_orders: Some(0),
+            equity_curve: vec![100.0],
+            trade_log: Vec::new(),
+        };
+        let cases = [
+            (
+                result("No trades", None, None, 0),
+                "N/A (no closed trades)",
+                "N/A (no closed trades)",
+                Value::Null,
+                Value::Null,
+            ),
+            (
+                result("Loss", Some(0.0), Some(ProfitFactor::Finite(0.0)), 1),
+                "0.0%",
+                "0.00",
+                json!(0.0),
+                json!(0.0),
+            ),
+            (
+                result("Win", Some(1.0), Some(ProfitFactor::Infinite), 1),
+                "100.0%",
+                "∞ (no realized losses)",
+                json!(1.0),
+                json!("infinite"),
+            ),
+        ];
+        let base_path =
+            std::env::temp_dir().join(format!("qbt-report-metrics-{}", std::process::id()));
+        let html_path = base_path.with_extension("html");
+        let json_path = base_path.with_extension("json");
+
+        for (result, expected_rate, expected_factor, json_rate, json_factor) in cases {
+            let results = [result];
+            HtmlReport::generate(&results, &html_path).unwrap();
+            let html = std::fs::read_to_string(&html_path).unwrap();
+            assert!(html.contains(&format!("Win Rate</b></td><td>{expected_rate}</td>")));
+            assert!(html.contains(&format!("Profit Factor</b></td><td>{expected_factor}</td>")));
+            assert!(html.contains("Sharpe Ratio</b></td><td>N/A</td>"));
+            json::summary(&json_path, &results).unwrap();
+            let data: Value = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+            let portfolio = &data["portfolios"][0];
+            assert_eq!(portfolio["win_rate"], json_rate);
+            assert_eq!(portfolio["profit_factor"], json_factor);
+            assert_eq!(portfolio["sharpe_ratio"], Value::Null);
+        }
+
+        std::fs::remove_file(html_path).unwrap();
+        std::fs::remove_file(json_path).unwrap();
+    }
+
+    #[test]
+    fn comparison_uses_first_strategy_when_dca_is_absent() {
+        let result = |name: &str, final_value: f64| BacktestResult {
+            strategy_name: name.into(),
+            mean_asset_weight: None,
+            dip_reserve: None,
+            max_reserve_wait_hours: 0,
+            skipped_buys: 0,
+            below_minimum_buys: 0,
+            initial_capital: 100.0,
+            final_value,
+            total_return: final_value / 100.0 - 1.0,
+            cagr: 0.0,
+            sharpe_ratio: None,
+            sortino_ratio: None,
+            calmar_ratio: None,
+            max_drawdown: 0.0,
+            ulcer_index: 0.0,
+            win_rate: None,
+            profit_factor: None,
+            num_trades: 0,
+            executed_orders: Some(0),
+            equity_curve: vec![100.0, final_value],
+            trade_log: Vec::new(),
+        };
+        let results = vec![result("MomentumSMA", 110.0), result("DipDCA", 120.0)];
+
+        let report = ReportData::new(&results, true).unwrap();
+        let html = report.render().unwrap();
+
+        assert!(html.contains("vs MomentumSMA (units)"));
+        assert!(html.contains("+0.00 units"));
+        assert!(html.contains("+10.00 units"));
+
+        let summary_path =
+            std::env::temp_dir().join(format!("qbt-report-comparison-{}.json", std::process::id()));
+        json::summary(&summary_path, &results).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["portfolios"][0]["difference_vs_momentumsma"], 0.0);
+        assert_eq!(summary["portfolios"][1]["difference_vs_momentumsma"], 10.0);
+        std::fs::remove_file(summary_path).unwrap();
+
+        let dca_results = vec![result("MomentumSMA", 110.0), result("DCA", 105.0)];
+        let dca_report = ReportData::new(&dca_results, true).unwrap();
+        let dca_html = dca_report.render().unwrap();
+        assert!(dca_html.contains("vs DCA (units)"));
+        let saved_data = serde_json::to_value(&dca_report).unwrap();
+        assert!(saved_data.get("comparison_baseline").is_none());
+
+        let summary_path = std::env::temp_dir().join(format!(
+            "qbt-report-dca-comparison-{}.json",
+            std::process::id()
+        ));
+        json::summary(&summary_path, &dca_results).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["portfolios"][0]["difference_vs_dca"], 5.0);
+        assert_eq!(summary["portfolios"][1]["difference_vs_dca"], 0.0);
+        assert!(
+            summary["portfolios"][0]
+                .get("difference_vs_momentumsma")
+                .is_none()
+        );
+        std::fs::remove_file(summary_path).unwrap();
     }
 }

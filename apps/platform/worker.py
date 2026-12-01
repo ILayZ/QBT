@@ -20,6 +20,7 @@ from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flag
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
+WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
 LOGGER = logging.getLogger(__name__)
 
@@ -79,6 +80,31 @@ def claim(build, lease):
         """, (build, MAX_ATTEMPTS, uuid4(), lease)).fetchone()
 
 
+def reconcile(build, lease):
+    # Queued runs for a build that no live worker serves would otherwise wait forever.
+    grace = 3 * lease
+    with connect(connect_timeout=5) as db:
+        db.execute("""
+            INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp())
+            ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
+        """, (WORKER_ID, build))
+        db.execute("""
+            WITH stranded AS (
+                SELECT r.id, r.build FROM qbt_runs r
+                WHERE r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM qbt_workers w
+                        WHERE w.build = r.build AND w.last_seen > clock_timestamp() - %s * interval '1 second'
+                    )
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE qbt_runs r SET state = 'failed',
+                error = 'QBT build ' || left(stranded.build, 12) || ' is no longer deployed',
+                error_class = 'build_unavailable', finished_at = clock_timestamp()
+            FROM stranded WHERE r.id = stranded.id
+        """, (grace, grace))
+
+
 def lock_attempt(db, run):
     # Check the expiry after taking the lock, so time spent waiting for a row
     # cannot let an expired owner renew or finish.
@@ -93,6 +119,7 @@ def renew(run, lease, *, timeout=RENEW_TIMEOUT_SECONDS, progress=None):
         # Bound the ownership check even if another transaction holds the row.
         db.execute("SELECT set_config('statement_timeout', %s, true)",
                    (f"{max(1, math.ceil(timeout * 1000))}ms",))
+        db.execute("UPDATE qbt_workers SET last_seen = clock_timestamp() WHERE id = %s", (WORKER_ID,))
         if not lock_attempt(db, run):
             return False
         return db.execute("""
@@ -262,6 +289,7 @@ def main():
     build = build_id()
     while True:
         try:
+            reconcile(build, settings.lease)
             run = claim(build, settings.lease)
             if run is not None:
                 process(run, settings)

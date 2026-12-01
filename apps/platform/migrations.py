@@ -98,11 +98,21 @@ def scope_projects(db):
     """)
 
 
+WORKERS = """
+    CREATE TABLE IF NOT EXISTS qbt_workers (
+        id uuid PRIMARY KEY,
+        build text NOT NULL,
+        last_seen timestamptz NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS qbt_workers_build_seen ON qbt_workers (build, last_seen);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
     (3, "project_scoping", scope_projects),
     (4, "object_storage", storage.initialize_storage),
+    (5, "workers", WORKERS),
 )
 
 

@@ -52,7 +52,7 @@ The workspace polls run status once a second while the selected run is queued or
 | `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
 | `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
 | `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
-| `error_class` | Null in normal operation. Possible values are `lease_expired`, `retry_limit`, `engine_error`, `execution_timeout`, `worker_io`, and `publication`. The existing `error` field includes any available diagnostic. |
+| `error_class` | Null in normal operation. Possible values are `lease_expired`, `build_unavailable` (a queued run whose build no live worker serves), `retry_limit`, `engine_error`, `execution_timeout`, `worker_io`, and `publication`. The existing `error` field includes any available diagnostic. |
 
 Timing fields can be null on runs created before progress tracking. An expired lease moves the display to `retrying` while the run state stays `running`. Claiming a replacement clears the previous attempt's measured progress. A short run can finish between polls. The worker samples the CLI's latest progress snapshot on its existing heartbeat and only the current attempt can save it. `published` appears once the artifact transaction commits.
 

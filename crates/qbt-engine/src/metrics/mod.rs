@@ -20,7 +20,6 @@ pub struct PerformanceMetrics {
     pub avg_loss: f64,
     pub best_trade: f64,
     pub worst_trade: f64,
-    pub exposure: f64, // % of time in market
 }
 
 /// A profit factor needs realized losses to have a finite value.
@@ -39,7 +38,6 @@ impl PerformanceMetrics {
         returns: &[f64],
         risk_free_rate: f64,
         bars_per_year: f64,
-        in_market: &[bool],
         trade_pnls: &[f64],
     ) -> Self {
         let total_return = equity
@@ -134,24 +132,8 @@ impl PerformanceMetrics {
         } else {
             0.0
         };
-        let best_trade = wins
-            .iter()
-            .copied()
-            .max_by(|a, b| a.partial_cmp(b).unwrap())
-            .unwrap_or(0.0);
-        let worst_trade = losses
-            .iter()
-            .copied()
-            .min_by(|a, b| a.partial_cmp(b).unwrap())
-            .unwrap_or(0.0);
-
-        // Exposure
-        let in_market_count = in_market.iter().filter(|b| **b).count();
-        let exposure = if !in_market.is_empty() {
-            in_market_count as f64 / in_market.len() as f64
-        } else {
-            0.0
-        };
+        let best_trade = wins.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0);
+        let worst_trade = losses.iter().copied().min_by(f64::total_cmp).unwrap_or(0.0);
 
         Self {
             total_return,
@@ -171,7 +153,6 @@ impl PerformanceMetrics {
             avg_loss,
             best_trade,
             worst_trade,
-            exposure,
         }
     }
 }
@@ -231,7 +212,6 @@ impl std::fmt::Display for PerformanceMetrics {
         writeln!(f, "Avg Trade PnL: {:.2}", self.avg_trade_pnl)?;
         writeln!(f, "Best Trade: {:.2}", self.best_trade)?;
         writeln!(f, "Worst Trade: {:.2}", self.worst_trade)?;
-        writeln!(f, "Exposure: {:.1}%", self.exposure * 100.0)?;
         Ok(())
     }
 }
@@ -244,11 +224,9 @@ mod tests {
     fn test_calculate() {
         let equity = vec![10000.0, 10100.0, 9900.0, 10200.0, 10500.0];
         let returns: Vec<f64> = equity.windows(2).map(|w| (w[1] - w[0]) / w[0]).collect();
-        let in_market = vec![true, true, false, true, true];
         let trade_pnls = vec![100.0, -50.0, 200.0];
 
-        let metrics =
-            PerformanceMetrics::calculate(&equity, &returns, 0.03, 8760.0, &in_market, &trade_pnls);
+        let metrics = PerformanceMetrics::calculate(&equity, &returns, 0.03, 8760.0, &trade_pnls);
 
         assert!(metrics.total_return > 0.0);
         assert!(metrics.max_drawdown > 0.0);
@@ -259,8 +237,7 @@ mod tests {
 
     #[test]
     fn a_break_even_closed_trade_has_zero_win_rate_and_an_undefined_profit_factor() {
-        let metrics =
-            PerformanceMetrics::calculate(&[100.0, 100.0], &[0.0], 0.03, 8760.0, &[], &[0.0]);
+        let metrics = PerformanceMetrics::calculate(&[100.0, 100.0], &[0.0], 0.03, 8760.0, &[0.0]);
 
         assert_eq!(metrics.num_trades, 1);
         assert_eq!(metrics.win_rate, Some(0.0));

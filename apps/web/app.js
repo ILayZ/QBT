@@ -203,6 +203,7 @@ const stageLabels = {
   cancelled: "Run cancelled",
 };
 const errorLabels = {
+  build_unavailable: "Build no longer deployed",
   engine_error: "Simulation error",
   execution_timeout: "Execution timed out",
   publication: "Artifact publication failed",

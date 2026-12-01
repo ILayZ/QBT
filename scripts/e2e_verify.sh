@@ -115,7 +115,7 @@ expected_final = {
     "Cash": "1800.00 USD", "Buy and hold": "1810.05 USD",
 }
 ledger_hash = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
-assert ledger_hash == "1bd3dfa9c2c6b13b37c720125f8382c1b069527dc9df601162a58f770b9cc666", ledger_hash
+assert ledger_hash == "4ed35aa10ab70b75d1b613e60b23a9a94b87a86077ca152c983e3cd7492ab6bf", ledger_hash
 assert "<svg" in html
 for name in ("DCA", "DipDCA", "VolAdjustedDCA", "MomentumSMA", "RegimeSwitch", "Cash", "Buy and hold"):
     match = re.search(r"<tr><td>" + name + r"</td>(.*?)</tr>", html)
