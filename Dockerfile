@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1-
 COPY Cargo.toml Cargo.lock ./
 COPY apps/cli/ apps/cli/
 COPY crates/qbt-engine/ crates/qbt-engine/
+COPY crates/qbt-report/ crates/qbt-report/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --release --package qbt-cli --jobs 2 \
