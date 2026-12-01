@@ -26,7 +26,7 @@ no Python environment. Data stays on your machine.
 
 ## Key selling points (bullets)
 
-- Single static binary — no runtime, no Python env, no dependency hell
+- Single self-contained binary; Linux requires the system fontconfig library
 - Standard risk metrics: Sharpe, Sortino, max drawdown, win rate, profit factor
 - Built-in strategies (DCA, MomentumSMA, VolAdjustedDCA) plus a clear extension point
 - Walk-forward validation with train/test splits and out-of-sample consistency scoring

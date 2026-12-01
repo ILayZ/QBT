@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use qbt_engine::data::PriceSeries;
-use qbt_engine::{report::json::DatasetMetadata, run::RunSpec};
+use qbt_engine::run::RunSpec;
+use qbt_report::json::DatasetMetadata;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};

@@ -14,13 +14,14 @@ Most retail traders who want to backtest a strategy are forced into either:
 - Heavy cloud platforms (paid, slow, closed source), or
 - Complex Python notebooks (dependency hell, slow on large data).
 
-`qbt` is a single, self-contained CLI binary. It reads CSV or Parquet, runs a
+`qbt` is a single self-contained CLI binary; on Linux it needs the system
+fontconfig library at runtime. It reads CSV or Parquet, runs a
 strategy, computes standard performance and risk metrics, and writes an HTML report.
 Fast, reproducible, and yours.
 
 ## Features
 
-- **Single static binary** — no runtime, no package manager, no virtualenv.
+- **Single self-contained binary** — no language runtime or package manager; Linux requires the system fontconfig library.
 - **Real backtesting** — configurable initial capital, trading fee, slippage, risk-free rate.
 - **Built-in strategies:** DCA, DipDCA, MomentumSMA, VolAdjustedDCA and RegimeSwitch.
 - **Windowed evaluation** — each test window starts with fresh capital and indicators. The CLI uses fixed parameters. It reports mean window return and the fraction of profitable windows.
@@ -47,7 +48,7 @@ The [local HTTP service](apps/platform/README.md) validates and catalogs CSV and
 
 ## Repository layout
 
-The root Cargo workspace builds `qbt-engine` (`crates/qbt-engine`) and `qbt-cli` (`apps/cli`). Run `cargo test --workspace --locked` to test both packages, or `cargo run -p qbt-cli -- strategies` to launch the CLI during development.
+The root Cargo workspace builds `qbt-engine` (`crates/qbt-engine`), `qbt-report` (`crates/qbt-report`) and `qbt-cli` (`apps/cli`). Run `cargo test --workspace --locked` to test all packages, or `cargo run -p qbt-cli -- strategies` to launch the CLI during development.
 
 ## Quick start
 
@@ -249,7 +250,7 @@ List available strategies. Use `--verbose` for parameter details.
 
 ## License
 
-Open-source core. See `LICENSE` (TBD — MIT planned).
+Released under the MIT License. See `LICENSE`.
 
 ### Define a named buy rule
 

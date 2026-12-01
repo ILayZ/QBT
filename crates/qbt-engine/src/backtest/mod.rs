@@ -904,10 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_distinguish_undefined_ratios_and_realized_results() -> Result<()> {
-        use crate::report::{HtmlReport, json::summary};
-        use serde_json::{Value, json};
-
+    fn metrics_distinguish_undefined_ratios_and_realized_results() -> Result<()> {
         let bt = Backtester::new(BacktestConfig {
             initial_capital: 1000.0,
             trading_fee: 0.0,
@@ -916,7 +913,7 @@ mod tests {
         });
         let cash = Strategy::Custom {
             name: "Cash".into(),
-            config: Value::Null,
+            config: serde_json::Value::Null,
         };
         let dca = Strategy::DCA {
             interval_hours: 24,
@@ -999,83 +996,17 @@ mod tests {
         assert_eq!(win.sortino_ratio, None);
         assert_eq!(win.calmar_ratio, None);
 
-        let base_path = std::env::temp_dir().join(format!("qbt-ratios-{}", std::process::id()));
-        let html_path = base_path.with_extension("html");
-        let json_path = base_path.with_extension("json");
-        for (result, rate, factor, html_win_rate, html_factor) in [
-            (
-                &idle,
-                None,
-                None,
-                "N/A (no closed trades)",
-                "N/A (no closed trades)",
-            ),
-            (
-                &open,
-                None,
-                None,
-                "N/A (no closed trades)",
-                "N/A (no closed trades)",
-            ),
-            (
-                &loss,
-                Some(0.0),
-                Some(ProfitFactor::Finite(0.0)),
-                "0.0%",
-                "0.00",
-            ),
-            (
-                &win,
-                Some(1.0),
-                Some(ProfitFactor::Infinite),
-                "100.0%",
-                "∞ (no realized losses)",
-            ),
+        for (result, rate, factor) in [
+            (&idle, None, None),
+            (&open, None, None),
+            (&loss, Some(0.0), Some(ProfitFactor::Finite(0.0))),
+            (&win, Some(1.0), Some(ProfitFactor::Infinite)),
         ] {
             assert_eq!(result.win_rate, rate);
             assert_eq!(result.profit_factor, factor);
-            let reported = std::slice::from_ref(result);
-            HtmlReport::generate(reported, &html_path)?;
-            let html = std::fs::read_to_string(&html_path)?;
-            for (label, expected) in [("Win Rate", html_win_rate), ("Profit Factor", html_factor)] {
-                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
-            }
-            for (label, ratio) in [
-                ("Sharpe Ratio", result.sharpe_ratio),
-                ("Sortino Ratio", result.sortino_ratio),
-                ("Calmar Ratio", result.calmar_ratio),
-            ] {
-                let expected = ratio.map_or_else(|| "N/A".into(), |value| format!("{value:.2}"));
-                assert!(html.contains(&format!("{label}</b></td><td>{expected}</td>")));
-            }
-
-            summary(&json_path, reported)?;
-            let data: Value = serde_json::from_slice(&std::fs::read(&json_path)?)?;
-            let portfolio = &data["portfolios"][0];
-            assert_eq!(portfolio.get("win_rate"), Some(&json!(rate)));
-            let expected_factor = match factor {
-                None => Value::Null,
-                Some(ProfitFactor::Finite(value)) => json!(value),
-                Some(ProfitFactor::Infinite) => json!("infinite"),
-            };
-            assert_eq!(portfolio.get("profit_factor"), Some(&expected_factor));
-            for (field, expected) in [
-                ("sharpe_ratio", result.sharpe_ratio),
-                ("sortino_ratio", result.sortino_ratio),
-                ("calmar_ratio", result.calmar_ratio),
-            ] {
-                assert_eq!(
-                    portfolio.get(field),
-                    Some(&json!(expected)),
-                    "field {field} for {}",
-                    result.strategy_name
-                );
-            }
             let reloaded: BacktestResult = serde_json::from_value(serde_json::to_value(result)?)?;
             assert_eq!(reloaded.profit_factor, factor);
         }
-        std::fs::remove_file(html_path)?;
-        std::fs::remove_file(json_path)?;
         Ok(())
     }
 
