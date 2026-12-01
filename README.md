@@ -74,9 +74,40 @@ qbt walk-forward \
   --strategy MomentumSMA \
   --train 1 --test 1 --step 1 \
   --output wf_report.html
+
+# Search a bounded parameter grid
+qbt search \
+  --input data/sample_btc_1h.csv \
+  --spec search.json \
+  --output search-results.json
 ```
 
 The DCA run writes `report.html` in the repository directory. Change `--output` to choose another report path.
+
+### `search`
+
+`qbt search` evaluates a bounded parameter grid or seeded random sample for one built-in strategy. The spec accepts optional `config` and `budget` objects (the same defaults as `run`), fixed strategy parameters, and domains expressed as explicit `values` or a numeric `range`:
+
+```json
+{
+  "version": 1,
+  "strategy": "MomentumSMA",
+  "fixed": {"sell_threshold": 0.01},
+  "space": [
+    {"id": "lookback", "values": [10, 20, 30]},
+    {"id": "buy_threshold", "range": {"start": 0.0, "stop": 0.02, "step": 0.01}}
+  ],
+  "method": {"grid": {}},
+  "objective": {"metric": "sharpe_ratio", "direction": "maximize"}
+}
+```
+
+```bash
+qbt search --input data/sample_btc_1h.csv --spec search.json \
+  --output search-results.json --workers 4
+```
+
+Random sampling uses `"method": {"random": {"seed": 7, "samples": 20}}`. Supported objectives are `total_return`, `cagr`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `ulcer_index`, `win_rate`, and `final_value`; direction is `maximize` or `minimize`. `max_trials` defaults to 1,000 (hard cap 10,000). Grid candidates may not exceed it; random search accepts up to 1,000,000 possible candidates. Results include each trial's strategy, metrics, errors and deterministic ranking. The output path must not already exist.
 
 ## Input data format
 

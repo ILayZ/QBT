@@ -21,7 +21,7 @@ pub struct RunManifest {
     pub dataset_metadata: DatasetMetadata,
 }
 
-fn executable_hash() -> Result<String> {
+pub(crate) fn executable_hash() -> Result<String> {
     let mut file = File::open(std::env::current_exe()?)?;
     let mut hash = Xxh3::new();
     let mut buf = [0; 65536];
@@ -35,7 +35,7 @@ fn executable_hash() -> Result<String> {
     Ok(format!("{:032x}", hash.digest128()))
 }
 
-fn bars_hash(series: &PriceSeries) -> String {
+pub(crate) fn bars_hash(series: &PriceSeries) -> String {
     let mut hash = Xxh3::new();
     for bar in &series.bars {
         hash.update(&bar.timestamp.timestamp().to_le_bytes());

@@ -29,7 +29,7 @@ const SLOW_SMA: u32 = 50;
 const BUY_REGIME: Regime = Regime::Bull;
 const SELL_REGIME: Regime = Regime::Bear;
 
-const ORDER_AMOUNT: &str = "order_amount";
+pub(crate) const ORDER_AMOUNT: &str = "order_amount";
 const DCA_INTERVAL: &str = "dca_interval";
 const DCA_AMOUNT: &str = "dca_amount";
 const DIP_LOOKBACK: &str = "dip_lookback";
@@ -84,6 +84,12 @@ impl StrategyDefinition {
         self.tunable_parameters
             .iter()
             .any(|parameter| parameter.id == id)
+    }
+
+    pub fn integer_parameter(&self, id: &str) -> bool {
+        self.tunable_parameters
+            .iter()
+            .any(|parameter| parameter.id == id && parameter.kind == "integer")
     }
 
     pub fn fixed_settings(&self) -> impl Iterator<Item = (&'static str, Value)> {
