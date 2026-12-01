@@ -169,6 +169,7 @@ struct VolatilityRuntime {
     returns: Vec<f64>,
     base_amount: f64,
     multiplier_max: f64,
+    scale: f64,
 }
 
 impl StrategyRuntime for VolatilityRuntime {
@@ -190,7 +191,7 @@ impl StrategyRuntime for VolatilityRuntime {
             .sum::<f64>()
             / self.window as f64;
         let volatility = variance.sqrt();
-        let multiplier = (volatility * 10.0).min(self.multiplier_max);
+        let multiplier = (volatility * self.scale).min(self.multiplier_max);
         Signal::Buy {
             amount: self.base_amount * (1.0 + multiplier),
         }
@@ -274,12 +275,14 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
             base_amount,
             vol_lookback,
             vol_multiplier_max,
+            vol_scale,
         } => Box::new(VolatilityRuntime {
             window: *vol_lookback as usize,
             closes: Vec::new(),
             returns: Vec::new(),
             base_amount: *base_amount,
             multiplier_max: *vol_multiplier_max,
+            scale: *vol_scale,
         }),
         Strategy::RegimeSwitch {
             fast_sma,
@@ -364,6 +367,7 @@ mod tests {
                 returns: Vec::new(),
                 base_amount: 1.0,
                 multiplier_max: 1.0,
+                scale: 10.0,
             };
             let data = bars(&closes);
             for (index, volatility) in expected.iter().enumerate() {
@@ -401,6 +405,7 @@ mod tests {
                 base_amount: 10.0,
                 vol_lookback: 3,
                 vol_multiplier_max: 2.0,
+                vol_scale: 10.0,
             },
             Strategy::RegimeSwitch {
                 fast_sma: 2,
@@ -469,6 +474,7 @@ mod tests {
                 base_amount: 10.0,
                 vol_lookback: 3,
                 vol_multiplier_max: 2.0,
+                vol_scale: 10.0,
             },
             Strategy::RegimeSwitch {
                 fast_sma: 2,

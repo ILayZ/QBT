@@ -123,8 +123,11 @@ Use `--limit-includes-fees` to count buy fees toward the cap. Sales do not reple
 the daily allowance. A buy that exceeds the remaining allowance is reduced, while a
 buy with insufficient cash is skipped. No cash is deposited during the simulation.
 
-`--order-amount` sizes each DCA or directional entry. For hourly VolAdjustedDCA it
-sets the baseline to 1/24 of that amount before the volatility adjustment. Without
+`--order-amount` sizes each DCA or directional entry. VolAdjustedDCA intentionally
+evaluates every hourly bar with one twenty-fourth of the daily allocation as its base:
+`amount = base * (1 + min(vol * vol_scale, vol_multiplier_max))`. `vol_scale` defaults
+to 10, must be finite and non-negative, and can be set with `--param vol_scale=5`
+(the resolved value is recorded in manifests and `qbt strategies --json`). Without
 this flag, existing sizing defaults apply. The optional CSV journal lists executed
 and skipped orders with their signal and execution-bar timestamps, status, price,
 filled quantity, fee and remaining cash.

@@ -16,7 +16,9 @@ mod vol_adjusted_dca;
 
 pub use indicators::{detect_regime, rolling_vol, sma};
 
-use self::catalog::{DCA_ID, DIP_DCA_ID, MOMENTUM_SMA_ID, REGIME_SWITCH_ID, VOL_ADJUSTED_DCA_ID};
+use self::catalog::{
+    DCA_ID, DEFAULT_VOL_SCALE, DIP_DCA_ID, MOMENTUM_SMA_ID, REGIME_SWITCH_ID, VOL_ADJUSTED_DCA_ID,
+};
 #[cfg(test)]
 use crate::data::PriceSeries;
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,8 @@ pub enum Strategy {
         base_amount: f64,
         vol_lookback: u32,
         vol_multiplier_max: f64,
+        #[serde(default = "default_vol_scale")]
+        vol_scale: f64,
     },
     /// Regime switching (switch between buy/sell based on market regime)
     RegimeSwitch {
@@ -96,6 +100,10 @@ impl Signal {
     }
 }
 
+fn default_vol_scale() -> f64 {
+    DEFAULT_VOL_SCALE
+}
+
 /// Sentinel amount meaning "sell the entire position" (full exit).
 /// The backtester treats any Sell amount >= f64::MAX / 2 as a full-position exit.
 pub const SELL_ALL: f64 = f64::MAX;
@@ -136,11 +144,13 @@ impl Strategy {
                 base_amount,
                 vol_lookback,
                 vol_multiplier_max,
+                vol_scale,
             } => vol_adjusted_dca::signals(
                 &series.closes(),
                 *base_amount,
                 *vol_lookback,
                 *vol_multiplier_max,
+                *vol_scale,
             ),
             Strategy::RegimeSwitch {
                 fast_sma,
@@ -206,6 +216,7 @@ impl Strategy {
             base_amount,
             vol_lookback,
             vol_multiplier_max,
+            vol_scale,
         } = self
         {
             anyhow::ensure!(
@@ -220,6 +231,10 @@ impl Strategy {
                 vol_multiplier_max.is_finite() && *vol_multiplier_max >= 0.0,
                 "VolAdjustedDCA volatility multiplier maximum must be finite and non-negative"
             );
+            anyhow::ensure!(
+                vol_scale.is_finite() && *vol_scale >= 0.0,
+                "VolAdjustedDCA volatility scale must be finite and non-negative"
+            );
         }
         Ok(())
     }
@@ -230,6 +245,17 @@ mod tests {
     use super::*;
     use crate::data::Bar;
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn vol_adjusted_dca_spec_without_scale_defaults_to_ten() -> anyhow::Result<()> {
+        let old =
+            r#"{"VolAdjustedDCA":{"base_amount":1.0,"vol_lookback":30,"vol_multiplier_max":2.0}}"#;
+        let strategy: Strategy = serde_json::from_str(old)?;
+        assert!(
+            matches!(strategy, Strategy::VolAdjustedDCA { vol_scale, .. } if vol_scale == 10.0)
+        );
+        Ok(())
+    }
 
     fn make_series(prices: Vec<f64>) -> PriceSeries {
         let bars: Vec<Bar> = prices
