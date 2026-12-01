@@ -1,5 +1,6 @@
 use super::bar_rule::Condition;
 use super::catalog::DEFAULT_ENTRY_AMOUNT;
+use super::indicators::streaming::RollingMax;
 use super::indicators::{Indicator, IndicatorSpec};
 use super::{BarRule, Regime, SELL_ALL, Signal, Strategy};
 use crate::data::Bar;
@@ -56,7 +57,7 @@ impl StrategyRuntime for DcaRuntime {
 }
 
 struct DipDcaRuntime {
-    peak: Box<dyn Indicator>,
+    peak: RollingMax,
     drop_fraction: f64,
 }
 
@@ -216,10 +217,7 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
             drop_fraction,
             ..
         } => Box::new(DipDcaRuntime {
-            peak: IndicatorSpec::RollingMax {
-                period: u32::try_from(*lookback_hours).unwrap_or(u32::MAX),
-            }
-            .build(),
+            peak: RollingMax::new(*lookback_hours),
             drop_fraction: *drop_fraction,
         }),
         Strategy::MomentumSMA {

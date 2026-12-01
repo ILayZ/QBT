@@ -273,14 +273,14 @@ impl Indicator for RollingVol {
     }
 }
 
-struct RollingMax {
+pub(in crate::strategy) struct RollingMax {
     period: usize,
     count: usize,
     peaks: VecDeque<(usize, f64)>,
 }
 
 impl RollingMax {
-    fn new(period: usize) -> Self {
+    pub(in crate::strategy) fn new(period: usize) -> Self {
         Self {
             period,
             count: 0,
