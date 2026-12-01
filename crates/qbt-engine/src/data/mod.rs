@@ -20,10 +20,6 @@ impl Bar {
     pub fn typical_price(&self) -> f64 {
         (self.high + self.low + self.close) / 3.0
     }
-
-    pub fn vwap(&self) -> f64 {
-        self.typical_price() * self.volume
-    }
 }
 
 /// Price series for a symbol
@@ -359,7 +355,6 @@ mod tests {
             volume: 1000.0,
         };
         assert_eq!(bar.typical_price(), 103.33333333333333);
-        assert_eq!(bar.vwap(), 103333.33333333333);
     }
 
     #[test]
