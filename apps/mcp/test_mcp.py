@@ -1,13 +1,14 @@
-"""End-to-end check of the stdio server against a running QBT API and worker."""
+"""Unit and end-to-end checks for the QBT MCP stdio server."""
 
 import asyncio
 import json
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -15,12 +16,156 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 SERVER = Path(__file__).with_name("qbt_mcp.py").resolve()
+if str(SERVER.parent) not in sys.path:
+    sys.path.insert(0, str(SERVER.parent))
+import qbt_mcp
+
 SAMPLE = SERVER.parents[2] / "data" / "sample_btc_1h.csv"
 BASE = os.environ.get("QBT_URL", "http://127.0.0.1:8765")
 ENV = {key: os.environ[key] for key in ("QBT_URL", "QBT_ACCOUNT_ID", "QBT_TOKEN", "QBT_PROJECT")
        if key in os.environ}
 TOOLS = {"list_datasets", "get_dataset", "list_strategies", "validate_run", "submit_backtest",
          "get_run", "cancel_run", "read_artifact"}
+
+
+@contextmanager
+def mock_qbt(handler, *, url="http://127.0.0.1:8765", account=None, token=None, project=None):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.object(qbt_mcp, "QBT_URL", url),
+        patch.object(qbt_mcp, "ACCOUNT_ID", account),
+        patch.object(qbt_mcp, "TOKEN", token),
+        patch.object(qbt_mcp, "PROJECT", project),
+        patch.object(qbt_mcp.httpx, "AsyncClient",
+                     lambda **kwargs: real_client(transport=transport, **kwargs)),
+    ):
+        yield
+
+
+def test_api_url_preserves_prefix():
+    with (
+        patch.object(qbt_mcp, "QBT_URL", "https://host/qbt"),
+        patch.object(qbt_mcp, "PROJECT", None),
+    ):
+        assert str(qbt_mcp.api_url("/v1/datasets")) == "https://host/qbt/v1/datasets"
+        assert str(qbt_mcp.api_url("v1/datasets")) == "https://host/qbt/v1/datasets"
+        absolute = "https://host/qbt/v1/runs/1/artifacts/summary.json"
+        assert str(qbt_mcp.api_url(absolute)) == absolute
+
+    with (
+        patch.object(qbt_mcp, "QBT_URL", "https://host/qbt/"),
+        patch.object(qbt_mcp, "PROJECT", "proj-1"),
+    ):
+        assert str(qbt_mcp.api_url("/v1/datasets")) == "https://host/qbt/v1/datasets?project=proj-1"
+        assert str(qbt_mcp.api_url("https://evil.example/a")) == "https://evil.example/a"
+
+    with (
+        patch.object(qbt_mcp, "QBT_URL", "http://127.0.0.1:8765"),
+        patch.object(qbt_mcp, "PROJECT", None),
+    ):
+        assert str(qbt_mcp.api_url("/v1/datasets")) == "http://127.0.0.1:8765/v1/datasets"
+
+
+def test_submit_backtest_returns_key_on_network_error():
+    def fail(req):
+        raise httpx.ConnectError("connection refused", request=req)
+
+    with mock_qbt(fail):
+        auto = asyncio.run(qbt_mcp.submit_backtest("ds-1", {"strategy": "DCA"}))
+        assert auto["error"]["status"] is None, auto
+        assert "unreachable" in auto["error"]["detail"].lower(), auto
+        assert UUID(auto["idempotency_key"]).version == 4, auto
+
+        explicit = asyncio.run(
+            qbt_mcp.submit_backtest("ds-1", {"strategy": "DCA"}, idempotency_key="retry-key-1")
+        )
+        assert explicit["error"]["status"] is None, explicit
+        assert explicit["idempotency_key"] == "retry-key-1", explicit
+
+
+def test_non_json_2xx_returns_structured_error():
+    def html_200(_req):
+        return httpx.Response(200, text="<html>not json</html>",
+                              headers={"content-type": "text/html"})
+
+    with mock_qbt(html_200):
+        result = asyncio.run(qbt_mcp.request("GET", "/v1/datasets"))
+        assert result["error"]["status"] == 200, result
+        assert "json" in result["error"]["detail"].lower(), result
+
+        listed = asyncio.run(qbt_mcp.list_datasets())
+        assert listed["error"]["status"] == 200, listed
+
+
+def test_read_text_truncates_at_1_mib():
+    oversized = b"a" * (qbt_mcp.MAX_ARTIFACT_BYTES + 128)
+    with mock_qbt(lambda _req: httpx.Response(200, content=oversized)):
+        text = asyncio.run(qbt_mcp.request("GET", "/v1/runs/1/artifacts/orders.csv", text=True))
+    suffix = '\n{"truncated": true}'
+    assert text.endswith(suffix)
+    assert text[:-len(suffix)] == "a" * qbt_mcp.MAX_ARTIFACT_BYTES
+
+    exact = b"b" * qbt_mcp.MAX_ARTIFACT_BYTES
+    with mock_qbt(lambda _req: httpx.Response(200, content=exact)):
+        text = asyncio.run(qbt_mcp.request("GET", "/v1/runs/1/artifacts/orders.csv", text=True))
+    assert text == "b" * qbt_mcp.MAX_ARTIFACT_BYTES
+
+
+def test_cross_origin_artifact_rejected():
+    called = []
+
+    def handler(req):
+        called.append(str(req.url))
+        if req.url.path == "/qbt/v1/runs/run-1":
+            return httpx.Response(200, json={
+                "id": "run-1", "state": "succeeded", "progress": {}, "error": None,
+                "error_class": None, "resolved_spec": None,
+                "artifacts": {"summary.json": "https://evil.example/summary.json"},
+            })
+        return httpx.Response(200, text="should not be fetched")
+
+    with mock_qbt(handler, url="https://host/qbt"):
+        for bad_url in ("https://evil.example/v1/runs/1/artifacts/summary.json",
+                        "//evil.example/secret"):
+            result = asyncio.run(qbt_mcp.request("GET", bad_url, text=True))
+            assert result["error"]["status"] is None, result
+            assert "outside" in result["error"]["detail"].lower(), result
+        assert called == []
+
+        via_tool = asyncio.run(qbt_mcp.read_artifact("run-1", "summary.json"))
+        assert via_tool["error"]["status"] is None, via_tool
+        assert "outside" in via_tool["error"]["detail"].lower(), via_tool
+        assert called == ["https://host/qbt/v1/runs/run-1"]
+
+
+def test_basic_auth_over_http_non_loopback_rejected():
+    called = []
+
+    def ok(req):
+        called.append(str(req.url))
+        return httpx.Response(200, json={"datasets": []})
+
+    with mock_qbt(ok, url="http://api.example.com/qbt", account="acc", token="secret"):
+        rejected = asyncio.run(qbt_mcp.request("GET", "/v1/datasets"))
+        assert rejected["error"]["status"] is None, rejected
+        assert "http" in rejected["error"]["detail"].lower(), rejected
+        assert called == []
+
+    for allowed_url in ("http://127.0.0.1:8765", "http://localhost:8765",
+                        "http://[::1]:8765", "https://api.example.com/qbt"):
+        with mock_qbt(ok, url=allowed_url, account="acc", token="secret"):
+            assert asyncio.run(qbt_mcp.request("GET", "/v1/datasets")) == {"datasets": []}
+    assert len(called) == 4
+
+
+def run_unit_tests():
+    test_api_url_preserves_prefix()
+    test_submit_backtest_returns_key_on_network_error()
+    test_non_json_2xx_returns_structured_error()
+    test_read_text_truncates_at_1_mib()
+    test_cross_origin_artifact_rejected()
+    test_basic_auth_over_http_non_loopback_rejected()
 
 
 @asynccontextmanager
@@ -69,7 +214,7 @@ async def wait_for_run(client, run_id):
 
 async def verify(dataset):
     arguments = {"dataset_id": dataset["id"], "options": {"strategy": "DCA"}}
-    key = "mcp-test-1"
+    key = f"mcp-test-{uuid4()}"
     async with session() as client:
         assert {tool.name for tool in (await client.list_tools()).tools} == TOOLS
         assert dataset in await call(client, "list_datasets")
@@ -82,6 +227,8 @@ async def verify(dataset):
         for tool in ("validate_run", "submit_backtest"):
             invalid = await call(client, tool, dataset_id=dataset["id"], options={"fee": 2})
             assert invalid["error"]["status"] == 422 and invalid["error"]["detail"], invalid
+            if tool == "submit_backtest":
+                assert UUID(invalid["idempotency_key"]).version == 4, invalid
 
         submitted = await call(client, "submit_backtest", **arguments, idempotency_key=key)
         assert submitted["idempotency_key"] == key, submitted
@@ -114,4 +261,6 @@ async def verify(dataset):
 
 
 if __name__ == "__main__":
-    asyncio.run(verify(upload_sample()))
+    run_unit_tests()
+    if "--unit" not in sys.argv:
+        asyncio.run(verify(upload_sample()))
