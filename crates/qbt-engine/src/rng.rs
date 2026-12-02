@@ -14,6 +14,7 @@ impl SplitMix64 {
     }
 
     pub fn next_below(&mut self, n: u64) -> u64 {
+        assert!(n > 0, "upper bound must be greater than zero");
         self.next_u64() % n
     }
 }
@@ -25,5 +26,11 @@ mod tests {
     #[test]
     fn splitmix64_matches_reference_vector() {
         assert_eq!(SplitMix64::new(0).next_u64(), 0xE220A8397B1DCDAF);
+    }
+
+    #[test]
+    #[should_panic(expected = "upper bound must be greater than zero")]
+    fn next_below_rejects_zero() {
+        SplitMix64::new(0).next_below(0);
     }
 }

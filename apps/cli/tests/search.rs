@@ -296,7 +296,7 @@ fn invalid_dip_lookback_is_rejected_before_output() -> Result<()> {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("DipDCA requires at least two closes"),
+        stderr.contains("Parameter 'dip_lookback' must be at least 2"),
         "{stderr}"
     );
     assert!(!dir.0.join("search.json").exists());

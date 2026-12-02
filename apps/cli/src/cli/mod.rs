@@ -3,7 +3,7 @@ use argh::FromArgs;
 use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
 use qbt_engine::data::PriceSeries;
 use qbt_engine::run::{BUILTINS, RunSpec};
-use qbt_engine::search::{SearchDataset, SearchOutput, SearchSpec, run_trials};
+use qbt_engine::search::{MAX_WORKERS, SearchDataset, SearchOutput, SearchSpec, run_trials};
 use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
     DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, parse_parameter_value, strategy_catalog,
@@ -722,7 +722,10 @@ impl WalkForwardArgs {
 impl SearchArgs {
     pub fn execute(&self) -> Result<()> {
         distinct_paths(&[Some(&self.input), Some(&self.spec), Some(&self.output)])?;
-        anyhow::ensure!(self.workers > 0, "workers must be positive");
+        anyhow::ensure!(
+            (1..=MAX_WORKERS).contains(&self.workers),
+            "workers must be between 1 and {MAX_WORKERS}"
+        );
         anyhow::ensure!(
             !self.output.try_exists()?,
             "Choose a new search output path"
@@ -730,7 +733,7 @@ impl SearchArgs {
         let spec: SearchSpec = serde_json::from_reader(std::fs::File::open(&self.spec)?)?;
         let series = PriceSeries::from_path(&self.input, "DATA".to_owned())?;
         let backtester = Backtester::new(spec.config.clone());
-        let outcome = run_trials(&spec, &series, self.workers, |strategy| {
+        let outcome = run_trials(&spec, self.workers, |strategy| {
             backtester.run_with_budget(&series, strategy, &spec.budget, |_| Ok(()))
         })?;
         let output = SearchOutput {

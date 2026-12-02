@@ -1,5 +1,6 @@
 use super::{Expr, RuleDocument, SCHEMA};
 use crate::strategy::bar_rule::validate_rule_name;
+use crate::strategy::indicators::IndicatorSpec;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +100,14 @@ impl Validator {
             }
             Expr::Indicator { spec, .. } => {
                 if let Err(error) = spec.validate() {
-                    self.error(format!("{path}.spec.period"), error.to_string());
+                    let field = match spec {
+                        IndicatorSpec::Sma { .. }
+                        | IndicatorSpec::Ema { .. }
+                        | IndicatorSpec::Rsi { .. }
+                        | IndicatorSpec::RollingVol { .. }
+                        | IndicatorSpec::RollingMax { .. } => "period",
+                    };
+                    self.error(format!("{path}.spec.{field}"), error.to_string());
                 }
                 Type::Number
             }

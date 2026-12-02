@@ -135,16 +135,29 @@ fn limits_depth_from_each_when_root() {
         when = json!({"op":"not","arg":when});
     }
     let mut doc = example();
-    doc["exit"] = json!({"when":when});
+    doc["entry"]["when"] = when.clone();
+    doc["exit"] = json!({"when": when});
     parse(&doc.to_string()).unwrap();
-    doc["exit"]["when"] = json!({"op":"not","arg":when});
-    let comparison_path = format!("exit.when{}", ".arg".repeat(15));
+
+    let too_deep = json!({"op":"not","arg":doc["exit"]["when"]});
+
+    let mut entry_doc = example();
+    entry_doc["entry"]["when"] = too_deep.clone();
+    let entry_path = format!("entry.when{}", ".arg".repeat(15));
     assert_paths(
-        &doc,
+        &entry_doc,
         &[
-            &format!("{comparison_path}.left"),
-            &format!("{comparison_path}.right"),
+            &format!("{entry_path}.left"),
+            &format!("{entry_path}.right"),
         ],
+    );
+
+    let mut exit_doc = example();
+    exit_doc["exit"] = json!({"when": too_deep});
+    let exit_path = format!("exit.when{}", ".arg".repeat(15));
+    assert_paths(
+        &exit_doc,
+        &[&format!("{exit_path}.left"), &format!("{exit_path}.right")],
     );
 }
 

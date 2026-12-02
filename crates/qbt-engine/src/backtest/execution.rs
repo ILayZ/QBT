@@ -139,7 +139,11 @@ impl NextOpenExecution {
             1.0
         };
         let remaining = budget.daily_limit.unwrap_or(f64::INFINITY) - self.spent;
-        let amount = requested.min(remaining / fee_factor);
+        let max_by_limit = remaining / fee_factor;
+        let mut amount = requested.min(max_by_limit);
+        if self.allocation.is_some() {
+            amount = amount.min(self.reserve / (1.0 + self.trading_fee));
+        }
         let fee = amount * self.trading_fee;
         let total_cost = if budget.include_fees {
             (amount * fee_factor).min(remaining)
@@ -151,7 +155,7 @@ impl NextOpenExecution {
         } else {
             total_cost
         };
-        let spent_after = if requested >= remaining / fee_factor {
+        let spent_after = if amount >= max_by_limit {
             budget.daily_limit.unwrap_or(f64::INFINITY)
         } else {
             self.spent + amount * fee_factor
@@ -176,12 +180,13 @@ impl NextOpenExecution {
         }
     }
 
-    fn record_buy(&mut self, quote: &BuyQuote, requested: f64) {
+    fn record_buy(&mut self, quote: &BuyQuote) {
         if self.allocation.is_some() {
-            self.reserve = if quote.amount == requested {
+            let reserve_cap = self.reserve / (1.0 + self.trading_fee);
+            self.reserve = if quote.amount == reserve_cap {
                 0.0
             } else {
-                self.reserve - quote.total_cost
+                (self.reserve - quote.total_cost).max(0.0)
             };
         }
         self.spent = quote.spent_after;
@@ -312,7 +317,7 @@ impl ExecutionModel for NextOpenExecution {
                         if self.allocation.is_some() {
                             outcome.dip_filled = true;
                         }
-                        self.record_buy(&quote, requested);
+                        self.record_buy(&quote);
                         let qty = quote.amount / quote.price;
                         record(event(
                             "buy",
@@ -366,5 +371,93 @@ impl ExecutionModel for NextOpenExecution {
 
     fn reserve(&self) -> f64 {
         self.reserve
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{BacktestConfig, Backtester, BuyBudget, OrderEvent, StrategyRun};
+    use crate::data::{Bar, PriceSeries};
+    use crate::strategy::{BarContext, PositionPolicy, Signal, StrategyRuntime};
+    use chrono::{TimeZone, Utc};
+
+    struct OversizedBuyRuntime {
+        amount: f64,
+    }
+
+    impl StrategyRuntime for OversizedBuyRuntime {
+        fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
+            if context.index == 0 {
+                Signal::Buy {
+                    amount: self.amount,
+                }
+            } else {
+                Signal::Hold
+            }
+        }
+    }
+
+    #[test]
+    fn buy_signal_with_reserve_caps_notional_and_matches_cash_debit() {
+        let bar = |hour: u32, price: f64| Bar {
+            timestamp: Utc.with_ymd_and_hms(2025, 1, 1, hour, 0, 0).unwrap(),
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 1.0,
+        };
+        let series = PriceSeries {
+            symbol: "TEST".into(),
+            bars: vec![bar(0, 100.0), bar(1, 100.0)],
+        };
+        let config = BacktestConfig {
+            initial_capital: 1_000.0,
+            trading_fee: 0.01,
+            slippage: 0.0,
+            ..BacktestConfig::default()
+        };
+        let reserve = 100.0;
+
+        for include_fees in [false, true] {
+            let mut orders: Vec<OrderEvent> = Vec::new();
+            let result = Backtester::new(config.clone())
+                .run_with_runtime(
+                    &series,
+                    StrategyRun {
+                        name: "CustomReserve",
+                        strategy: None,
+                        runtime: Box::new(OversizedBuyRuntime { amount: 500.0 }),
+                        position_policy: PositionPolicy::Accumulate,
+                        allocation: Some(reserve),
+                    },
+                    &BuyBudget {
+                        include_fees,
+                        ..BuyBudget::default()
+                    },
+                    0,
+                    |event| {
+                        orders.push(event);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+                .unwrap();
+
+            assert_eq!(orders.len(), 1);
+            let order = &orders[0];
+            assert_eq!(order.status, "filled");
+            let debited = config.initial_capital - order.cash;
+            assert!(
+                debited <= reserve + 1e-12,
+                "debited {debited} exceeded reserve {reserve}"
+            );
+            let paid_for = order.quantity * order.price + order.fee;
+            assert!(
+                (debited - paid_for).abs() < 1e-9,
+                "debited {debited} did not match quantity * price + fee ({paid_for})"
+            );
+            assert_eq!(result.dip_reserve, Some(0.0));
+        }
     }
 }
