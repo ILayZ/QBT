@@ -30,6 +30,34 @@ pub enum Cell {
     Score { trial: usize, score: f64 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CellKey {
+    Null,
+    Bool(bool),
+    Number(u64),
+    String(String),
+    Other(String),
+}
+
+impl CellKey {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => match n.as_f64() {
+                Some(f) => Self::Number(if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                }),
+                None => Self::Other(value.to_string()),
+            },
+            Value::String(s) => Self::String(s.clone()),
+            _ => Self::Other(value.to_string()),
+        }
+    }
+}
+
 pub fn heatmap(
     output: &SearchOutput,
     x: &str,
@@ -68,15 +96,10 @@ pub fn heatmap(
         );
         ensure!(fixed_dimensions.insert(dimension), "Duplicate --fix '{id}'");
         let values = &mut domains[dimension];
+        let target = CellKey::from_value(value);
         let selected = values
             .iter()
-            .find(|candidate| *candidate == value)
-            .or_else(|| {
-                let number = value.as_f64()?;
-                values
-                    .iter()
-                    .find(|candidate| candidate.as_f64() == Some(number))
-            });
+            .find(|candidate| CellKey::from_value(candidate) == target);
         let selected =
             selected.with_context(|| format!("Value {value} is outside the domain for '{id}'"))?;
         *values = vec![selected.clone()];
@@ -99,7 +122,7 @@ pub fn heatmap(
     let y_values = y.map(|i| domains[i].as_slice()).unwrap_or_default();
     let keys: Vec<Vec<_>> = domains
         .iter()
-        .map(|values| values.iter().map(Value::to_string).collect())
+        .map(|values| values.iter().map(CellKey::from_value).collect())
         .collect();
     let mut trials = HashMap::<_, VecDeque<_>>::new();
     for trial in &output.outcome.trials {
@@ -109,7 +132,7 @@ pub fn heatmap(
                 trial
                     .parameters
                     .get(&domain.id)
-                    .map(Value::to_string)
+                    .map(CellKey::from_value)
                     .with_context(|| {
                         format!("Trial {} is missing parameter '{}'", trial.id, domain.id)
                     })
@@ -119,7 +142,7 @@ pub fn heatmap(
     }
 
     let mut slices = Vec::with_capacity(slice_count);
-    let mut key = vec![String::new(); space.len()];
+    let mut key = vec![CellKey::Null; space.len()];
     for mut ordinal in 0..slice_count {
         let mut fixed = Vec::with_capacity(other.len());
         for &i in other.iter().rev() {
@@ -366,7 +389,7 @@ fn render_cell(
         Cell::Failed { trial, error } => write!(
             html,
             "<td class=\"cell-failed\" data-trial-id=\"{trial}\" title=\"{}\"><a href=\"#trial-{trial}\">failed</a></td>",
-            escape_html(error).replace('"', "&quot;"),
+            escape_html(error),
         )?,
         Cell::Undefined { trial } => write!(
             html,

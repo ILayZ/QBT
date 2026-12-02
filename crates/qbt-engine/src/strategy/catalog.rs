@@ -176,7 +176,7 @@ pub const STRATEGIES: [StrategyDefinition; 5] = [
                 id: DIP_LOOKBACK,
                 kind: "integer",
                 default: Setting::Integer(DEFAULT_DIP_LOOKBACK as u32),
-                minimum: Some(1.0),
+                minimum: Some(2.0),
                 maximum: Some(usize::MAX as f64),
                 exclusive_minimum: None,
                 exclusive_maximum: None,
@@ -745,6 +745,8 @@ mod tests {
         ));
         assert!(parse_parameter_value("lookback", "0").is_err());
         assert!(parse_parameter_value("lookback", "1.5").is_err());
+        assert!(parse_parameter_value("dip_lookback", "1").is_err());
+        assert!(parse_parameter_value("dip_lookback", "2").is_ok());
         assert!(parse_parameter_value("unknown", "1").is_err());
         assert!(parse_parameter_value("buy_regime", "Sideways").is_ok());
         assert!(parse_parameter_value("buy_regime", "unknown").is_err());

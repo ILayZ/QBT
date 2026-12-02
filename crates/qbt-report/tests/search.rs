@@ -136,7 +136,7 @@ fn renders_all_cell_states_and_escapes_errors() {
                 0,
                 json!({"x": 1, "y": 1}),
                 None,
-                Some("Bad \"<value>\" & input"),
+                Some("Bad \"<value>\" & 'input'"),
             ),
             trial(1, json!({"x": 2, "y": 1}), None, None),
             trial(2, json!({"x": 3, "y": 1}), Some(0.0), None),
@@ -145,13 +145,13 @@ fn renders_all_cell_states_and_escapes_errors() {
     );
     let html = render_html(&output, "x", Some("y"), &[]).unwrap();
     assert!(html.contains("<td class=\"cell-missing\" title=\"not sampled\">—</td>"));
-    assert!(html.contains("<td class=\"cell-failed\" data-trial-id=\"0\" title=\"Bad &quot;&lt;value&gt;&quot; &amp; input\"><a href=\"#trial-0\">failed</a>"));
+    assert!(html.contains("<td class=\"cell-failed\" data-trial-id=\"0\" title=\"Bad &quot;&lt;value&gt;&quot; &amp; &#39;input&#39;\"><a href=\"#trial-0\">failed</a>"));
     assert!(html.contains("<td class=\"cell-undefined\" data-trial-id=\"1\" data-score=\"null\"><a href=\"#trial-1\">undefined</a>"));
     assert!(html.contains("<td class=\"cell-score\" data-trial-id=\"2\" data-score=\"0.0\""));
     assert!(html.contains("<a href=\"#trial-2\">0.00%</a>"));
     assert!(html.contains("<a href=\"#trial-3\">-15.00%</a>"));
     assert!(html.contains("<tr id=\"trial-2\" class=\"best\">"));
-    assert!(html.contains("<code>{\"MomentumSMA\":{\"lookback\":20,"));
+    assert!(html.contains("<code>{&quot;MomentumSMA&quot;:{&quot;lookback&quot;:20,"));
 }
 
 #[test]
@@ -299,4 +299,31 @@ fn uses_currency_and_minimizing_direction_and_keeps_a_constant_slice_neutral() {
     let html = render_html(&output, "x", None, &[]).unwrap();
     assert!(html.contains("data-score=\"1.25\"><a href=\"#trial-0\">1.25</a>"));
     assert!(!html.contains("style=\"background:rgb("));
+}
+
+#[test]
+fn matches_numeric_domain_and_trial_values_across_integer_and_float_representations() {
+    let output = output(
+        vec![domain("x", json!([0, 10])), domain("y", json!([1.0, 2.0]))],
+        vec![
+            trial(0, json!({"x": 10.0, "y": 1}), Some(0.5), None),
+            trial(1, json!({"x": -0.0, "y": 2}), Some(0.25), None),
+        ],
+    );
+    let model = heatmap(&output, "x", Some("y"), &[]).unwrap();
+    let cells = &model.slices[0].cells;
+    assert_eq!(
+        cells[0][1],
+        Cell::Score {
+            trial: 0,
+            score: 0.5
+        }
+    );
+    assert_eq!(
+        cells[1][0],
+        Cell::Score {
+            trial: 1,
+            score: 0.25
+        }
+    );
 }

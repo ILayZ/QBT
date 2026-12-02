@@ -1,5 +1,4 @@
 use crate::backtest::{BacktestConfig, BacktestResult, BuyBudget};
-use crate::data::PriceSeries;
 use crate::rng::SplitMix64;
 use crate::strategy::Strategy;
 use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy};
@@ -12,6 +11,7 @@ use std::collections::BTreeMap;
 
 const MAX_TRIALS: usize = 10_000;
 const MAX_CANDIDATES: usize = 1_000_000;
+pub const MAX_WORKERS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -446,11 +446,13 @@ impl TrialMetrics {
 
 pub fn run_trials(
     spec: &SearchSpec,
-    _series: &PriceSeries,
     workers: usize,
     run_one: impl Fn(&Strategy) -> Result<BacktestResult> + Sync,
 ) -> Result<SearchOutcome> {
-    ensure!(workers > 0, "workers must be positive");
+    ensure!(
+        (1..=MAX_WORKERS).contains(&workers),
+        "workers must be between 1 and {MAX_WORKERS}"
+    );
     let prepared = spec.prepare()?;
     let indices = candidate_indices(spec, prepared.candidate_count);
     let mut trials = indices
@@ -651,20 +653,12 @@ mod tests {
     #[test]
     fn run_trials_records_injected_errors_and_stays_ordered() -> Result<()> {
         let search = spec(SearchMethod::Grid {});
-        let outcome = run_trials(
-            &search,
-            &PriceSeries {
-                symbol: "DATA".into(),
-                bars: vec![],
-            },
-            2,
-            |strategy| {
-                if matches!(strategy, Strategy::MomentumSMA { lookback: 3, .. }) {
-                    anyhow::bail!("injected error")
-                }
-                Ok(result(10_000.0, Some(1.0)))
-            },
-        )?;
+        let outcome = run_trials(&search, 2, |strategy| {
+            if matches!(strategy, Strategy::MomentumSMA { lookback: 3, .. }) {
+                anyhow::bail!("injected error")
+            }
+            Ok(result(10_000.0, Some(1.0)))
+        })?;
         assert_eq!(outcome.trials.len(), 6);
         assert!(
             outcome.trials[3]
@@ -701,21 +695,24 @@ mod tests {
         search.budget.daily_limit = Some(0.0);
         let invoked = std::sync::atomic::AtomicBool::new(false);
         assert!(
-            run_trials(
-                &search,
-                &PriceSeries {
-                    symbol: "DATA".into(),
-                    bars: vec![],
-                },
-                1,
-                |_| {
-                    invoked.store(true, std::sync::atomic::Ordering::Relaxed);
-                    Ok(result(10_000.0, Some(1.0)))
-                },
-            )
+            run_trials(&search, 1, |_| {
+                invoked.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(result(10_000.0, Some(1.0)))
+            })
             .is_err()
         );
         assert!(!invoked.load(std::sync::atomic::Ordering::Relaxed));
         Ok(())
+    }
+
+    #[test]
+    fn invalid_worker_count_is_rejected() {
+        let search = spec(SearchMethod::Grid {});
+        for workers in [0, MAX_WORKERS + 1] {
+            let error = run_trials(&search, workers, |_| Ok(result(10_000.0, Some(1.0))))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("workers must be between 1 and"), "{error}");
+        }
     }
 }

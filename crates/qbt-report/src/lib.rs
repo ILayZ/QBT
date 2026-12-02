@@ -333,7 +333,7 @@ impl PortfolioReport {
             .map(|(label, value)| match label.as_str() {
                 // Older report-data files stored these labels and hard-coded dollar signs.
                 "Trades" => html_row("Completed trades", value),
-                "Initial Capital" | "Final Value" | "Unspent reserve" => {
+                "Initial Capital" | "Final Value" => {
                     if let Some(amount) = value.strip_prefix('$') {
                         html_row(label, &format!("{amount} units"))
                     } else {
@@ -372,6 +372,8 @@ fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn comparison_section(
@@ -640,5 +642,13 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_file(summary_path).unwrap();
+    }
+
+    #[test]
+    fn escape_html_escapes_special_characters_and_quotes() {
+        assert_eq!(
+            escape_html(r#"<a href="x" title='y'>&</a>"#),
+            "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;"
+        );
     }
 }
