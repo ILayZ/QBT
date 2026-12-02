@@ -5,8 +5,8 @@ use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
 use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{BarContext, PortfolioView, PositionPolicy, Strategy, StrategyRuntime};
 use anyhow::Result;
-pub use execution::ExecutionPolicy;
 use execution::OpenContext;
+pub use execution::{ExecutionPolicy, Remainder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::{info, instrument};
@@ -158,7 +158,7 @@ pub struct BacktestResult {
     pub win_rate: Option<f64>, // fraction of profitable closed trades
     pub profit_factor: Option<ProfitFactor>,
     pub num_trades: usize,
-    /// Filled buy and sell orders. Older serialized results may not record this count.
+    /// Full and partial buy and sell fills. Older serialized results may not record this count.
     #[serde(default)]
     pub executed_orders: Option<usize>,
     pub equity_curve: Vec<f64>,
@@ -333,6 +333,7 @@ impl Backtester {
         if !(0.0..1.0).contains(&self.config.slippage) {
             anyhow::bail!("Slippage must be in [0, 1)");
         }
+        self.config.execution.validate()?;
         series.validate()?;
         anyhow::ensure!(
             trade_from < series.len(),
@@ -366,7 +367,7 @@ impl Backtester {
         let mut trades = Vec::new();
         let mut executed_orders = 0;
         let mut record = |order: OrderEvent| {
-            executed_orders += usize::from(order.status == "filled");
+            executed_orders += usize::from(matches!(order.status, "filled" | "partial"));
             record(order)
         };
 

@@ -1,7 +1,8 @@
 use super::{BuyBudget, OrderEvent, Portfolio, Trade};
 use crate::data::Bar;
 use crate::strategy::{PositionPolicy, Signal};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -9,11 +10,45 @@ use serde::{Deserialize, Serialize};
 pub enum ExecutionPolicy {
     #[default]
     NextOpen,
+    VolumeCapped {
+        version: u32,
+        participation: f64,
+        remainder: Remainder,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Remainder {
+    Cancel,
+    Carry { max_bars: u32 },
 }
 
 impl ExecutionPolicy {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Self::VolumeCapped {
+            version,
+            participation,
+            remainder,
+        } = self
+        {
+            ensure!(*version == 1, "Unsupported volume_capped version {version}");
+            ensure!(
+                *participation > 0.0 && *participation <= 1.0,
+                "Participation must be in (0, 1]"
+            );
+            if let Remainder::Carry { max_bars } = remainder {
+                ensure!(
+                    (1..=1000).contains(max_bars),
+                    "Carry max_bars must be in 1..=1000"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn build(
@@ -24,14 +59,19 @@ impl ExecutionPolicy {
         initial_cash: f64,
         first_day: chrono::NaiveDate,
     ) -> Box<dyn ExecutionModel> {
-        match self {
-            Self::NextOpen => Box::new(NextOpenExecution::new(
-                fee,
-                slippage,
-                allocation,
-                initial_cash,
-                first_day,
-            )),
+        let next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
+        match *self {
+            Self::NextOpen => Box::new(next_open),
+            Self::VolumeCapped {
+                participation,
+                remainder,
+                ..
+            } => Box::new(VolumeCappedExecution {
+                next_open,
+                participation,
+                remainder,
+                pending: None,
+            }),
         }
     }
 }
@@ -180,6 +220,28 @@ impl NextOpenExecution {
         }
     }
 
+    fn fresh_order(
+        &self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &Portfolio,
+    ) -> Option<Order> {
+        match signal {
+            Signal::Sell { amount } => Some(Order::SellNotional(amount)),
+            Signal::Hold => None,
+            Signal::Buy { .. } | Signal::BuyReserve
+                if ctx.position_policy == PositionPolicy::Single && !portfolio.lots.is_empty() =>
+            {
+                None
+            }
+            Signal::Buy { amount } if ctx.position_policy == PositionPolicy::Single => {
+                Some(Order::Buy(ctx.budget.entry_amount.unwrap_or(amount)))
+            }
+            Signal::Buy { amount } => Some(Order::Buy(amount)),
+            Signal::BuyReserve => Some(Order::Buy(self.reserve / (1.0 + self.trading_fee))),
+        }
+    }
+
     fn record_buy(&mut self, quote: &BuyQuote) {
         if self.allocation.is_some() {
             let reserve_cap = self.reserve / (1.0 + self.trading_fee);
@@ -225,6 +287,201 @@ impl NextOpenExecution {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Order {
+    Buy(f64),
+    SellNotional(f64),
+    SellQuantity(f64),
+}
+
+impl Order {
+    fn side(self) -> &'static str {
+        match self {
+            Self::Buy(_) => "buy",
+            Self::SellNotional(_) | Self::SellQuantity(_) => "sell",
+        }
+    }
+
+    fn price(self, model: &NextOpenExecution, open: f64) -> f64 {
+        match self {
+            Self::Buy(_) => open * (1.0 + model.slippage),
+            _ => model.sell_price(open),
+        }
+    }
+}
+
+enum Attempt {
+    Complete,
+    Rejected,
+    Remaining(Order),
+}
+
+struct TradingOpen<'a, 'b> {
+    ctx: &'a OpenContext<'b>,
+    portfolio: &'a mut Portfolio,
+    trades: &'a mut Vec<Trade>,
+    record: &'a mut dyn FnMut(OrderEvent) -> Result<()>,
+    outcome: OpenOutcome,
+    capacity: f64,
+    signal_time: DateTime<Utc>,
+}
+
+impl<'a, 'b> TradingOpen<'a, 'b> {
+    fn new(
+        ctx: &'a OpenContext<'b>,
+        portfolio: &'a mut Portfolio,
+        trades: &'a mut Vec<Trade>,
+        record: &'a mut dyn FnMut(OrderEvent) -> Result<()>,
+        capacity: f64,
+    ) -> Self {
+        Self {
+            ctx,
+            portfolio,
+            trades,
+            record,
+            capacity,
+            outcome: OpenOutcome::default(),
+            signal_time: ctx.signal_bar.timestamp,
+        }
+    }
+
+    fn event(
+        &mut self,
+        order: Order,
+        status: &'static str,
+        price: f64,
+        quantity: f64,
+        fee: f64,
+    ) -> Result<()> {
+        (self.record)(OrderEvent {
+            signal_time: self.signal_time,
+            execution_time: self.ctx.exec_bar.timestamp,
+            side: order.side(),
+            status,
+            price,
+            quantity,
+            fee,
+            cash: self.portfolio.cash,
+        })
+    }
+
+    fn execute(&mut self, model: &mut NextOpenExecution, order: Order) -> Result<Attempt> {
+        let open = self.ctx.exec_bar.open;
+        let position = self.portfolio.position_quantity;
+        let decision = match order {
+            Order::Buy(requested) => return self.buy(model, requested),
+            Order::SellNotional(amount) => {
+                model.sell_decision(open, position, amount, self.ctx.minimum)
+            }
+            Order::SellQuantity(remaining) => SellDecision::Filled {
+                price: model.sell_price(open),
+                quantity: remaining.min(position),
+            },
+        };
+        match decision {
+            SellDecision::NoPosition => Ok(Attempt::Rejected),
+            SellDecision::BelowMinimum { price } => {
+                self.event(order, "below_min_notional", price, 0.0, 0.0)?;
+                Ok(Attempt::Rejected)
+            }
+            SellDecision::Filled { price, quantity } => {
+                let qty = quantity.min(self.capacity);
+                let partial = qty < quantity;
+                if qty > 0.0 {
+                    self.capacity -= qty;
+                    let fee = self.portfolio.sell(
+                        qty,
+                        price,
+                        model.trading_fee,
+                        self.ctx.exec_bar.timestamp,
+                        self.trades,
+                    );
+                    self.event(
+                        order,
+                        if partial { "partial" } else { "filled" },
+                        price,
+                        qty,
+                        fee,
+                    )?;
+                }
+                Ok(if partial {
+                    Attempt::Remaining(Order::SellQuantity(quantity - qty))
+                } else {
+                    Attempt::Complete
+                })
+            }
+        }
+    }
+
+    fn buy(&mut self, model: &mut NextOpenExecution, requested: f64) -> Result<Attempt> {
+        let open = self.ctx.exec_bar.open;
+        let order = Order::Buy(requested);
+        let decision = model.buy_decision(
+            open,
+            requested,
+            self.portfolio.cash,
+            self.ctx.minimum,
+            self.ctx.budget,
+        );
+        let (quote, rejection) = match decision {
+            BuyDecision::EmptyReserve(q) => (q, Some("empty_reserve")),
+            BuyDecision::DailyLimit(q) => (q, Some("daily_limit")),
+            BuyDecision::BelowMinimum(q) => {
+                self.outcome.below_minimum_buys += 1;
+                (q, Some("below_min_notional"))
+            }
+            BuyDecision::InsufficientCash(q) => (q, Some("insufficient_cash")),
+            BuyDecision::Filled(q) => (q, None),
+        };
+        if let Some(reason) = rejection {
+            self.outcome.skipped_buys += 1;
+            self.event(order, reason, quote.price, 0.0, 0.0)?;
+            return Ok(Attempt::Rejected);
+        }
+        let full_qty = quote.amount / quote.price;
+        let qty = full_qty.min(self.capacity);
+        if qty == 0.0 {
+            return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
+        }
+        self.capacity -= qty;
+        let partial = qty < full_qty;
+        let fraction = if partial { qty / full_qty } else { 1.0 };
+        let cost = quote.total_cost * fraction;
+        self.portfolio.cash -= cost;
+        if partial {
+            let fee_factor = if self.ctx.budget.include_fees {
+                1.0 + model.trading_fee
+            } else {
+                1.0
+            };
+            model.spent += quote.amount * fraction * fee_factor;
+            if model.allocation.is_some() {
+                model.reserve -= cost;
+            }
+        } else {
+            model.record_buy(&quote);
+        }
+        self.outcome.dip_filled |= model.allocation.is_some();
+        self.portfolio.buy(
+            qty,
+            quote.price * (1.0 + model.trading_fee),
+            self.ctx.exec_bar.timestamp,
+        );
+        self.event(
+            order,
+            if partial { "partial" } else { "filled" },
+            quote.price,
+            qty,
+            quote.fee * fraction,
+        )?;
+        Ok(if partial {
+            Attempt::Remaining(Order::Buy(quote.amount * (1.0 - fraction)))
+        } else {
+            Attempt::Complete
+        })
+    }
+}
+
 impl ExecutionModel for NextOpenExecution {
     fn on_open(
         &mut self,
@@ -235,138 +492,11 @@ impl ExecutionModel for NextOpenExecution {
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<OpenOutcome> {
         self.begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
-        let exec_price = ctx.exec_bar.open;
-        let exec_ts = ctx.exec_bar.timestamp;
-        let event = |side, status, price, quantity, fee, cash| OrderEvent {
-            signal_time: ctx.signal_bar.timestamp,
-            execution_time: exec_ts,
-            side,
-            status,
-            price,
-            quantity,
-            fee,
-            cash,
-        };
-        let mut outcome = OpenOutcome::default();
-        match signal {
-            Signal::Buy { .. } | Signal::BuyReserve
-                if ctx.position_policy != PositionPolicy::Single || portfolio.lots.is_empty() =>
-            {
-                let requested = match signal {
-                    Signal::Buy { amount } if ctx.position_policy == PositionPolicy::Single => {
-                        ctx.budget.entry_amount.unwrap_or(amount)
-                    }
-                    Signal::Buy { amount } => amount,
-                    _ => self.reserve / (1.0 + self.trading_fee),
-                };
-                let decision = self.buy_decision(
-                    exec_price,
-                    requested,
-                    portfolio.cash,
-                    ctx.minimum,
-                    ctx.budget,
-                );
-                match decision {
-                    BuyDecision::EmptyReserve(quote) => {
-                        outcome.skipped_buys += 1;
-                        record(event(
-                            "buy",
-                            "empty_reserve",
-                            quote.price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?;
-                    }
-                    BuyDecision::DailyLimit(quote) => {
-                        outcome.skipped_buys += 1;
-                        record(event(
-                            "buy",
-                            "daily_limit",
-                            quote.price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?;
-                    }
-                    BuyDecision::BelowMinimum(quote) => {
-                        outcome.skipped_buys += 1;
-                        outcome.below_minimum_buys += 1;
-                        record(event(
-                            "buy",
-                            "below_min_notional",
-                            quote.price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?;
-                    }
-                    BuyDecision::InsufficientCash(quote) => {
-                        outcome.skipped_buys += 1;
-                        record(event(
-                            "buy",
-                            "insufficient_cash",
-                            quote.price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?;
-                    }
-                    BuyDecision::Filled(quote) => {
-                        portfolio.cash -= quote.total_cost;
-                        if self.allocation.is_some() {
-                            outcome.dip_filled = true;
-                        }
-                        self.record_buy(&quote);
-                        let qty = quote.amount / quote.price;
-                        record(event(
-                            "buy",
-                            "filled",
-                            quote.price,
-                            qty,
-                            quote.fee,
-                            portfolio.cash,
-                        ))?;
-                        let cost_per_unit = quote.price * (1.0 + self.trading_fee);
-                        portfolio.buy(qty, cost_per_unit, exec_ts);
-                    }
-                }
-            }
-            Signal::Sell { amount } => {
-                match self.sell_decision(
-                    exec_price,
-                    portfolio.position_quantity,
-                    amount,
-                    ctx.minimum,
-                ) {
-                    SellDecision::NoPosition => {}
-                    SellDecision::BelowMinimum { price } => {
-                        record(event(
-                            "sell",
-                            "below_min_notional",
-                            price,
-                            0.0,
-                            0.0,
-                            portfolio.cash,
-                        ))?;
-                    }
-                    SellDecision::Filled { price, quantity } => {
-                        let fee =
-                            portfolio.sell(quantity, price, self.trading_fee, exec_ts, trades);
-                        record(event(
-                            "sell",
-                            "filled",
-                            price,
-                            quantity,
-                            fee,
-                            portfolio.cash,
-                        ))?;
-                    }
-                }
-            }
-            Signal::Buy { .. } | Signal::BuyReserve | Signal::Hold => {}
+        let mut open = TradingOpen::new(ctx, portfolio, trades, record, f64::INFINITY);
+        if let Some(order) = self.fresh_order(signal, ctx, open.portfolio) {
+            open.execute(self, order)?;
         }
-        Ok(outcome)
+        Ok(open.outcome)
     }
 
     fn reserve(&self) -> f64 {
@@ -374,26 +504,361 @@ impl ExecutionModel for NextOpenExecution {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{BacktestConfig, Backtester, BuyBudget, OrderEvent, StrategyRun};
-    use crate::data::{Bar, PriceSeries};
-    use crate::strategy::{BarContext, PositionPolicy, Signal, StrategyRuntime};
-    use chrono::{TimeZone, Utc};
+struct Pending {
+    order: Order,
+    attempts_left: u32,
+    signal_time: DateTime<Utc>,
+}
 
-    struct OversizedBuyRuntime {
-        amount: f64,
+struct VolumeCappedExecution {
+    next_open: NextOpenExecution,
+    participation: f64,
+    remainder: Remainder,
+    pending: Option<Pending>,
+}
+
+impl ExecutionModel for VolumeCappedExecution {
+    fn on_open(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<OpenOutcome> {
+        self.next_open
+            .begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+        let mut open = TradingOpen::new(
+            ctx,
+            portfolio,
+            trades,
+            record,
+            self.participation * ctx.signal_bar.volume,
+        );
+        if let Some(mut pending) = self.pending.take() {
+            open.signal_time = pending.signal_time;
+            let same_side = matches!(
+                (pending.order, signal),
+                (Order::Buy(_), Signal::Buy { .. } | Signal::BuyReserve)
+                    | (Order::SellQuantity(_), Signal::Sell { .. })
+            );
+            let remaining = match open.execute(&mut self.next_open, pending.order)? {
+                Attempt::Complete => None,
+                Attempt::Remaining(order) => Some(order),
+                Attempt::Rejected => Some(pending.order),
+            };
+            if let Some(remaining) = remaining {
+                pending.attempts_left -= 1;
+                let price = remaining.price(&self.next_open, ctx.exec_bar.open);
+                if pending.attempts_left == 0 {
+                    open.event(remaining, "expired", price, 0.0, 0.0)?;
+                } else if signal.is_action() && !same_side {
+                    open.event(remaining, "cancelled", price, 0.0, 0.0)?;
+                } else {
+                    pending.order = remaining;
+                    self.pending = Some(pending);
+                }
+            }
+            if same_side {
+                return Ok(open.outcome);
+            }
+        }
+        open.signal_time = ctx.signal_bar.timestamp;
+        if let Some(order) = self.next_open.fresh_order(signal, ctx, open.portfolio)
+            && let Attempt::Remaining(remaining) = open.execute(&mut self.next_open, order)?
+        {
+            match self.remainder {
+                Remainder::Cancel => open.event(
+                    remaining,
+                    "expired",
+                    remaining.price(&self.next_open, ctx.exec_bar.open),
+                    0.0,
+                    0.0,
+                )?,
+                Remainder::Carry { max_bars } => {
+                    self.pending = Some(Pending {
+                        order: remaining,
+                        attempts_left: max_bars,
+                        signal_time: open.signal_time,
+                    })
+                }
+            }
+        }
+        Ok(open.outcome)
     }
 
-    impl StrategyRuntime for OversizedBuyRuntime {
+    fn reserve(&self) -> f64 {
+        self.next_open.reserve()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        BacktestConfig, BacktestResult, Backtester, BuyBudget, ExecutionPolicy, OrderEvent,
+        Remainder, StrategyRun,
+    };
+    use crate::data::{Bar, PriceSeries};
+    use crate::strategy::{BarContext, PositionPolicy, Signal, StrategyRuntime};
+    use chrono::{TimeZone, Timelike, Utc};
+
+    struct Scripted(Vec<Signal>);
+
+    impl StrategyRuntime for Scripted {
         fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
-            if context.index == 0 {
-                Signal::Buy {
-                    amount: self.amount,
-                }
-            } else {
-                Signal::Hold
+            self.0.get(context.index).copied().unwrap_or(Signal::Hold)
+        }
+    }
+
+    fn fixture() -> PriceSeries {
+        PriceSeries::from_path(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/thin-volume-hourly.csv"
+            )),
+            "TEST".into(),
+        )
+        .unwrap()
+    }
+
+    fn near(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() <= 1e-9, "{actual} != {expected}");
+    }
+
+    fn reconcile(series: &PriceSeries, result: &BacktestResult, orders: &[OrderEvent]) {
+        let mut cash = result.initial_capital;
+        let mut position = 0.0;
+        let mut orders = orders.iter().peekable();
+        let mut fills = 0;
+        for (bar, equity) in series.bars.iter().zip(&result.equity_curve) {
+            while let Some(order) = orders.next_if(|o| o.execution_time == bar.timestamp) {
+                let quantity = if order.side == "buy" {
+                    order.quantity
+                } else {
+                    -order.quantity
+                };
+                cash -= quantity * order.price + order.fee;
+                position += quantity;
+                near(cash, order.cash);
+                fills += usize::from(order.quantity > 0.0);
             }
+            near((equity - cash) / bar.close, position);
+            near(*equity, cash + position * bar.close);
+        }
+        assert!(orders.next().is_none());
+        assert_eq!(result.executed_orders, Some(fills));
+    }
+
+    fn simulate(
+        series: &PriceSeries,
+        signals: Vec<Signal>,
+        remainder: Remainder,
+        budget: BuyBudget,
+        fee: f64,
+        allocation: Option<f64>,
+    ) -> (Vec<OrderEvent>, BacktestResult) {
+        let config = BacktestConfig {
+            execution: ExecutionPolicy::VolumeCapped {
+                version: 1,
+                participation: 0.5,
+                remainder,
+            },
+            slippage: 0.0,
+            trading_fee: fee,
+            ..Default::default()
+        };
+        let mut run = StrategyRun::benchmark("Scripted", Box::new(Scripted(signals)));
+        run.allocation = allocation;
+        let mut ledger = Vec::new();
+        let result = Backtester::new(config)
+            .run_with_runtime(
+                series,
+                run,
+                &budget,
+                0,
+                |event| {
+                    ledger.push(event);
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        reconcile(series, &result, &ledger);
+        (ledger, result)
+    }
+
+    fn assert_rows(orders: &[OrderEvent], rows: &[(u32, u32, &str, &str, f64, f64, f64)]) {
+        assert_eq!(orders.len(), rows.len());
+        for (order, &(signal, exec, side, status, price, quantity, cash)) in orders.iter().zip(rows)
+        {
+            assert_eq!(order.signal_time.hour(), signal);
+            assert_eq!(order.execution_time.hour(), exec);
+            assert_eq!((order.side, order.status), (side, status));
+            near(order.price, price);
+            near(order.quantity, quantity);
+            near(order.cash, cash);
+        }
+    }
+
+    const BUY: Signal = Signal::Buy { amount: 100.0 };
+    const SELL: Signal = Signal::Sell { amount: f64::MAX };
+    const CARRY: Remainder = Remainder::Carry { max_bars: 2 };
+
+    #[test]
+    fn carry_expires_after_two_extra_opens_and_ignores_same_side_signals() {
+        for signals in [vec![BUY], vec![BUY, BUY, BUY]] {
+            let (ledger, _) = simulate(&fixture(), signals, CARRY, BuyBudget::default(), 0.0, None);
+            assert_rows(
+                &ledger,
+                &[
+                    (0, 1, "buy", "partial", 10.0, 2.0, 9980.0),
+                    (0, 2, "buy", "partial", 10.0, 1.0, 9970.0),
+                    (0, 3, "buy", "expired", 10.0, 0.0, 9970.0),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_expires_at_the_first_open() {
+        let (ledger, _) = simulate(
+            &fixture(),
+            vec![BUY],
+            Remainder::Cancel,
+            BuyBudget::default(),
+            0.0,
+            None,
+        );
+        assert_rows(
+            &ledger,
+            &[
+                (0, 1, "buy", "partial", 10.0, 2.0, 9980.0),
+                (0, 1, "buy", "expired", 10.0, 0.0, 9980.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn opposite_signal_cancels_the_remainder_and_shares_the_open_capacity() {
+        let (ledger, _) = simulate(
+            &fixture(),
+            vec![BUY, SELL],
+            CARRY,
+            BuyBudget::default(),
+            0.0,
+            None,
+        );
+        assert_rows(
+            &ledger,
+            &[
+                (0, 1, "buy", "partial", 10.0, 2.0, 9980.0),
+                (0, 2, "buy", "partial", 10.0, 1.0, 9970.0),
+                (0, 2, "buy", "cancelled", 10.0, 0.0, 9970.0),
+                (1, 4, "sell", "filled", 10.0, 3.0, 10000.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn partial_sell_carries_quantity_across_a_price_change() {
+        let mut series = fixture();
+        series.bars[0].volume = 20.0;
+        series.bars[2].volume = 18.0;
+        let bar = &mut series.bars[3];
+        bar.open = 15.0;
+        bar.high = 15.0;
+        let (ledger, _) = simulate(
+            &series,
+            vec![BUY, SELL],
+            CARRY,
+            BuyBudget::default(),
+            0.01,
+            None,
+        );
+        assert_rows(
+            &ledger,
+            &[
+                (0, 1, "buy", "filled", 10.0, 10.0, 9899.0),
+                (1, 2, "sell", "partial", 10.0, 1.0, 9908.9),
+                (1, 3, "sell", "filled", 15.0, 9.0, 10042.55),
+            ],
+        );
+    }
+
+    #[test]
+    fn partial_reserve_buy_uses_only_the_filled_cost() {
+        let (ledger, result) = simulate(
+            &fixture(),
+            vec![Signal::BuyReserve],
+            Remainder::Cancel,
+            BuyBudget::default(),
+            0.01,
+            Some(100.0),
+        );
+        near(ledger[0].fee, 0.2);
+        near(result.dip_reserve.unwrap(), 79.8);
+    }
+
+    #[test]
+    fn partial_buy_spends_only_the_filled_daily_allowance() {
+        let mut series = fixture();
+        series.bars[1].volume = 20.0;
+        for include_fees in [true, false] {
+            let budget = BuyBudget {
+                daily_limit: Some(50.0),
+                include_fees,
+                ..Default::default()
+            };
+            let (orders, _) = simulate(
+                &series,
+                vec![BUY, BUY, BUY],
+                Remainder::Cancel,
+                budget,
+                0.01,
+                None,
+            );
+            assert_eq!(
+                orders.iter().map(|o| o.status).collect::<Vec<_>>(),
+                ["partial", "expired", "filled", "daily_limit"]
+            );
+            let spent = orders
+                .iter()
+                .map(|o| o.price * o.quantity + if include_fees { o.fee } else { 0.0 })
+                .sum();
+            near(spent, 50.0);
+        }
+    }
+
+    #[test]
+    fn invalid_volume_policies_fail_before_simulation() {
+        for (version, participation, max_bars) in [
+            (2, 0.5, 1),
+            (1, 0.0, 1),
+            (1, 1.5, 1),
+            (1, 0.5, 0),
+            (1, 0.5, 1001),
+        ] {
+            let config = BacktestConfig {
+                execution: ExecutionPolicy::VolumeCapped {
+                    version,
+                    participation,
+                    remainder: Remainder::Carry { max_bars },
+                },
+                ..Default::default()
+            };
+            let run = StrategyRun::benchmark("invalid", Box::new(Scripted(vec![BUY])));
+            assert!(
+                Backtester::new(config)
+                    .run_with_runtime(
+                        &fixture(),
+                        run,
+                        &BuyBudget::default(),
+                        0,
+                        |_| panic!("unexpected order"),
+                        |_| panic!("simulation started")
+                    )
+                    .is_err()
+            );
         }
     }
 
@@ -427,7 +892,7 @@ mod tests {
                     StrategyRun {
                         name: "CustomReserve",
                         strategy: None,
-                        runtime: Box::new(OversizedBuyRuntime { amount: 500.0 }),
+                        runtime: Box::new(Scripted(vec![Signal::Buy { amount: 500.0 }])),
                         position_policy: PositionPolicy::Accumulate,
                         allocation: Some(reserve),
                     },
@@ -444,6 +909,7 @@ mod tests {
                 )
                 .unwrap();
 
+            reconcile(&series, &result, &orders);
             assert_eq!(orders.len(), 1);
             let order = &orders[0];
             assert_eq!(order.status, "filled");
