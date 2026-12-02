@@ -1,8 +1,10 @@
 """Download historical candles and normalize them into QBT's CSV format."""
 
 import csv
+import http.client
 import io
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MILLISECOND = timedelta(milliseconds=1)
 HOUR_MS = 3_600_000
 MAX_PAGES = 1000
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 
 class ImportFailed(Exception):
@@ -43,16 +46,35 @@ def urllib_transport(url: str) -> tuple[int, dict[str, str], bytes]:
         return response.code, dict(response.headers.items()), response.read()
 
 
-def retry_after(headers: dict[str, str]) -> int:
+def retry_after(headers: dict[str, str]) -> float:
     value = next((value for name, value in headers.items() if name.lower() == "retry-after"), "1")
     try:
-        return max(0, int(value))
+        seconds = float(value)
     except ValueError:
-        return 1
+        return 1.0
+    if not math.isfinite(seconds):
+        return 1.0
+    return min(max(0.0, seconds), MAX_RETRY_AFTER_SECONDS)
 
 
 def iso_timestamp(milliseconds: int) -> str:
     return (EPOCH + milliseconds * MILLISECOND).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def last_closed_hour_ms(now_ms: int | None = None) -> int:
+    if now_ms is None:
+        now_ms = (datetime.now(UTC) - EPOCH) // MILLISECOND
+    return (now_ms // HOUR_MS) * HOUR_MS
+
+
+def validate_time_range(start_ms: int, end_ms: int, *, now_ms: int | None = None) -> None:
+    if start_ms % HOUR_MS != 0 or end_ms % HOUR_MS != 0:
+        raise ValueError("start and end must be exact hour-aligned UTC timestamps")
+    cutoff = last_closed_hour_ms(now_ms)
+    if end_ms > cutoff:
+        raise ValueError(
+            f"end ({iso_timestamp(end_ms)}) must not be after the last closed UTC hour ({iso_timestamp(cutoff)})"
+        )
 
 
 def parse_page(body: bytes) -> list[Candle]:
@@ -94,8 +116,9 @@ class BinanceSpotKlines:
             delay = 2 ** attempt
             try:
                 status, headers, body = self.transport(url)
-            except URLError as exc:
-                failure = f"Binance request failed: {exc.reason}"
+            except (URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                detail = exc.reason if isinstance(exc, URLError) else (str(exc) or type(exc).__name__)
+                failure = f"Binance request failed: {detail}"
             else:
                 if 200 <= status < 300:
                     return parse_page(body)
@@ -108,9 +131,10 @@ class BinanceSpotKlines:
                 self.sleep(delay)
         raise ImportFailed(failure)
 
-    def fetch(self, symbol, interval, start_ms, end_ms) -> list[Candle]:
+    def fetch(self, symbol, interval, start_ms, end_ms, *, now_ms: int | None = None) -> list[Candle]:
         if interval != "1h":
             raise ValueError("Only 1h is supported until timeframes land")
+        validate_time_range(start_ms, end_ms, now_ms=now_ms)
         if start_ms >= end_ms:
             return []
 
@@ -125,7 +149,10 @@ class BinanceSpotKlines:
                 timestamp = candle.open_time_ms
                 if candles.setdefault(timestamp, candle) != candle:
                     raise ImportFailed(f"conflicting candle at {iso_timestamp(timestamp)}")
-            cursor = page[-1].open_time_ms + HOUR_MS
+            next_cursor = page[-1].open_time_ms + HOUR_MS
+            if next_cursor <= cursor:
+                raise ImportFailed(f"Binance pagination stalled at {iso_timestamp(cursor)}")
+            cursor = next_cursor
             if cursor >= end_ms:
                 break
         else:

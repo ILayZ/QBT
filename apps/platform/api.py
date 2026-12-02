@@ -19,9 +19,19 @@ from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
 from projects import AccountID, ProjectID, access_mode, router
-from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags, project_quotas
+from shared import (
+    ARTIFACTS,
+    BINARY,
+    DATASET_LABEL_PATTERN,
+    MAX_DATASET_BYTES,
+    build_id,
+    connect,
+    initialize,
+    option_flags,
+    project_quotas,
+)
 
-MAX_BYTES = 8 * 1024 * 1024
+MAX_BYTES = MAX_DATASET_BYTES
 OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
 TIMESTAMP_EXAMPLE = "2024-01-01T00:00:00Z"
 DATASET_FORMATS = {
@@ -32,7 +42,7 @@ DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation", "so
 DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-DatasetLabel = Annotated[str | None, Query(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")]
+DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
 
 
 def load_strategy_catalog():

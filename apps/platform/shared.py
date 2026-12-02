@@ -11,6 +11,8 @@ from migrations import apply_migrations
 
 BINARY = Path(os.environ.get("QBT_BINARY", "target/release/qbt")).resolve()
 LOCAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
+MAX_DATASET_BYTES = 8 * 1024 * 1024
+DATASET_LABEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$"
 ARTIFACTS = {
     "report.html": "text/html",
     "orders.csv": "text/csv",
