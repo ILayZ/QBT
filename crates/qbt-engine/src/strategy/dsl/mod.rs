@@ -3,6 +3,8 @@ use super::bar_rule::{BarRule, Condition};
 use super::indicators::IndicatorSpec;
 use serde::{Deserialize, Serialize};
 
+mod eval;
+pub(super) use eval::DslRuntime;
 mod validate;
 pub use validate::RuleError;
 
@@ -116,6 +118,20 @@ pub fn parse(json: &str) -> Result<RuleDocument, Vec<RuleError>> {
     })?;
     document.validate()?;
     Ok(document)
+}
+
+pub fn format_errors(errors: Vec<RuleError>) -> anyhow::Error {
+    let messages: Vec<_> = errors
+        .into_iter()
+        .map(|error| {
+            if error.path.is_empty() {
+                format!("$: {}", error.message)
+            } else {
+                error.to_string()
+            }
+        })
+        .collect();
+    anyhow::anyhow!(messages.join("\n"))
 }
 
 impl RuleDocument {
