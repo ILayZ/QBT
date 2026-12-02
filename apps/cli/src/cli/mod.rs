@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
-use qbt_engine::data::PriceSeries;
-use qbt_engine::run::{BUILTINS, RunSpec};
+use qbt_engine::data::{PriceSeries, Timeframe};
+use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy_for};
 use qbt_engine::search::{MAX_WORKERS, SearchDataset, SearchOutput, SearchSpec, run_trials};
 use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
-    DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, parse_parameter_value, strategy_catalog,
+    DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, parse_parameter_value_for, strategy_catalog,
 };
 use qbt_engine::strategy::{BarRule, Strategy};
 use qbt_report::json::DatasetMetadata;
@@ -31,7 +31,7 @@ pub struct Cli {
 pub enum Command {
     /// Run a backtest on a price series
     Run(RunArgs),
-    /// Validate and describe an hourly OHLCV dataset
+    /// Validate and describe an OHLCV dataset
     InspectDataset(InspectDatasetArgs),
     /// Replay a saved run
     Replay(ReplayArgs),
@@ -54,6 +54,9 @@ pub struct RunArgs {
     /// input CSV or Parquet file (OHLCV)
     #[argh(option)]
     pub input: PathBuf,
+    /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
+    #[argh(option, default = "Timeframe::default()")]
+    pub timeframe: Timeframe,
     /// market symbol to record in the results
     #[argh(option)]
     pub symbol: Option<String>,
@@ -69,7 +72,7 @@ pub struct RunArgs {
     /// write the resolved manifest without running the simulation (requires --save-manifest)
     #[argh(switch)]
     pub manifest_only: bool,
-    /// trailing hourly closes used by DipDCA
+    /// trailing lookback for DipDCA in hours
     #[argh(option, default = "DEFAULT_DIP_LOOKBACK")]
     pub dip_lookback: usize,
     /// percent below trailing high required by DipDCA
@@ -84,7 +87,7 @@ pub struct RunArgs {
     /// DCA amount
     #[argh(option, default = "DEFAULT_DCA_AMOUNT")]
     pub dca_amount: f64,
-    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA uses 1/24 per hour
+    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA divides this amount among the day's bars
     #[argh(option)]
     pub order_amount: Option<f64>,
     /// strategy parameter override in key=value form (repeatable)
@@ -105,7 +108,7 @@ pub struct RunArgs {
     /// portfolio summary JSON path
     #[argh(option)]
     pub summary: Option<PathBuf>,
-    /// hourly equity JSON path
+    /// per-bar equity JSON path
     #[argh(option)]
     pub equity: Option<PathBuf>,
     /// write a versioned JSON input for qbt report
@@ -125,23 +128,38 @@ pub struct RunArgs {
     pub risk_free: f64,
 }
 
-/// Print JSON metadata for a valid hourly OHLCV dataset
+/// Print JSON metadata for a valid OHLCV dataset
 #[derive(FromArgs)]
 #[argh(subcommand, name = "inspect-dataset")]
 pub struct InspectDatasetArgs {
     /// input CSV or Parquet file (OHLCV)
     #[argh(option)]
     pub input: PathBuf,
+    /// bar timeframe (auto, 1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
+    #[argh(option, default = r#""1h".to_owned()"#)]
+    pub timeframe: String,
 }
 
 impl InspectDatasetArgs {
     pub fn execute(&self) -> Result<()> {
-        let series = qbt_engine::data::PriceSeries::from_path(&self.input, "DATA".to_string())?;
+        let symbol = "DATA".to_owned();
+        let (series, timeframe) = if self.timeframe == "auto" {
+            let series = PriceSeries::from_path_unvalidated(&self.input, symbol)?;
+            let timeframe = Timeframe::detect(&series)?;
+            series.validate_with(timeframe)?;
+            (series, timeframe)
+        } else {
+            let timeframe = self.timeframe.parse()?;
+            (
+                PriceSeries::from_path_with(&self.input, symbol, timeframe)?,
+                timeframe,
+            )
+        };
         println!(
             "{}",
             serde_json::json!({
                 "schema_version": 1,
-                "timeframe": "1h",
+                "timeframe": timeframe,
                 "row_count": series.len(),
                 "start": series.bars[0].timestamp,
                 "end": series.bars[series.len() - 1].timestamp,
@@ -170,7 +188,7 @@ pub struct ReplayArgs {
     /// portfolio summary JSON path
     #[argh(option)]
     pub summary: Option<PathBuf>,
-    /// hourly equity JSON path
+    /// per-bar equity JSON path
     #[argh(option)]
     pub equity: Option<PathBuf>,
     /// write a versioned JSON input for qbt report
@@ -185,10 +203,13 @@ pub struct WalkForwardArgs {
     /// input CSV or Parquet file
     #[argh(option)]
     pub input: PathBuf,
+    /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
+    #[argh(option, default = "Timeframe::default()")]
+    pub timeframe: Timeframe,
     /// quote currency to record in the results
     #[argh(option)]
     pub quote_currency: Option<String>,
-    /// trailing hourly closes used by DipDCA
+    /// trailing lookback for DipDCA in hours
     #[argh(option, default = "DEFAULT_DIP_LOOKBACK")]
     pub dip_lookback: usize,
     /// percent below trailing high required by DipDCA
@@ -203,7 +224,7 @@ pub struct WalkForwardArgs {
     /// DCA amount
     #[argh(option, default = "DEFAULT_DCA_AMOUNT")]
     pub dca_amount: f64,
-    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA uses 1/24 per hour
+    /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA divides this amount among the day's bars
     #[argh(option)]
     pub order_amount: Option<f64>,
     /// strategy parameter override in key=value form (repeatable)
@@ -379,7 +400,7 @@ impl SimulationOptions {
                 !parameters.contains_key(&format!("__explicit_{id}")),
                 "Duplicate --param '{id}'"
             );
-            let value = parse_parameter_value(id, value)?;
+            let value = parse_parameter_value_for(id, value, self.config.timeframe)?;
             parameters.insert(format!("__explicit_{id}"), Value::Null);
             parameters.insert(id.to_owned(), value);
         }
@@ -447,16 +468,18 @@ impl SimulationOptions {
                     })
                     .map(|(id, value)| (id.clone(), value.clone()))
                     .collect();
-                qbt_engine::strategy::catalog::builtin_strategy(name, &strategy_parameters)
+                builtin_strategy_for(name, &strategy_parameters, self.config.timeframe)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(RunSpec {
+        let spec = RunSpec {
             version: RunSpec::VERSION,
             strategies,
             config: self.config,
             budget,
             include_benchmarks,
-        })
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 }
 
@@ -480,6 +503,7 @@ impl RunArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                timeframe: self.timeframe,
                 ..Default::default()
             },
             budget: BuyBudget {
@@ -494,7 +518,11 @@ impl RunArgs {
             symbol: self.symbol.clone(),
             quote_currency: self.quote_currency.clone(),
         };
-        let series = PriceSeries::from_path(&self.input, series_symbol(&dataset_metadata))?;
+        let series = PriceSeries::from_path_with(
+            &self.input,
+            series_symbol(&dataset_metadata),
+            spec.config.timeframe,
+        )?;
         distinct_paths(&[
             self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
@@ -547,8 +575,11 @@ impl ReplayArgs {
             self.report_data.as_deref(),
         ])?;
         let manifest = RunManifest::load(&self.manifest)?;
-        let series =
-            PriceSeries::from_path(&self.input, series_symbol(&manifest.dataset_metadata))?;
+        let series = PriceSeries::from_path_with(
+            &self.input,
+            series_symbol(&manifest.dataset_metadata),
+            manifest.spec.config.timeframe,
+        )?;
         manifest.verify(&series)?;
         manifest.spec.validate()?;
         if let Some(windows) = &manifest.windows {
@@ -690,6 +721,7 @@ impl WalkForwardArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                timeframe: self.timeframe,
                 ..Default::default()
             },
             budget: BuyBudget {
@@ -700,7 +732,8 @@ impl WalkForwardArgs {
             },
         }
         .resolve(&[&self.strategy], false)?;
-        let series = PriceSeries::from_path(&self.input, "DATA".to_string())?;
+        let series =
+            PriceSeries::from_path_with(&self.input, "DATA".to_owned(), spec.config.timeframe)?;
 
         let wf_config = WalkForwardConfig {
             train_months: self.train,
@@ -789,7 +822,7 @@ impl SearchReportArgs {
                 let (id, value) = raw
                     .split_once('=')
                     .with_context(|| format!("--fix expects id=value, got '{raw}'"))?;
-                let value = parse_parameter_value(id, value)?;
+                let value = parse_parameter_value_for(id, value, Timeframe::default())?;
                 Ok((id.to_owned(), value))
             })
             .collect::<Result<Vec<_>>>()?;

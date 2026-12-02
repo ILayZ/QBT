@@ -1,9 +1,114 @@
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use polars::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Timeframe {
+    #[serde(rename = "1m")]
+    M1,
+    #[serde(rename = "5m")]
+    M5,
+    #[serde(rename = "15m")]
+    M15,
+    #[serde(rename = "30m")]
+    M30,
+    #[default]
+    #[serde(rename = "1h")]
+    H1,
+    #[serde(rename = "4h")]
+    H4,
+    #[serde(rename = "1d")]
+    D1,
+}
+
+impl Timeframe {
+    const ALL: [Self; 7] = [
+        Self::M1,
+        Self::M5,
+        Self::M15,
+        Self::M30,
+        Self::H1,
+        Self::H4,
+        Self::D1,
+    ];
+    const SECONDS_PER_DAY: i64 = 86_400;
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::M1 => "1m",
+            Self::M5 => "5m",
+            Self::M15 => "15m",
+            Self::M30 => "30m",
+            Self::H1 => "1h",
+            Self::H4 => "4h",
+            Self::D1 => "1d",
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Self::M1 => 60,
+            Self::M5 => 300,
+            Self::M15 => 900,
+            Self::M30 => 1_800,
+            Self::H1 => 3_600,
+            Self::H4 => 14_400,
+            Self::D1 => Self::SECONDS_PER_DAY,
+        }
+    }
+
+    pub fn bars_per_day(self) -> u32 {
+        (Self::SECONDS_PER_DAY / self.seconds()) as u32
+    }
+
+    pub fn bars_per_year(self) -> f64 {
+        f64::from(365 * self.bars_per_day())
+    }
+
+    pub fn is_hourly(&self) -> bool {
+        *self == Self::H1
+    }
+
+    pub fn detect(series: &PriceSeries) -> Result<Self> {
+        let [first, second, ..] = series.bars.as_slice() else {
+            bail!("At least two bars are required to detect a timeframe");
+        };
+        let gap = second.timestamp - first.timestamp;
+        Self::ALL
+            .into_iter()
+            .find(|timeframe| gap == Duration::seconds(timeframe.seconds()))
+            .with_context(|| {
+                format!(
+                    "Unsupported bar gap from {} to {}",
+                    first.timestamp, second.timestamp
+                )
+            })
+    }
+}
+
+impl FromStr for Timeframe {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|timeframe| timeframe.as_str() == value)
+            .with_context(|| {
+                format!("Unsupported timeframe {value:?}. Expected 1m, 5m, 15m, 30m, 1h, 4h or 1d")
+            })
+    }
+}
+
+impl fmt::Display for Timeframe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 /// OHLCV bar data
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,7 +137,12 @@ pub struct PriceSeries {
 impl PriceSeries {
     /// Validate a single series of consecutive hourly OHLCV bars.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with(Timeframe::H1)
+    }
+
+    pub fn validate_with(&self, timeframe: Timeframe) -> Result<()> {
         ensure!(!self.is_empty(), "Price series has no bars");
+        let step = Duration::seconds(timeframe.seconds());
         for (i, pair) in self.bars.windows(2).enumerate() {
             let [previous, next] = [pair[0].timestamp, pair[1].timestamp];
             let position = i + 2;
@@ -44,10 +154,16 @@ impl PriceSeries {
                 next > previous,
                 "Bar {position}: timestamp {next} is out of order after {previous}"
             );
-            ensure!(
-                next - previous == chrono::Duration::hours(1),
-                "Bar {position}: expected consecutive hourly bars, found {previous} followed by {next}"
-            );
+            if next - previous != step {
+                let interval = if timeframe.is_hourly() {
+                    "hourly"
+                } else {
+                    timeframe.as_str()
+                };
+                bail!(
+                    "Bar {position}: expected consecutive {interval} bars, found {previous} followed by {next}"
+                );
+            }
         }
         for (i, bar) in self.bars.iter().enumerate() {
             let position = i + 1;
@@ -77,7 +193,18 @@ impl PriceSeries {
 
     /// Load and validate OHLCV data. A .parquet extension selects Parquet.
     pub fn from_path(path: &Path, symbol: String) -> Result<Self> {
-        let series = if path
+        Self::from_path_with(path, symbol, Timeframe::H1)
+    }
+
+    pub fn from_path_with(path: &Path, symbol: String, timeframe: Timeframe) -> Result<Self> {
+        let series = Self::from_path_unvalidated(path, symbol)?;
+        series.validate_with(timeframe)?;
+        Ok(series)
+    }
+
+    /// Load OHLCV data before its bar spacing is known.
+    pub fn from_path_unvalidated(path: &Path, symbol: String) -> Result<Self> {
+        if path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
@@ -85,9 +212,7 @@ impl PriceSeries {
             Self::from_parquet(path, symbol)
         } else {
             Self::from_csv(path, symbol)
-        }?;
-        series.validate()?;
-        Ok(series)
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -343,6 +468,85 @@ impl Default for MarketData {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn series_with_timestamps(timestamps: &[i64]) -> PriceSeries {
+        PriceSeries {
+            symbol: "TEST".into(),
+            bars: timestamps
+                .iter()
+                .map(|&timestamp| Bar {
+                    timestamp: Utc.timestamp_opt(timestamp, 0).unwrap(),
+                    open: 100.0,
+                    high: 100.0,
+                    low: 100.0,
+                    close: 100.0,
+                    volume: 1.0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn timeframe_strings_and_bar_counts() -> Result<()> {
+        for (timeframe, name, seconds, bars_per_day, bars_per_year) in [
+            (Timeframe::M1, "1m", 60, 1_440, 525_600.0),
+            (Timeframe::M5, "5m", 300, 288, 105_120.0),
+            (Timeframe::M15, "15m", 900, 96, 35_040.0),
+            (Timeframe::M30, "30m", 1_800, 48, 17_520.0),
+            (Timeframe::H1, "1h", 3_600, 24, 8_760.0),
+            (Timeframe::H4, "4h", 14_400, 6, 2_190.0),
+            (Timeframe::D1, "1d", 86_400, 1, 365.0),
+        ] {
+            assert_eq!(name.parse::<Timeframe>()?, timeframe);
+            assert_eq!(timeframe.to_string(), name);
+            let json = serde_json::to_string(&timeframe)?;
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<Timeframe>(&json)?, timeframe);
+            assert_eq!(timeframe.seconds(), seconds);
+            assert_eq!(timeframe.bars_per_day(), bars_per_day);
+            assert_eq!(timeframe.bars_per_year(), bars_per_year);
+        }
+        assert!("auto".parse::<Timeframe>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn timeframe_detection_uses_the_first_gap() -> Result<()> {
+        assert_eq!(
+            Timeframe::detect(&series_with_timestamps(&[0, 900, 3600]))?,
+            Timeframe::M15
+        );
+        assert_eq!(
+            Timeframe::detect(&series_with_timestamps(&[0, 86_400]))?,
+            Timeframe::D1
+        );
+        assert!(Timeframe::detect(&series_with_timestamps(&[0])).is_err());
+        assert!(Timeframe::detect(&series_with_timestamps(&[0, 420])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_spacing_at_the_selected_timeframe() -> Result<()> {
+        let quarter_hourly = series_with_timestamps(&[0, 900, 1800]);
+        quarter_hourly.validate_with(Timeframe::M15)?;
+        assert_eq!(
+            quarter_hourly
+                .validate_with(Timeframe::H1)
+                .unwrap_err()
+                .to_string(),
+            "Bar 2: expected consecutive hourly bars, found 1970-01-01 00:00:00 UTC followed by 1970-01-01 00:15:00 UTC"
+        );
+
+        let daily = series_with_timestamps(&[0, 86_400, 3 * 86_400]);
+        assert!(
+            daily
+                .validate_with(Timeframe::D1)
+                .unwrap_err()
+                .to_string()
+                .contains("Bar 3: expected consecutive 1d bars")
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_bar_calculations() {
