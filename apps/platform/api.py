@@ -388,7 +388,10 @@ def freeze_run(dataset, options):
         saved = manifest.read_text()
         if windows:
             saved = json.dumps({**json.loads(saved), "windows": windows})
-        metadata = dataset_metadata({field: dataset[field] for field in DATASET_COLUMNS})
+        metadata = dataset_metadata({
+            field: dataset.get(field) if field == "source" else dataset[field]
+            for field in DATASET_COLUMNS
+        })
         return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
 
 
