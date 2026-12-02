@@ -1,0 +1,36 @@
+# QBT local MCP server
+
+Start the [QBT API and worker](../platform/README.md), then install the MCP server dependencies from the repository root.
+
+```bash
+python -m pip install -r apps/mcp/requirements.txt
+```
+
+The MCP client launches the server over stdio. Configure a client that accepts `mcpServers` with the following entry.
+
+```json
+{
+  "mcpServers": {
+    "qbt": {
+      "command": "python",
+      "args": ["apps/mcp/qbt_mcp.py"],
+      "env": {"QBT_URL": "http://127.0.0.1:8765"}
+    }
+  }
+}
+```
+
+Use the full path to `qbt_mcp.py` if the client starts in a different directory. Set `command` to the Python executable where you installed the dependencies.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `QBT_URL` | API base URL. Defaults to `http://127.0.0.1:8765`. |
+| `QBT_ACCOUNT_ID` | Account UUID for shared-mode HTTP Basic authentication. |
+| `QBT_TOKEN` | Token for that account. Supply it with `QBT_ACCOUNT_ID` in shared mode. |
+| `QBT_PROJECT` | Project UUID. Required in shared mode. Unset it for the default local project. |
+
+Upload dataset files through the platform UI or API. In the MCP client, call `list_datasets` and `get_dataset` to select an input and `list_strategies` to see the running build’s strategy catalog. Use `validate_run` to check a request and `submit_backtest` to enqueue it. Both accept the API’s `options` object and optional walk-forward `windows`. Keep the `idempotency_key` returned by `submit_backtest` to retry the same submission safely.
+
+Poll `get_run` with the run ID or use `cancel_run` while it is queued or running. After success, `read_artifact` reads `summary.json`, `orders.csv`, `equity.json`, or `manifest.json` when present. Files larger than 1 MiB return the first 1 MiB of text followed by a line containing `{"truncated": true}`. Open `report.html` using the URL returned in `get_run`’s artifact map. Shared-mode artifact URLs require the account credentials.
+
+HTTP failures return an `error` object containing the HTTP `status` and API `detail`. A `null` status indicates a connection failure or an unusable artifact URL. The MCP server sends requests to the configured API, which enforces project access and quotas and uses its worker to execute runs.

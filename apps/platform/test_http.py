@@ -53,6 +53,27 @@ def run(dataset, expected, options, **settings):
     return status
 
 
+def verify_run_validation(dataset, options):
+    with connect() as db:
+        before = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+
+    path = "/v1/runs/validate"
+    payload = {"dataset": dataset, "options": options}
+    validation = json.loads(request(path, json.dumps(payload).encode(), expected_status=200))
+    assert validation["valid"] is True
+    assert validation["resolved_spec"]["dataset"]["id"] == dataset
+
+    invalid_fee = {**payload, "options": {"fee": 2}}
+    request(path, json.dumps(invalid_fee).encode(), expected_status=422)
+    unknown_dataset = {**payload, "dataset": "0" * 64}
+    request(path, json.dumps(unknown_dataset).encode(), expected_status=404)
+
+    with connect() as db:
+        after = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+    assert after == before
+    return validation["resolved_spec"]
+
+
 def verify_idempotency():
     source = Path("data/sample_btc_1h.csv").read_bytes()
     dataset = json.loads(request("/v1/datasets", source, "text/csv"))["id"]
@@ -339,7 +360,9 @@ if __name__ == "__main__":
     assert upload(content, query="?symbol=ETH", expected=409)["detail"].startswith("Conflicting metadata")
     assert json.loads(request(f"/v1/datasets/{sample['id']}")) == sample
     assert json.loads(request("/v1/datasets"))["datasets"].count(sample) == 1
+    snapshot = verify_run_validation(sample["id"], options)
     status = run(sample["id"], "succeeded", options)
+    assert status["resolved_spec"] == snapshot
     assert status["symbol"] == "BTC" and status["quote_currency"] == "USD"
     files = status["artifacts"]
     assert request(files["orders.csv"]) == Path(".e2e/min.csv").read_bytes()
