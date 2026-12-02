@@ -22,6 +22,7 @@ use self::catalog::{
 };
 #[cfg(test)]
 use crate::data::PriceSeries;
+use crate::data::Timeframe;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -178,7 +179,18 @@ impl Strategy {
     }
 
     pub fn runtime(&self) -> Box<dyn StrategyRuntime> {
-        runtime::for_strategy(self)
+        runtime::for_hourly_strategy(self)
+    }
+
+    pub(crate) fn runtime_for(
+        &self,
+        timeframe: Timeframe,
+    ) -> anyhow::Result<Box<dyn StrategyRuntime>> {
+        runtime::for_strategy(self, timeframe)
+    }
+
+    pub(crate) fn validate_timeframe(&self, timeframe: Timeframe) -> anyhow::Result<()> {
+        runtime::hour_based_bars(self, timeframe).map(|_| ())
     }
 
     pub fn position_policy(&self) -> PositionPolicy {
@@ -198,6 +210,10 @@ impl Strategy {
     }
 
     pub fn validate_runtime(&self) -> anyhow::Result<()> {
+        self.validate_runtime_for(Timeframe::H1)
+    }
+
+    pub(crate) fn validate_runtime_for(&self, timeframe: Timeframe) -> anyhow::Result<()> {
         if let Strategy::DipDCA {
             daily_allocation,
             lookback_hours,
@@ -209,7 +225,9 @@ impl Strategy {
                 "Daily allocation must be finite and positive"
             );
             anyhow::ensure!(
-                *lookback_hours >= 2 && *drop_fraction > 0.0 && *drop_fraction < 1.0,
+                (!timeframe.is_hourly() || *lookback_hours >= 2)
+                    && *drop_fraction > 0.0
+                    && *drop_fraction < 1.0,
                 "DipDCA requires at least two closes and a drop between 0 and 100 percent"
             );
         }
@@ -226,7 +244,7 @@ impl Strategy {
             );
             anyhow::ensure!(
                 *vol_lookback >= 1,
-                "VolAdjustedDCA volatility lookback must be at least one hour"
+                "VolAdjustedDCA volatility lookback must be at least one bar"
             );
             anyhow::ensure!(
                 vol_multiplier_max.is_finite() && *vol_multiplier_max >= 0.0,

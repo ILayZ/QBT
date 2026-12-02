@@ -3,7 +3,8 @@ use super::catalog::DEFAULT_ENTRY_AMOUNT;
 use super::indicators::streaming::RollingMax;
 use super::indicators::{Indicator, IndicatorSpec};
 use super::{BarRule, Regime, SELL_ALL, Signal, Strategy};
-use crate::data::Bar;
+use crate::data::{Bar, Timeframe};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy)]
@@ -33,18 +34,18 @@ pub trait StrategyRuntime {
 }
 
 struct DcaRuntime {
-    interval_hours: usize,
+    interval_bars: usize,
     amount: f64,
     schedule_offset: usize,
 }
 
 impl StrategyRuntime for DcaRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
-        if self.interval_hours != 0
+        if self.interval_bars != 0
             && context
                 .index
                 .saturating_sub(self.schedule_offset)
-                .is_multiple_of(self.interval_hours)
+                .is_multiple_of(self.interval_bars)
         {
             Signal::Buy {
                 amount: self.amount,
@@ -205,22 +206,58 @@ impl StrategyRuntime for BuyOnceRuntime {
     }
 }
 
-pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
+fn hour_based_setting(strategy: &Strategy) -> Option<(&'static str, usize, usize)> {
     match strategy {
-        Strategy::DCA {
-            interval_hours,
-            amount,
-        } => Box::new(DcaRuntime {
-            interval_hours: *interval_hours as usize,
+        Strategy::DCA { interval_hours, .. } => Some(("DCA interval", *interval_hours as usize, 1)),
+        Strategy::DipDCA { lookback_hours, .. } => Some(("DipDCA lookback", *lookback_hours, 2)),
+        _ => None,
+    }
+}
+
+pub(super) fn hour_based_bars(strategy: &Strategy, timeframe: Timeframe) -> Result<usize> {
+    let Some((setting, hours, minimum)) = hour_based_setting(strategy) else {
+        return Ok(0);
+    };
+    let seconds = (hours as u128) * 3_600;
+    let bar_seconds = timeframe.seconds() as u128;
+    ensure!(
+        seconds.is_multiple_of(bar_seconds) && seconds >= bar_seconds,
+        "{setting} of {hours} h is not a whole number of {timeframe} bars"
+    );
+    let bars = usize::try_from(seconds / bar_seconds).with_context(|| {
+        format!("{setting} of {hours} h exceeds the supported number of {timeframe} bars")
+    })?;
+    ensure!(
+        bars >= minimum,
+        "{setting} of {hours} h must span at least {minimum} {timeframe} bars"
+    );
+    Ok(bars)
+}
+
+pub(super) fn for_strategy(
+    strategy: &Strategy,
+    timeframe: Timeframe,
+) -> Result<Box<dyn StrategyRuntime>> {
+    Ok(build_runtime(
+        strategy,
+        hour_based_bars(strategy, timeframe)?,
+    ))
+}
+
+pub(super) fn for_hourly_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
+    let hours = hour_based_setting(strategy).map_or(0, |(_, hours, _)| hours);
+    build_runtime(strategy, hours)
+}
+
+fn build_runtime(strategy: &Strategy, hour_based_bars: usize) -> Box<dyn StrategyRuntime> {
+    match strategy {
+        Strategy::DCA { amount, .. } => Box::new(DcaRuntime {
+            interval_bars: hour_based_bars,
             amount: *amount,
             schedule_offset: 0,
         }),
-        Strategy::DipDCA {
-            lookback_hours,
-            drop_fraction,
-            ..
-        } => Box::new(DipDcaRuntime {
-            peak: RollingMax::new(*lookback_hours),
+        Strategy::DipDCA { drop_fraction, .. } => Box::new(DipDcaRuntime {
+            peak: RollingMax::new(hour_based_bars),
             drop_fraction: *drop_fraction,
         }),
         Strategy::MomentumSMA {

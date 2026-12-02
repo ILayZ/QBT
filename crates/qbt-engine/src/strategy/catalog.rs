@@ -1,4 +1,5 @@
 use super::{Regime, Strategy};
+use crate::data::Timeframe;
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -501,7 +502,7 @@ pub fn strategy_catalog() -> Value {
     })
 }
 
-fn validate_value(parameter: &TunableParameter, value: &Value) -> Result<()> {
+fn validate_value(parameter: &TunableParameter, value: &Value, timeframe: Timeframe) -> Result<()> {
     if value.is_null() && matches!(parameter.default, Setting::Null) {
         return Ok(());
     }
@@ -543,7 +544,12 @@ fn validate_value(parameter: &TunableParameter, value: &Value) -> Result<()> {
             parameter.id
         ),
     };
-    if let Some(minimum) = parameter.minimum {
+    let minimum = if parameter.id == DIP_LOOKBACK && timeframe.seconds() < Timeframe::H1.seconds() {
+        Some(1.0)
+    } else {
+        parameter.minimum
+    };
+    if let Some(minimum) = minimum {
         ensure!(
             number >= minimum,
             "Parameter '{}' must be at least {minimum}",
@@ -575,6 +581,10 @@ fn validate_value(parameter: &TunableParameter, value: &Value) -> Result<()> {
 }
 
 pub fn parse_parameter_value(id: &str, raw: &str) -> Result<Value> {
+    parse_parameter_value_for(id, raw, Timeframe::H1)
+}
+
+pub fn parse_parameter_value_for(id: &str, raw: &str, timeframe: Timeframe) -> Result<Value> {
     let parameter = STRATEGIES
         .iter()
         .flat_map(|definition| definition.tunable_parameters)
@@ -595,11 +605,19 @@ pub fn parse_parameter_value(id: &str, raw: &str) -> Result<Value> {
         "enum" => json!(raw),
         _ => bail!("Unsupported type '{}' for parameter '{id}'", parameter.kind),
     };
-    validate_value(parameter, &value)?;
+    validate_value(parameter, &value, timeframe)?;
     Ok(value)
 }
 
 pub fn builtin_strategy(name: &str, parameters: &HashMap<String, Value>) -> Result<Strategy> {
+    builtin_strategy_for(name, parameters, Timeframe::H1)
+}
+
+pub fn builtin_strategy_for(
+    name: &str,
+    parameters: &HashMap<String, Value>,
+    timeframe: Timeframe,
+) -> Result<Strategy> {
     let definition = STRATEGIES
         .iter()
         .find(|definition| {
@@ -621,7 +639,7 @@ pub fn builtin_strategy(name: &str, parameters: &HashMap<String, Value>) -> Resu
                     definition.id
                 )
             })?;
-        validate_value(parameter, value)?;
+        validate_value(parameter, value, timeframe)?;
     }
     let values = definition
         .tunable_parameters
@@ -676,7 +694,7 @@ pub fn builtin_strategy(name: &str, parameters: &HashMap<String, Value>) -> Resu
         },
         VOL_ADJUSTED_DCA_ID => Strategy::VolAdjustedDCA {
             base_amount: match order_amount {
-                Some(amount) => amount / 24.0,
+                Some(amount) => amount / f64::from(timeframe.bars_per_day()),
                 None => number(DCA_AMOUNT)?,
             },
             vol_lookback: integer("vol_lookback")?,
@@ -753,6 +771,36 @@ mod tests {
         assert!(
             builtin_strategy("DCA", &HashMap::from([("lookback".to_owned(), json!(30))])).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_hour_based_settings_for_the_selected_timeframe() -> Result<()> {
+        let parameters = HashMap::from([(ORDER_AMOUNT.to_owned(), json!(96.0))]);
+        assert!(matches!(
+            builtin_strategy(VOL_ADJUSTED_DCA_ID, &parameters)?,
+            Strategy::VolAdjustedDCA {
+                base_amount: 4.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            builtin_strategy_for(VOL_ADJUSTED_DCA_ID, &parameters, Timeframe::M15)?,
+            Strategy::VolAdjustedDCA {
+                base_amount: 1.0,
+                ..
+            }
+        ));
+
+        let lookback = parse_parameter_value_for(DIP_LOOKBACK, "1", Timeframe::M15)?;
+        let parameters = HashMap::from([(DIP_LOOKBACK.to_owned(), lookback)]);
+        assert!(matches!(
+            builtin_strategy_for(DIP_DCA_ID, &parameters, Timeframe::M15)?,
+            Strategy::DipDCA {
+                lookback_hours: 1,
+                ..
+            }
+        ));
         Ok(())
     }
 }
