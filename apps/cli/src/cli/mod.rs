@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use argh::FromArgs;
-use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, WalkForwardConfig};
+use qbt_engine::backtest::{
+    BacktestConfig, Backtester, BuyBudget, ExecutionPolicy, WalkForwardConfig,
+};
 use qbt_engine::data::{PriceSeries, Timeframe};
 use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy_for};
 use qbt_engine::search::{MAX_WORKERS, SearchDataset, SearchOutput, SearchSpec, run_trials};
@@ -123,6 +125,13 @@ pub struct RunArgs {
     /// slippage
     #[argh(option, default = "BacktestConfig::default().slippage")]
     pub slippage: f64,
+    /// execution model as JSON
+    #[argh(
+        option,
+        from_str_fn(parse_execution),
+        default = "ExecutionPolicy::default()"
+    )]
+    pub execution: ExecutionPolicy,
     /// risk-free rate (annual)
     #[argh(option, default = "BacktestConfig::default().risk_free_rate")]
     pub risk_free: f64,
@@ -248,6 +257,13 @@ pub struct WalkForwardArgs {
     /// slippage
     #[argh(option, default = "BacktestConfig::default().slippage")]
     pub slippage: f64,
+    /// execution model as JSON
+    #[argh(
+        option,
+        from_str_fn(parse_execution),
+        default = "ExecutionPolicy::default()"
+    )]
+    pub execution: ExecutionPolicy,
     /// risk-free rate (annual)
     #[argh(option, default = "BacktestConfig::default().risk_free_rate")]
     pub risk_free: f64,
@@ -338,6 +354,13 @@ pub struct StrategiesArgs {
     /// print the machine-readable strategy catalog
     #[argh(switch)]
     pub json: bool,
+}
+
+fn parse_execution(raw: &str) -> Result<ExecutionPolicy, String> {
+    let policy: ExecutionPolicy =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid execution JSON: {e}"))?;
+    policy.validate().map_err(|e| e.to_string())?;
+    Ok(policy)
 }
 
 struct SimulationOptions {
@@ -510,8 +533,8 @@ impl RunArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                execution: self.execution.clone(),
                 timeframe: self.timeframe,
-                ..Default::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -728,8 +751,8 @@ impl WalkForwardArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                execution: self.execution.clone(),
                 timeframe: self.timeframe,
-                ..Default::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,

@@ -154,6 +154,7 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 | `--capital` | `10000` | Initial capital |
 | `--fee` | `0.001` | Trading fee (fraction) |
 | `--slippage` | `0.0005` | Slippage (fraction) |
+| `--execution` | `{"model":"next_open"}` | Execution policy JSON for `run` and `walk-forward` |
 | `--risk-free` | `0.03` | Annual risk-free rate |
 
 The timeframe sets the number of bars in a 365-day year for annualized metrics. Replay uses the timeframe recorded in the manifest and defaults to `1h` when the field is omitted. QBT converts `--dca-interval` and `--dip-lookback` from hours to bars by dividing their duration by the bar duration. The result must be a whole number of bars, with at least one bar for DCA and at least two for DipDCA. For example, on `4h` data a 24-hour DCA interval is six bars, and a one-hour interval is invalid. MomentumSMA, RegimeSwitch and VolAdjustedDCA indicator lookbacks are already measured in bars.
@@ -187,6 +188,29 @@ bar closes, and skipped buy counts. The cash benchmark earns zero interest.
 Buy and hold invests the initial balance at the first executable open, with the
 same fee, slippage and order minimum; the daily allocation limit applies only
 to the five strategies.
+
+### Volume-capped execution
+
+To fill up to half of the previous closed bar’s volume at each open, use
+
+```bash
+qbt run --strategy @examples/close-above-open.json --input data/thin-volume-hourly.csv \
+  --fee 0 --slippage 0 --ledger orders.csv --save-manifest thin.json \
+  --execution '{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}}'
+```
+
+The example buys 2 units at 01:00 UTC and 1 unit at 02:00. At 03:00 the
+previous bar has zero volume and the remainder expires. Each fill counts as an
+executed order. Buys consume cash, daily allowance and any DipDCA reserve in
+proportion to the fill. Participation must be greater than zero and at most one.
+
+Use `{"policy":"cancel"}` to expire the remainder immediately, or carry it for
+1 to 1,000 additional opens. A carried buy retains its unfilled notional and a
+carried sell retains its unfilled quantity. The carried order has first use of
+the open’s volume. A new same-side signal is ignored. An opposite-side signal
+cancels any still-pending remainder and can trade using the unused volume.
+The ledger keeps the original signal time for each order. Saved manifests
+include the selected volume policy and version.
 
 ### Performance ratios
 

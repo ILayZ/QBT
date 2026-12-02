@@ -5,8 +5,8 @@ use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
 use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{BarContext, PortfolioView, PositionPolicy, Strategy, StrategyRuntime};
 use anyhow::Result;
-pub use execution::ExecutionPolicy;
 use execution::OpenContext;
+pub use execution::{ExecutionPolicy, Remainder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::{info, instrument};
@@ -87,11 +87,12 @@ impl Portfolio {
         fee_rate: f64,
         exit_time: chrono::DateTime<chrono::Utc>,
         trades: &mut Vec<Trade>,
+        lot_epsilon: f64,
     ) -> f64 {
         let mut remaining_to_sell = quantity;
         let mut remaining_lots = Vec::new();
         for lot in self.lots.drain(..) {
-            if remaining_to_sell <= 1e-9 {
+            if remaining_to_sell <= lot_epsilon {
                 remaining_lots.push(lot);
                 continue;
             }
@@ -110,7 +111,7 @@ impl Portfolio {
 
             remaining_to_sell -= take;
             let lot_remain = lot.quantity - take;
-            if lot_remain > 1e-9 {
+            if lot_remain > lot_epsilon {
                 remaining_lots.push(Lot {
                     quantity: lot_remain,
                     cost_per_unit: lot.cost_per_unit,
@@ -158,7 +159,7 @@ pub struct BacktestResult {
     pub win_rate: Option<f64>, // fraction of profitable closed trades
     pub profit_factor: Option<ProfitFactor>,
     pub num_trades: usize,
-    /// Filled buy and sell orders. Older serialized results may not record this count.
+    /// Full and partial buy and sell fills. Older serialized results may not record this count.
     #[serde(default)]
     pub executed_orders: Option<usize>,
     pub equity_curve: Vec<f64>,
@@ -336,6 +337,7 @@ impl Backtester {
         if !(0.0..1.0).contains(&self.config.slippage) {
             anyhow::bail!("Slippage must be in [0, 1)");
         }
+        self.config.execution.validate()?;
         let timeframe = self.config.timeframe;
         series.validate_with(timeframe)?;
         anyhow::ensure!(
@@ -370,7 +372,7 @@ impl Backtester {
         let mut trades = Vec::new();
         let mut executed_orders = 0;
         let mut record = |order: OrderEvent| {
-            executed_orders += usize::from(order.status == "filled");
+            executed_orders += usize::from(matches!(order.status, "filled" | "partial"));
             record(order)
         };
 
