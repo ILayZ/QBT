@@ -83,6 +83,24 @@ fn grid_trials_match_qbt_run_summary_metrics() -> Result<()> {
     let search: Value = serde_json::from_slice(&fs::read(dir.0.join("search.json"))?)?;
     let trials = search["trials"].as_array().unwrap();
     assert_eq!(trials.len(), 4);
+    let report = dir.qbt(&[
+        "search-report",
+        "--input",
+        "search.json",
+        "--output",
+        "heatmap.html",
+    ])?;
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let html = fs::read_to_string(dir.0.join("heatmap.html"))?;
+    assert_eq!(html.matches("data-trial-id=").count(), 4);
+    assert!(html.contains(&format!(
+        "<tr id=\"trial-{}\" class=\"best\">",
+        search["best"]
+    )));
     for trial in trials {
         let summary_path = format!("summary-{}.json", trial["id"].as_u64().unwrap());
         let report_path = format!("report-{}.html", trial["id"].as_u64().unwrap());

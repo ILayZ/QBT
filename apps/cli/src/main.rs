@@ -20,6 +20,7 @@ fn main() -> Result<()> {
         Command::Run(args) => args.execute(),
         Command::WalkForward(args) => args.execute(),
         Command::Search(args) => args.execute(),
+        Command::SearchReport(args) => args.execute(),
         Command::Report(args) => args.execute(),
         Command::Strategies(args) => args.execute(),
     }
