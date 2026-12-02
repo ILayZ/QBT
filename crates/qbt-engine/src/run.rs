@@ -6,7 +6,7 @@ use crate::strategy::{Strategy, dsl};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub use crate::strategy::catalog::{BUILTINS, builtin_strategy};
+pub use crate::strategy::catalog::{BUILTINS, builtin_strategy, builtin_strategy_for};
 
 /// The unit of work completed by the engine, independent of report publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,6 +58,7 @@ impl RunSpec {
                     "Unsupported Custom strategy {name:?}. Use a built-in strategy listed by `qbt strategies`."
                 );
             }
+            strategy.validate_timeframe(self.config.timeframe)?;
         }
         Ok(())
     }

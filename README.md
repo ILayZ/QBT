@@ -129,12 +129,12 @@ timestamp,open,high,low,close,volume
 2024-01-01T00:00:00Z,42000.00,42014.52,41968.55,41977.89,1280.79
 ```
 
-- `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive hourly bars in ascending order.
+- `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive bars in ascending order at the selected timeframe.
 - A signal uses the current close and fills at the following open when funds and position allow. Equity is valued at each close. The final close signal expires.
 - Prices must be finite and positive. The low and high must contain both the open and the close. Volume must be finite and nonnegative.
 - Parquet uses the same column names with a datetime `timestamp` column.
 
-The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON.
+The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
 ## Commands
 
@@ -143,6 +143,7 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--input` | *(required)* | Input CSV/Parquet (OHLCV) |
+| `--timeframe` | `1h` | Input bar interval (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, or `1d`) |
 | `--symbol` | *(optional)* | Market symbol for the summary and manifest |
 | `--quote-currency` | *(optional)* | Quote currency for the summary and manifest |
 | `--output` | `report.html` | Output HTML report path |
@@ -154,6 +155,8 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 | `--fee` | `0.001` | Trading fee (fraction) |
 | `--slippage` | `0.0005` | Slippage (fraction) |
 | `--risk-free` | `0.03` | Annual risk-free rate |
+
+The timeframe sets the number of bars in a 365-day year for annualized metrics. Replay uses the timeframe recorded in the manifest and defaults to `1h` when the field is omitted. QBT converts `--dca-interval` and `--dip-lookback` from hours to bars by dividing their duration by the bar duration. The result must be a whole number of bars, with at least one bar for DCA and at least two for DipDCA. For example, on `4h` data a 24-hour DCA interval is six bars, and a one-hour interval is invalid. MomentumSMA, RegimeSwitch and VolAdjustedDCA indicator lookbacks are already measured in bars.
 
 Compare all five strategies on independent accounts funded once at the start:
 
@@ -167,8 +170,8 @@ Use `--limit-includes-fees` to count buy fees toward the cap. Sales do not reple
 the daily allowance. A buy that exceeds the remaining allowance is reduced, while a
 buy with insufficient cash is skipped. No cash is deposited during the simulation.
 
-`--order-amount` sizes each DCA or directional entry. VolAdjustedDCA intentionally
-evaluates every hourly bar with one twenty-fourth of the daily allocation as its base:
+`--order-amount` sizes each DCA or directional entry. VolAdjustedDCA divides this amount
+by the number of bars per day to get its base amount:
 `amount = base * (1 + min(vol * vol_scale, vol_multiplier_max))`. `vol_scale` defaults
 to 10, must be finite and non-negative, and can be set with `--param vol_scale=5`
 (the resolved value is recorded in manifests and `qbt strategies --json`). Without
@@ -178,7 +181,7 @@ filled quantity, fee and remaining cash.
 
 Add `--min-notional 1` to skip buys and sells below $1 after applying the buy
 budget and before fees. Skips are recorded as `below_min_notional` and consume
-no cash or daily allowance. With `--strategy all`, the report plots hourly closing
+no cash or daily allowance. With `--strategy all`, the report plots per-bar closing
 equity and compares final value against DCA, drawdown, mean invested share across
 bar closes, and skipped buy counts. The cash benchmark earns zero interest.
 Buy and hold invests the initial balance at the first executable open, with the
@@ -232,14 +235,15 @@ a close at least the configured percentage below its highest close signals a buy
 at the next open. While the condition persists, each qualifying close can trigger
 a purchase. The reserve covers entry fees; only fills consume it. By default a
 fill may spend several days of accumulated cash. Add `--daily-limit 10` to cap
-execution separately. The report includes unspent reserve and the longest run
-of hourly execution bars with a funded reserve and no purchase.
+execution separately. The report includes unspent reserve and the longest time
+with a funded reserve and no purchase, rounded down to whole hours.
 
 ### `walk-forward`
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--input` | *(required)* | Input CSV/Parquet |
+| `--timeframe` | `1h` | Input bar interval, with the same choices as `run` |
 | `--strategy` | `MomentumSMA` | Fixed strategy to evaluate |
 | `--quote-currency` | optional | Quote currency for monetary values in the report |
 | `--train` | `12` | History offset (30-day months) |
@@ -260,7 +264,7 @@ qbt walk-forward --input data/sample_btc_1h.csv --strategy DCA --capital 1800 \
 
 Each window starts with fresh capital and budget. Strategy indicators are warmed by observing the preceding train window's bars, but orders, account state and reported metrics cover only the test window. Signals from train bars, including the final train bar, cannot execute. DCA intervals remain relative to the start of the test window. In this example, each test starts with 1,800 in cash and a 10-unit buy cap per UTC execution day. `walk-forward` also accepts `--dca-interval`, `--dca-amount`, `--dip-lookback`, `--dip-percent`, `--fee`, `--slippage`, `--risk-free`, `--min-notional`, and `--limit-includes-fees` with the same meanings and defaults as `run`. Use `--summary` to record the resolved strategy, capital, fees, slippage, and budget under `spec`.
 
-One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
+One walk-forward month is 30 days of consecutive bars at the selected timeframe (720 bars at `1h`, or 30 bars at `1d`). The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
 `walk-forward` evaluates fixed parameters on rolling test windows. Train-window bars warm indicator and lookback state, but nothing is fitted on them and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
 
@@ -276,7 +280,7 @@ qbt report --input results.qbt.json --output second.html
 ```
 
 Use `--strategy all` in the first command to save a comparison report with
-its hourly equity chart and both benchmarks. A full-run `qbt replay` also
+its equity chart and both benchmarks. A full-run `qbt replay` also
 accepts `--report-data`. The versioned report-data file contains the displayed
 portfolio metrics and the equity series used by the comparison chart. It is
 self-contained. Portfolio summaries, equity exports,
