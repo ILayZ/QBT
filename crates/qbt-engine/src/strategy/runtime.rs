@@ -300,6 +300,7 @@ fn build_runtime(strategy: &Strategy, hour_based_bars: usize) -> Box<dyn Strateg
             condition: *buy_when,
             amount: *amount,
         }),
+        Strategy::Rule(document) => Box::new(super::dsl::DslRuntime::new(document)),
         Strategy::Custom { .. } => Box::new(HoldRuntime),
     }
 }
@@ -390,6 +391,12 @@ mod tests {
 
     #[test]
     fn runtimes_only_decide_from_closed_bar_prefixes() {
+        let rule = BarRule {
+            name: "PrefixRule".into(),
+            revision: 1,
+            buy_when: Condition::CloseAboveOpen,
+            amount: 10.0,
+        };
         let strategies = [
             Strategy::DCA {
                 interval_hours: 3,
@@ -417,12 +424,8 @@ mod tests {
                 buy_regime: Regime::Bull,
                 sell_regime: Regime::Bear,
             },
-            Strategy::BarRuleV1(BarRule {
-                name: "PrefixRule".into(),
-                revision: 1,
-                buy_when: Condition::CloseAboveOpen,
-                amount: 10.0,
-            }),
+            Strategy::Rule((&rule).into()),
+            Strategy::BarRuleV1(rule),
         ];
         let original = bars(&[100.0, 101.0, 99.0, 102.0, 98.0, 103.0]);
         for strategy in &strategies {

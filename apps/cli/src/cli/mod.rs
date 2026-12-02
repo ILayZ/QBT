@@ -10,7 +10,7 @@ use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
     DEFAULT_DIP_PERCENT, DEFAULT_STRATEGY, STRATEGIES, parse_parameter_value_for, strategy_catalog,
 };
-use qbt_engine::strategy::{BarRule, Strategy};
+use qbt_engine::strategy::{BarRule, Strategy, dsl};
 use qbt_report::json::DatasetMetadata;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -462,10 +462,17 @@ impl SimulationOptions {
                         self.budget.entry_amount.is_none(),
                         "Set amount in the rule definition"
                     );
-                    let file =
-                        std::fs::File::open(path).with_context(|| format!("Open rule {path}"))?;
+                    let json = std::fs::read_to_string(path)
+                        .with_context(|| format!("Open rule {path}"))?;
+                    let value: Value =
+                        serde_json::from_str(&json).context("Invalid bar rule JSON")?;
+                    if value.get("schema").is_some() {
+                        return Ok(Strategy::Rule(
+                            dsl::parse(&json).map_err(dsl::format_errors)?,
+                        ));
+                    }
                     let rule: BarRule =
-                        serde_json::from_reader(file).context("Invalid bar rule JSON")?;
+                        serde_json::from_str(&json).context("Invalid bar rule JSON")?;
                     rule.validate()?;
                     return Ok(Strategy::BarRuleV1(rule));
                 }

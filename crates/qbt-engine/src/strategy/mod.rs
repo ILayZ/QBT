@@ -63,6 +63,8 @@ pub enum Strategy {
     },
     /// Version-one hourly bar comparison and fixed buy notional.
     BarRuleV1(BarRule),
+    /// An executable versioned rule document.
+    Rule(dsl::RuleDocument),
     /// Legacy unsupported custom strategy
     Custom {
         name: String,
@@ -119,6 +121,7 @@ impl Strategy {
             Strategy::VolAdjustedDCA { .. } => VOL_ADJUSTED_DCA_ID,
             Strategy::RegimeSwitch { .. } => REGIME_SWITCH_ID,
             Strategy::BarRuleV1(rule) => &rule.name,
+            Strategy::Rule(document) => &document.name,
             Strategy::Custom { name, .. } => name.as_str(),
         }
     }
@@ -171,6 +174,21 @@ impl Strategy {
                 .iter()
                 .map(|bar| rule.signal(bar.open, bar.close))
                 .collect(),
+            Strategy::Rule(_) => {
+                let mut runtime = self.runtime();
+                (0..series.len())
+                    .map(|index| {
+                        runtime.on_bar(&BarContext {
+                            bars: &series.bars[..=index],
+                            index,
+                            portfolio: PortfolioView {
+                                cash: 0.0,
+                                position_quantity: 0.0,
+                            },
+                        })
+                    })
+                    .collect()
+            }
             Strategy::Custom { .. } => {
                 // Placeholder for custom strategies
                 vec![Signal::Hold; series.len()]
@@ -196,6 +214,7 @@ impl Strategy {
     pub fn position_policy(&self) -> PositionPolicy {
         match self {
             Strategy::MomentumSMA { .. } | Strategy::RegimeSwitch { .. } => PositionPolicy::Single,
+            Strategy::Rule(document) => document.position,
             _ => PositionPolicy::Accumulate,
         }
     }
