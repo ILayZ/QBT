@@ -89,7 +89,7 @@ def test_versions():
         raises(UnsupportedServer, lambda: client.get_run("run"))
 
 
-def test_shared(tmp):
+def test_shared(tmp_path):
     requests = []
 
     def respond(request):
@@ -113,7 +113,7 @@ def test_shared(tmp):
                 transport=httpx.MockTransport(respond)) as client:
         assert client.run_options() == client.run_options()
         raises(ValueError, lambda: client.upload_dataset(b"parquet"))
-        data = tmp / "hourly.PARQUET"
+        data = tmp_path / "hourly.PARQUET"
         data.write_bytes(b"parquet")
         client.upload_dataset(data, symbol="BTC", quote_currency="USD")
         assert client.submit_run("dataset", idempotency_key="my-key")["idempotency_key"] == "my-key"
@@ -121,9 +121,100 @@ def test_shared(tmp):
         client.get_run("run")
         client.cancel("run")
         client.repeat("run")
-        output = tmp / "report.html"
+        output = tmp_path / "report.html"
         assert client.download_artifact("run", "report.html", output) == output.read_bytes() == b"report"
     assert len(requests) == 7
+
+
+def test_upload_dataset_validation(tmp_path):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(201, json={"id": "ds-1"})
+
+    with Client(transport=httpx.MockTransport(respond)) as client:
+        missing_txt = tmp_path / "does_not_exist.txt"
+        raises(ValueError, lambda: client.upload_dataset(missing_txt))
+        missing_csv = tmp_path / "does_not_exist.csv"
+        raises(ValueError, lambda: client.upload_dataset(missing_csv, format="JSON"))
+        assert requests == []
+
+        client.upload_dataset(b"ts,close\n1,100\n", format="CSV")
+        assert requests[-1].headers["Content-Type"] == "text/csv"
+        assert requests[-1].content == b"ts,close\n1,100\n"
+
+        csv_file = tmp_path / "bars.dat"
+        csv_file.write_bytes(b"ts,close\n2,200\n")
+        client.upload_dataset(csv_file, format="CSV")
+        assert requests[-1].headers["Content-Type"] == "text/csv"
+        assert requests[-1].content == b"ts,close\n2,200\n"
+    assert len(requests) == 2
+
+
+def test_fastapi_422_detail():
+    payload = {
+        "detail": [
+            {"type": "missing", "loc": ["body", "dataset"], "msg": "Field required"},
+            {"type": "greater_than", "loc": ["body", "options", "cash"], "msg": "Input should be greater than 0"},
+        ]
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(422, json=payload))
+    with Client(transport=transport) as client:
+        error = raises(QBTError, lambda: client.submit_run("dataset"))
+    assert error.status == 422
+    assert error.detail == (
+        "body.dataset: Field required; "
+        "body.options.cash: Input should be greater than 0"
+    )
+
+    no_loc_transport = httpx.MockTransport(
+        lambda _: httpx.Response(422, json={"detail": [{"msg": "Invalid payload"}]})
+    )
+    with Client(transport=no_loc_transport) as client:
+        error = raises(QBTError, lambda: client.submit_run("dataset"))
+    assert error.status == 422
+    assert error.detail == "Invalid payload"
+
+
+def test_retry_after():
+    responses = iter([
+        httpx.Response(429, headers={"Retry-After": "3"}),
+        httpx.Response(503, headers={"Retry-After": "2.5"}),
+        httpx.Response(200, json={"id": "run", "state": "succeeded", "resolved_spec": None}),
+    ])
+    delays = []
+    with Client(transport=httpx.MockTransport(lambda _: next(responses)),
+                sleep=delays.append) as client:
+        run = client.get_run("run")
+    assert run["state"] == "succeeded"
+    assert delays == [3.0, 2.5]
+
+    clamped_responses = iter([
+        httpx.Response(429, headers={"Retry-After": "120"}),
+        httpx.Response(503, headers={"Retry-After": "-5"}),
+        httpx.Response(429, headers={"Retry-After": "not-a-number"}),
+        httpx.Response(200, json={"id": "run", "state": "succeeded", "resolved_spec": None}),
+    ])
+    delays = []
+    with Client(transport=httpx.MockTransport(lambda _: next(clamped_responses)),
+                retries=3, backoff=0.5, sleep=delays.append) as client:
+        run = client.get_run("run")
+    assert run["state"] == "succeeded"
+    assert delays == [60.0, 0.0, 2.0]
+
+    now = [0.0]
+    delays = []
+
+    def sleep(seconds):
+        delays.append(seconds)
+        now[0] += seconds
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(429, headers={"Retry-After": "30"}))
+    with Client(transport=transport, sleep=sleep, clock=lambda: now[0]) as client:
+        raises(Timeout, lambda: client.wait("run", timeout=2, poll=1))
+    assert delays == [2.0]
+    assert now == [2.0]
 
 
 if __name__ == "__main__":
@@ -134,6 +225,10 @@ if __name__ == "__main__":
     test_retry()
     test_failures()
     test_versions()
+    test_fastapi_422_detail()
+    test_retry_after()
     with TemporaryDirectory() as directory:
-        test_shared(Path(directory))
+        tmp = Path(directory)
+        test_shared(tmp)
+        test_upload_dataset_validation(tmp)
     print("Python SDK mock checks passed")
