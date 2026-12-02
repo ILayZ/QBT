@@ -12,6 +12,7 @@ TOKEN = os.environ.get("QBT_TOKEN")
 PROJECT = os.environ.get("QBT_PROJECT")
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MANIFEST_HASHES = ("executable_xxh3_128", "bars_xxh3_128")
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ArtifactName = Literal["summary.json", "orders.csv", "equity.json", "manifest.json"]
 
 mcp = FastMCP("qbt")
@@ -21,9 +22,25 @@ def error(status: int | None, detail: Any) -> dict[str, Any]:
     return {"error": {"status": status, "detail": detail}}
 
 
+def same_origin(url: httpx.URL, base: httpx.URL) -> bool:
+    return (url.scheme, url.host, url.port) == (base.scheme, base.host, base.port)
+
+
+def insecure_auth_url(url: httpx.URL) -> bool:
+    return bool(ACCOUNT_ID and TOKEN) and url.scheme == "http" and url.host not in LOOPBACK_HOSTS
+
+
 def api_url(path: str) -> httpx.URL:
-    url = httpx.URL(QBT_URL).join(path)
-    return url.copy_set_param("project", PROJECT) if PROJECT else url
+    base = httpx.URL(QBT_URL)
+    target = httpx.URL(path)
+    if target.scheme or target.host:
+        url = base.join(target)
+    else:
+        prefix = base.path.rstrip("/") + "/"
+        url = base.copy_with(path=prefix, query=None, fragment=None).join(path.lstrip("/"))
+    if PROJECT and same_origin(url, base):
+        return url.copy_set_param("project", PROJECT)
+    return url
 
 
 async def read_text(response: httpx.Response) -> str:
@@ -40,8 +57,10 @@ async def request(method: str, path: str, *, payload: dict | None = None,
                   idempotency_key: str | None = None, text: bool = False) -> Any:
     url = api_url(path)
     base = httpx.URL(QBT_URL)
-    if (url.scheme, url.host, url.port) != (base.scheme, base.host, base.port):
+    if not same_origin(url, base):
         return error(None, "Artifact URL points outside the QBT API")
+    if insecure_auth_url(url):
+        return error(None, "Refusing to send QBT credentials over plain HTTP to a non-loopback host")
     headers = {} if method == "GET" else {"X-QBT-Request": "1"}
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key.encode("utf-8")
@@ -53,7 +72,10 @@ async def request(method: str, path: str, *, payload: dict | None = None,
                     return await read_text(response)
                 await response.aread()
                 if response.is_success:
-                    return response.json()
+                    try:
+                        return response.json()
+                    except ValueError:
+                        return error(response.status_code, "Invalid JSON response from QBT API")
                 try:
                     body = response.json()
                 except ValueError:
@@ -108,7 +130,7 @@ async def submit_backtest(dataset_id: str, options: dict, windows: dict | None =
     key = str(uuid4()) if idempotency_key is None else idempotency_key
     result = await request("POST", "/v1/runs", payload=run_payload(dataset_id, options, windows),
                            idempotency_key=key)
-    return result if "error" in result else {**result, "idempotency_key": key}
+    return {**result, "idempotency_key": key}
 
 
 @mcp.tool()
