@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import quote
@@ -6,7 +7,48 @@ from uuid import uuid4
 import httpx
 
 _FORMATS = {"csv": "text/csv", "parquet": "application/vnd.apache.parquet"}
-_RETRYABLE = {502, 503, 504}
+_RETRYABLE = {429, 502, 503, 504}
+_RETRY_AFTER_STATUSES = {429, 503}
+_MAX_RETRY_AFTER = 60.0
+
+
+def _format_detail(detail, fallback: str) -> str:
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        parts = []
+        for item in detail:
+            if isinstance(item, dict):
+                loc = item.get("loc")
+                msg = item.get("msg")
+                if isinstance(loc, (list, tuple)) and loc:
+                    loc_str = ".".join(str(part) for part in loc)
+                elif loc is not None and loc != "":
+                    loc_str = str(loc)
+                else:
+                    loc_str = ""
+                if loc_str and msg is not None:
+                    parts.append(f"{loc_str}: {msg}")
+                elif msg is not None:
+                    parts.append(str(msg))
+                else:
+                    parts.append(str(item))
+            else:
+                parts.append(str(item))
+        return "; ".join(parts) or fallback
+    return str(detail)
+
+
+def _parse_retry_after(header: str | None) -> float | None:
+    if header is None:
+        return None
+    try:
+        delay = float(header.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(delay):
+        return None
+    return min(max(0.0, delay), _MAX_RETRY_AFTER)
 
 
 class QBTError(Exception):
@@ -79,6 +121,7 @@ class Client:
                     name: remaining if value is None else min(remaining, value)
                     for name, value in limits.items()
                 })
+            retry_after = None
             try:
                 response = self._http.request(
                     method, path, params=params, headers=headers, **kwargs,
@@ -97,8 +140,10 @@ class Client:
                     except ValueError:
                         body = None
                     detail = body.get("detail", response.text) if isinstance(body, dict) else response.text
-                    raise QBTError(response.status_code, str(detail))
-            delay = self._backoff * 2**attempt
+                    raise QBTError(response.status_code, _format_detail(detail, response.text))
+                if response.status_code in _RETRY_AFTER_STATUSES:
+                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            delay = self._backoff * 2**attempt if retry_after is None else retry_after
             if deadline is not None:
                 delay = min(delay, max(0, deadline - self._clock()))
             self._sleep(delay)
@@ -117,19 +162,21 @@ class Client:
             raise UnsupportedServer(None, f"Unsupported {name} version {version!r}; expected 1")
 
     def upload_dataset(self, data, *, format=None, symbol=None, quote_currency=None) -> dict:
-        if isinstance(data, bytes):
-            content = data
+        is_bytes = isinstance(data, bytes)
+        path = None if is_bytes else Path(data)
+        if format is None and path is not None:
+            resolved = path.suffix.removeprefix(".").lower()
+        elif isinstance(format, str):
+            resolved = format.lower()
         else:
-            path = Path(data)
-            if format is None:
-                format = path.suffix.removeprefix(".").lower()
-            content = path.read_bytes()
-        if format not in _FORMATS:
+            resolved = format
+        if resolved not in _FORMATS:
             raise ValueError("Dataset format must be csv or parquet")
+        content = data if is_bytes else path.read_bytes()
         params = {name: value for name, value in
                   (("symbol", symbol), ("quote_currency", quote_currency)) if value is not None}
         return self._request("POST", "/v1/datasets", params=params, content=content,
-                             headers={"Content-Type": _FORMATS[format]}).json()
+                             headers={"Content-Type": _FORMATS[resolved]}).json()
 
     def submit_run(self, dataset_id: str, options: dict | None = None, *,
                    windows=None, origin_run_id=None, idempotency_key: str | None = None) -> dict:
