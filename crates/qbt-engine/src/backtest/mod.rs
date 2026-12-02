@@ -87,11 +87,12 @@ impl Portfolio {
         fee_rate: f64,
         exit_time: chrono::DateTime<chrono::Utc>,
         trades: &mut Vec<Trade>,
+        lot_epsilon: f64,
     ) -> f64 {
         let mut remaining_to_sell = quantity;
         let mut remaining_lots = Vec::new();
         for lot in self.lots.drain(..) {
-            if remaining_to_sell <= 1e-9 {
+            if remaining_to_sell <= lot_epsilon {
                 remaining_lots.push(lot);
                 continue;
             }
@@ -110,7 +111,7 @@ impl Portfolio {
 
             remaining_to_sell -= take;
             let lot_remain = lot.quantity - take;
-            if lot_remain > 1e-9 {
+            if lot_remain > lot_epsilon {
                 remaining_lots.push(Lot {
                     quantity: lot_remain,
                     cost_per_unit: lot.cost_per_unit,

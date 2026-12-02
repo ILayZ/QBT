@@ -387,7 +387,7 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             SellDecision::Filled { price, quantity } => {
                 let qty = quantity.min(self.capacity);
                 let partial = qty < quantity;
-                if qty > 0.0 {
+                if qty > 0.0 || self.capacity.is_infinite() {
                     self.capacity -= qty;
                     let fee = self.portfolio.sell(
                         qty,
@@ -395,6 +395,8 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
                         model.trading_fee,
                         self.ctx.exec_bar.timestamp,
                         self.trades,
+                        // Volume-capped fills can be smaller than the legacy lot tolerance.
+                        if self.capacity.is_finite() { 0.0 } else { 1e-9 },
                     );
                     self.event(
                         order,
@@ -440,7 +442,7 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
         }
         let full_qty = quote.amount / quote.price;
         let qty = full_qty.min(self.capacity);
-        if qty == 0.0 {
+        if qty == 0.0 && self.capacity.is_finite() {
             return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
         }
         self.capacity -= qty;
@@ -783,6 +785,23 @@ mod tests {
                 (1, 3, "sell", "filled", 15.0, 9.0, 10042.55),
             ],
         );
+    }
+
+    #[test]
+    fn small_volume_sales_debit_the_position_for_every_fill() {
+        let mut series = fixture();
+        series.bars[1].volume = 1e-9;
+        let (ledger, result) = simulate(
+            &series,
+            vec![Signal::Buy { amount: 10.0 }, SELL],
+            Remainder::Cancel,
+            BuyBudget::default(),
+            0.0,
+            None,
+        );
+        assert_eq!(ledger[1].quantity, 5e-10);
+        assert_eq!(result.trade_log.len(), 1);
+        assert_eq!(result.trade_log[0].quantity, ledger[1].quantity);
     }
 
     #[test]
