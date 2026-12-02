@@ -1,6 +1,6 @@
 mod execution;
 
-use crate::data::PriceSeries;
+use crate::data::{PriceSeries, Timeframe};
 use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
 use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{BarContext, PortfolioView, PositionPolicy, Strategy, StrategyRuntime};
@@ -21,14 +21,14 @@ pub(crate) struct StrategyRun<'a> {
 }
 
 impl<'a> StrategyRun<'a> {
-    pub(crate) fn for_strategy(strategy: &'a Strategy) -> Self {
-        Self {
+    pub(crate) fn for_strategy(strategy: &'a Strategy, timeframe: Timeframe) -> Result<Self> {
+        Ok(Self {
             name: strategy.name(),
             strategy: Some(strategy),
-            runtime: strategy.runtime(),
+            runtime: strategy.runtime_for(timeframe)?,
             position_policy: strategy.position_policy(),
             allocation: strategy.daily_reserve(),
-        }
+        })
     }
 
     pub(crate) fn benchmark(name: &'a str, runtime: Box<dyn StrategyRuntime>) -> Self {
@@ -184,6 +184,8 @@ pub struct BacktestConfig {
     pub risk_free_rate: f64, // annual, e.g., 0.03
     #[serde(default, skip_serializing_if = "ExecutionPolicy::is_default")]
     pub execution: ExecutionPolicy,
+    #[serde(default, skip_serializing_if = "Timeframe::is_hourly")]
+    pub timeframe: Timeframe,
 }
 
 impl Default for BacktestConfig {
@@ -194,6 +196,7 @@ impl Default for BacktestConfig {
             slippage: 0.0005,
             risk_free_rate: 0.03,
             execution: ExecutionPolicy::default(),
+            timeframe: Timeframe::default(),
         }
     }
 }
@@ -290,7 +293,7 @@ impl Backtester {
     ) -> Result<BacktestResult> {
         self.run_with_runtime(
             series,
-            StrategyRun::for_strategy(strategy),
+            StrategyRun::for_strategy(strategy, self.config.timeframe)?,
             budget,
             0,
             record,
@@ -333,13 +336,14 @@ impl Backtester {
         if !(0.0..1.0).contains(&self.config.slippage) {
             anyhow::bail!("Slippage must be in [0, 1)");
         }
-        series.validate()?;
+        let timeframe = self.config.timeframe;
+        series.validate_with(timeframe)?;
         anyhow::ensure!(
             trade_from < series.len(),
             "Trade offset exceeds series length"
         );
         if let Some(strategy) = strategy {
-            strategy.validate_runtime()?;
+            strategy.validate_runtime_for(timeframe)?;
         }
 
         info!(
@@ -429,9 +433,14 @@ impl Backtester {
             }
         }
 
-        let mut metrics = calculate_metrics(&equity, &trades, self.config.risk_free_rate);
+        let mut metrics = calculate_metrics(
+            &equity,
+            &trades,
+            self.config.risk_free_rate,
+            timeframe.bars_per_year(),
+        );
         metrics.dip_reserve = allocation.map(|_| model.reserve());
-        metrics.max_reserve_wait_hours = max_waiting;
+        metrics.max_reserve_wait_hours = max_waiting * timeframe.seconds() as usize / 3_600;
         metrics.mean_asset_weight = Some(weight_sum / equity.len() as f64);
         metrics.skipped_buys = skipped_buys;
         metrics.below_minimum_buys = below_minimum_buys;
@@ -497,7 +506,8 @@ impl Backtester {
         if wf_config.step_months == 0 {
             anyhow::bail!("Walk-forward step_months must be positive");
         }
-        series.validate()?;
+        let timeframe = self.config.timeframe;
+        series.validate_with(timeframe)?;
 
         info!(
             train_months = wf_config.train_months,
@@ -506,10 +516,10 @@ impl Backtester {
         );
 
         let total_bars = series.len();
-        let bar_per_day = 24usize; // assume hourly bars
-        let train_bars = (wf_config.train_months as usize) * 30 * bar_per_day;
-        let test_bars = (wf_config.test_months as usize) * 30 * bar_per_day;
-        let step_bars = (wf_config.step_months as usize) * 30 * bar_per_day;
+        let bars_per_month = 30 * timeframe.bars_per_day() as usize;
+        let train_bars = (wf_config.train_months as usize).saturating_mul(bars_per_month);
+        let test_bars = (wf_config.test_months as usize).saturating_mul(bars_per_month);
+        let step_bars = (wf_config.step_months as usize).saturating_mul(bars_per_month);
 
         if train_bars == 0 || test_bars == 0 || step_bars == 0 {
             anyhow::bail!(
@@ -517,7 +527,7 @@ impl Backtester {
             );
         }
 
-        let window_bars = train_bars + test_bars;
+        let window_bars = train_bars.saturating_add(test_bars);
         anyhow::ensure!(
             window_bars <= total_bars,
             "Insufficient data for walk-forward with current window sizes"
@@ -549,7 +559,7 @@ impl Backtester {
             };
             let oos_result = self.run_with_runtime(
                 &window_series,
-                StrategyRun::for_strategy(&strategy),
+                StrategyRun::for_strategy(&strategy, timeframe)?,
                 budget,
                 train_bars,
                 |_| Ok(()),
@@ -593,10 +603,16 @@ impl Backtester {
     }
 }
 
-fn calculate_metrics(equity: &[f64], trades: &[Trade], risk_free_rate: f64) -> BacktestResult {
+fn calculate_metrics(
+    equity: &[f64],
+    trades: &[Trade],
+    risk_free_rate: f64,
+    bars_per_year: f64,
+) -> BacktestResult {
     let returns: Vec<_> = equity.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
     let pnls: Vec<_> = trades.iter().filter_map(|t| t.pnl).collect();
-    let metrics = PerformanceMetrics::calculate(equity, &returns, risk_free_rate, 8760.0, &pnls);
+    let metrics =
+        PerformanceMetrics::calculate(equity, &returns, risk_free_rate, bars_per_year, &pnls);
 
     BacktestResult {
         strategy_name: String::new(),
@@ -630,11 +646,17 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     fn make_series(prices: Vec<f64>) -> PriceSeries {
+        make_series_with(prices, Timeframe::H1)
+    }
+
+    fn make_series_with(prices: Vec<f64>, timeframe: Timeframe) -> PriceSeries {
         let bars: Vec<Bar> = prices
             .iter()
             .enumerate()
             .map(|(i, p)| Bar {
-                timestamp: Utc.timestamp_opt(i as i64 * 3600, 0).unwrap(),
+                timestamp: Utc
+                    .timestamp_opt(i as i64 * timeframe.seconds(), 0)
+                    .unwrap(),
                 open: *p,
                 high: *p,
                 low: *p,
@@ -646,6 +668,158 @@ mod tests {
             symbol: "TEST".into(),
             bars,
         }
+    }
+
+    #[test]
+    fn serializes_only_non_hourly_timeframes() -> Result<()> {
+        let mut json = serde_json::to_value(BacktestConfig::default())?;
+        assert!(json.get("timeframe").is_none());
+        let legacy: BacktestConfig = serde_json::from_value(json.clone())?;
+        assert_eq!(legacy.timeframe, Timeframe::H1);
+
+        json["timeframe"] = serde_json::json!("1h");
+        let hourly: BacktestConfig = serde_json::from_value(json)?;
+        assert!(serde_json::to_value(hourly)?.get("timeframe").is_none());
+
+        let quarter_hourly = BacktestConfig {
+            timeframe: Timeframe::M15,
+            ..legacy
+        };
+        let json = serde_json::to_value(quarter_hourly)?;
+        assert_eq!(json["timeframe"], "15m");
+        assert_eq!(
+            serde_json::from_value::<BacktestConfig>(json)?.timeframe,
+            Timeframe::M15
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn annualizes_daily_returns_using_365_bars() -> Result<()> {
+        let series = make_series_with((100..190).map(f64::from).collect(), Timeframe::D1);
+        let strategy = Strategy::DCA {
+            interval_hours: 24,
+            amount: 10.0,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            timeframe: Timeframe::D1,
+            ..Default::default()
+        });
+        let result = bt.run(&series, &strategy)?;
+        let equity = result.equity_curve;
+        let expected =
+            (equity.last().unwrap() / equity[0]).powf(365.0 / (equity.len() - 1) as f64) - 1.0;
+        assert!(expected > 0.0);
+        assert!((result.cagr - expected).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn converts_dca_hours_on_four_hour_bars() -> Result<()> {
+        let series = make_series_with(vec![100.0; 30], Timeframe::H4);
+        let bt = Backtester::new(BacktestConfig {
+            timeframe: Timeframe::H4,
+            ..Default::default()
+        });
+        let daily = Strategy::DCA {
+            interval_hours: 24,
+            amount: 10.0,
+        };
+        assert_eq!(bt.run(&series, &daily)?.executed_orders, Some(5));
+
+        let hourly = Strategy::DCA {
+            interval_hours: 1,
+            amount: 10.0,
+        };
+        let error = bt.run(&series, &hourly).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "DCA interval of 1 h is not a whole number of 4h bars"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dip_lookback_uses_bars_and_reserve_wait_uses_hours() -> Result<()> {
+        let series = make_series_with(vec![100.0; 10], Timeframe::M15);
+        let strategy = Strategy::DipDCA {
+            daily_allocation: 10.0,
+            lookback_hours: 1,
+            drop_fraction: 0.05,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            timeframe: Timeframe::M15,
+            ..Default::default()
+        });
+        let result = bt.run(&series, &strategy)?;
+        assert_eq!(result.executed_orders, Some(0));
+        assert_eq!(result.max_reserve_wait_hours, 2);
+
+        let series = make_series_with(vec![100.0, 100.0, 100.0, 90.0, 90.0], Timeframe::M15);
+        let result = bt.run(&series, &strategy)?;
+        assert_eq!(result.executed_orders, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn daily_budget_uses_utc_execution_dates_on_quarter_hour_bars() -> Result<()> {
+        let mut series = make_series_with(vec![100.0; 189], Timeframe::M15);
+        for bar in &mut series.bars {
+            bar.timestamp += chrono::Duration::minutes(45);
+        }
+        let strategy = Strategy::DCA {
+            interval_hours: 1,
+            amount: 10.0,
+        };
+        let bt = Backtester::new(BacktestConfig {
+            timeframe: Timeframe::M15,
+            trading_fee: 0.0,
+            slippage: 0.0,
+            ..Default::default()
+        });
+        let budget = BuyBudget {
+            daily_limit: Some(15.0),
+            ..Default::default()
+        };
+        let mut fills = Vec::new();
+        bt.run_with_budget(&series, &strategy, &budget, |event| {
+            if event.side == "buy" && event.status == "filled" {
+                fills.push((event.execution_time, event.quantity * event.price));
+            }
+            Ok(())
+        })?;
+        assert_eq!(
+            fills,
+            [(1, 10.0), (2, 5.0), (24, 10.0), (25, 5.0)]
+                .map(|(hour, amount)| (Utc.timestamp_opt(hour * 3_600, 0).unwrap(), amount))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn walk_forward_uses_30_daily_bars_per_month() -> Result<()> {
+        let mut series = make_series_with(vec![100.0; 90], Timeframe::D1);
+        let bt = Backtester::new(BacktestConfig {
+            timeframe: Timeframe::D1,
+            ..Default::default()
+        });
+        let strategy = |_, _| Strategy::DCA {
+            interval_hours: 24,
+            amount: 10.0,
+        };
+        let config = WalkForwardConfig {
+            train_months: 1,
+            test_months: 1,
+            step_months: 1,
+        };
+        let result = bt.walk_forward(&series, strategy, &config)?;
+        assert_eq!(result.out_of_sample_results.len(), 2);
+        assert_eq!(result.bounds[0].test_start, series.bars[30].timestamp);
+
+        series.bars.truncate(59);
+        let error = bt.walk_forward(&series, strategy, &config).unwrap_err();
+        assert!(error.to_string().contains("Insufficient data"));
+        Ok(())
     }
 
     #[test]
