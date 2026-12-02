@@ -822,7 +822,7 @@ impl SearchReportArgs {
                 let (id, value) = raw
                     .split_once('=')
                     .with_context(|| format!("--fix expects id=value, got '{raw}'"))?;
-                let value = parse_parameter_value(id, value)?;
+                let value = parse_parameter_value_for(id, value, Timeframe::default())?;
                 Ok((id.to_owned(), value))
             })
             .collect::<Result<Vec<_>>>()?;
