@@ -39,6 +39,7 @@ def database_result(db, run_id):
             'symbol', d.symbol,
             'quote_currency', d.quote_currency,
             'validation', d.validation,
+            'source', d.source,
             'input_sha256', encode(sha256(d.csv), 'hex'),
             'state', r.state,
             'options', r.options,
@@ -99,7 +100,7 @@ initialize()
 initialize()
 """, restored)
         expected = {"dataset": dataset, "project": LOCAL_PROJECT, "format": "csv", "symbol": None, "quote_currency": None,
-                    "validation": None, "input_sha256": dataset, "state": "succeeded",
+                    "validation": None, "source": None, "input_sha256": dataset, "state": "succeeded",
                     "build": "archived-build", "options": {"strategy": "DCA"}, "resolved_spec": None,
                     "artifacts": {name: hashlib.sha256(content).hexdigest() for name, content in artifacts.items()}}
         assert database_result(restored, run_id) == expected
@@ -133,6 +134,7 @@ def main():
     dataset = metadata["id"]
     assert dataset == hashlib.sha256(source).hexdigest()
     assert metadata["row_count"] == 4320 and metadata["schema_version"] == 1
+    assert metadata["source"] is None
     assert json.loads(request(f"/v1/datasets/{dataset}")) == metadata
     run_id, status = submit_run(dataset, {"strategy": "all", "capital": 1800})
     assert status["build"] == cli_hash
@@ -152,6 +154,7 @@ def main():
         "symbol": "BTC",
         "quote_currency": "USD",
         "validation": {key: metadata[key] for key in ("schema_version", "timeframe", "row_count", "start", "end")},
+        "source": None,
         "input_sha256": dataset,
         "state": "succeeded",
         "build": cli_hash,
