@@ -457,6 +457,7 @@ impl RunArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                ..Default::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -666,6 +667,7 @@ impl WalkForwardArgs {
                 trading_fee: self.fee,
                 slippage: self.slippage,
                 risk_free_rate: self.risk_free,
+                ..Default::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,

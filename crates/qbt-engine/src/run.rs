@@ -268,6 +268,7 @@ mod tests {
             trading_fee: 0.001,
             slippage: 0.0005,
             risk_free_rate: 0.03,
+            ..Default::default()
         };
         let bt = Backtester::new(config.clone());
         let cash_strategy = Strategy::Custom {
