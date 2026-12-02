@@ -4,6 +4,7 @@ use super::indicators::streaming::RollingMax;
 use super::indicators::{Indicator, IndicatorSpec};
 use super::{BarRule, Regime, SELL_ALL, Signal, Strategy};
 use crate::data::Bar;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PortfolioView {
@@ -17,8 +18,10 @@ pub struct BarContext<'a> {
     pub portfolio: PortfolioView,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PositionPolicy {
+    #[default]
     Accumulate,
     Single,
 }

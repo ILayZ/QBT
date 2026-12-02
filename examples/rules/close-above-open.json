@@ -1,0 +1,14 @@
+{
+  "schema": "qbt.rule/1",
+  "name": "CloseAboveOpen",
+  "revision": 1,
+  "position": "accumulate",
+  "entry": {
+    "when": {
+      "op": "gt",
+      "left": { "op": "field", "field": "close" },
+      "right": { "op": "field", "field": "open" }
+    },
+    "amount": 100
+  }
+}

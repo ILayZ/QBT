@@ -1,0 +1,21 @@
+{
+  "schema": "qbt.rule/1",
+  "name": "SmaCross",
+  "revision": 1,
+  "position": "single",
+  "entry": {
+    "when": {
+      "op": "gt",
+      "left": { "op": "field", "field": "close" },
+      "right": { "op": "indicator", "spec": { "indicator": "sma", "period": 20 } }
+    },
+    "amount": 100
+  },
+  "exit": {
+    "when": {
+      "op": "lt",
+      "left": { "op": "field", "field": "close" },
+      "right": { "op": "indicator", "spec": { "indicator": "sma", "period": 20 } }
+    }
+  }
+}
