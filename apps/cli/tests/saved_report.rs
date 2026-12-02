@@ -385,3 +385,58 @@ fn cli_rejects_other_exports_and_reports_the_export_command() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn volume_capped_run_saves_policy_and_replays_partial_fills() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::copy(
+        root.join("examples/close-above-open.json"),
+        dir.0.join("rule.json"),
+    )?;
+    fs::copy(
+        root.join("data/thin-volume-hourly.csv"),
+        dir.0.join("thin.csv"),
+    )?;
+    let policy = json!({"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}});
+    dir.successful(&[
+        "run",
+        "--strategy",
+        "@rule.json",
+        "--input",
+        "thin.csv",
+        "--execution",
+        &policy.to_string(),
+        "--fee",
+        "0",
+        "--slippage",
+        "0",
+        "--ledger",
+        "orders.csv",
+        "--save-manifest",
+        "run.json",
+    ])?;
+    let manifest: Value = serde_json::from_str(&dir.read("run.json")?)?;
+    assert_eq!(manifest["spec"]["config"]["execution"], policy);
+    let ledger = dir.read("orders.csv")?;
+    assert_eq!(
+        ledger,
+        concat!(
+            "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash\n",
+            "CloseAboveOpen,2024-01-01T00:00:00+00:00,2024-01-01T01:00:00+00:00,buy,partial,10,2,0,9980\n",
+            "CloseAboveOpen,2024-01-01T00:00:00+00:00,2024-01-01T02:00:00+00:00,buy,partial,10,1,0,9970\n",
+            "CloseAboveOpen,2024-01-01T00:00:00+00:00,2024-01-01T03:00:00+00:00,buy,expired,10,0,0,9970\n",
+        )
+    );
+    dir.successful(&[
+        "replay",
+        "--input",
+        "thin.csv",
+        "--manifest",
+        "run.json",
+        "--ledger",
+        "replay.csv",
+    ])?;
+    assert_eq!(dir.read("replay.csv")?, ledger);
+    Ok(())
+}
