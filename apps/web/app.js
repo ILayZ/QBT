@@ -321,9 +321,11 @@ async function refresh() {
 }
 
 function updateRunActions() {
+  const ruleDocument = Boolean(selectedRun?.options?.rule?.schema);
   el("edit-copy").hidden = !selectedRun;
   el("repeat-run").hidden = selectedRun?.resolved_spec == null;
-  el("edit-copy").disabled = !optionsReady || working;
+  el("edit-copy").disabled = !optionsReady || working || ruleDocument;
+  el("edit-copy").title = ruleDocument ? "Rule document runs cannot be edited yet. Use Repeat instead." : "";
   el("repeat-run").disabled = working;
   el("start").disabled = !optionsReady || working;
   el("validate-dataset").disabled = working || !el("file").files.length;
@@ -396,7 +398,7 @@ function draftValues() {
 
 el("edit-copy").onclick = async () => {
   const source = selectedRun;
-  if (working || !optionsReady || !source) return;
+  if (working || !optionsReady || !source || source.options.rule?.schema) return;
   setWorking(true);
   el("run-action-error").textContent = "";
   try {

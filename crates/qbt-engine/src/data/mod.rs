@@ -153,8 +153,20 @@ impl PriceSeries {
     }
 
     pub fn validate_with(&self, timeframe: Timeframe) -> Result<()> {
+        self.validate_spacing(timeframe, false)?;
+        self.validate_values()
+    }
+
+    /// Validate bar order and values, allowing gaps that are whole multiples of the timeframe.
+    pub fn validate_gaps_allowed(&self, timeframe: Timeframe) -> Result<()> {
+        self.validate_spacing(timeframe, true)?;
+        self.validate_values()
+    }
+
+    fn validate_spacing(&self, timeframe: Timeframe, allow_gaps: bool) -> Result<()> {
         ensure!(!self.is_empty(), "Price series has no bars");
         let step = Duration::seconds(timeframe.seconds());
+        let step_nanos = timeframe.seconds() * 1_000_000_000;
         for (i, pair) in self.bars.windows(2).enumerate() {
             let [previous, next] = [pair[0].timestamp, pair[1].timestamp];
             let position = i + 2;
@@ -166,7 +178,14 @@ impl PriceSeries {
                 next > previous,
                 "Bar {position}: timestamp {next} is out of order after {previous}"
             );
-            if next - previous != step {
+            let gap = next - previous;
+            let spaced = if allow_gaps {
+                gap.num_nanoseconds()
+                    .is_some_and(|nanos| nanos % step_nanos == 0)
+            } else {
+                gap == step
+            };
+            if !spaced {
                 let interval = if timeframe.is_hourly() {
                     "hourly"
                 } else {
@@ -177,6 +196,10 @@ impl PriceSeries {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn validate_values(&self) -> Result<()> {
         for (i, bar) in self.bars.iter().enumerate() {
             let position = i + 1;
             for (name, value) in [
@@ -536,7 +559,7 @@ fn timestamp_reader(column: &ArrayRef) -> Result<impl Fn(usize) -> Result<DateTi
     })
 }
 
-fn parse_timestamp_text(value: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_timestamp_text(value: &str) -> Result<DateTime<Utc>> {
     let value = value.trim();
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
         return Ok(timestamp.with_timezone(&Utc));

@@ -16,6 +16,7 @@ fn main() -> Result<()> {
 
     match &cli.command {
         Command::InspectDataset(args) => args.execute(),
+        Command::ValidateRule(args) => args.execute(),
         Command::Replay(args) => args.execute(),
         Command::Run(args) => args.execute(),
         Command::WalkForward(args) => args.execute(),

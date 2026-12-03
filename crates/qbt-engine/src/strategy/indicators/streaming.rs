@@ -2,6 +2,9 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+pub(crate) const MIN_INDICATOR_PERIOD: u32 = 1;
+pub(crate) const MAX_INDICATOR_PERIOD: u32 = 100_000;
+
 pub trait Indicator: Send {
     /// Feed the next closed input. Returns None until warmed up.
     fn update(&mut self, value: f64) -> Option<f64>;
@@ -45,9 +48,11 @@ impl IndicatorSpec {
             | Self::RollingMax { period } => period,
         };
         ensure!(
-            (1..=100_000).contains(&period),
-            "{} period must be between 1 and 100000",
-            self.id()
+            (MIN_INDICATOR_PERIOD..=MAX_INDICATOR_PERIOD).contains(&period),
+            "{} period must be between {} and {}",
+            self.id(),
+            MIN_INDICATOR_PERIOD,
+            MAX_INDICATOR_PERIOD,
         );
         Ok(())
     }
