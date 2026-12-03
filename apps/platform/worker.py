@@ -90,8 +90,9 @@ def reconcile(build, lease):
         """, (WORKER_ID, build))
         db.execute("""
             WITH stranded AS (
-                SELECT r.id, r.build FROM qbt_runs r
-                WHERE r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                SELECT r.id, r.build, r.state, r.expires_at FROM qbt_runs r
+                WHERE (r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                    OR r.state = 'running' AND r.expires_at <= clock_timestamp() - %s * interval '1 second')
                     AND NOT EXISTS (
                         SELECT 1 FROM qbt_workers w
                         WHERE w.build = r.build AND w.last_seen > clock_timestamp() - %s * interval '1 second'
@@ -100,9 +101,11 @@ def reconcile(build, lease):
             )
             UPDATE qbt_runs r SET state = 'failed',
                 error = 'QBT build ' || left(stranded.build, 12) || ' is no longer deployed',
-                error_class = 'build_unavailable', finished_at = clock_timestamp()
+                error_class = 'build_unavailable',
+                finished_at = CASE WHEN stranded.state = 'running' THEN stranded.expires_at ELSE clock_timestamp() END,
+                attempt = NULL, expires_at = NULL, run_progress = NULL
             FROM stranded WHERE r.id = stranded.id
-        """, (grace, grace))
+        """, (grace, grace, grace))
 
 
 def lock_attempt(db, run):
