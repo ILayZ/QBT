@@ -257,7 +257,7 @@ impl PriceSeries {
             .collect()
     }
 
-    pub fn to_record_batch(&self) -> Result<RecordBatch> {
+    pub(crate) fn to_record_batch(&self) -> Result<RecordBatch> {
         let field = |name| Field::new(name, DataType::Float64, false);
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -292,26 +292,27 @@ impl PriceSeries {
 
     /// Load from CSV file.
     pub fn from_csv(path: &Path, symbol: String) -> Result<Self> {
-        let mut csv = csv::Reader::from_path(path)?;
+        let mut csv = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
         let headers = csv.headers()?;
-        let column = |name| {
-            headers
-                .iter()
-                .position(|header| header == name)
-                .with_context(|| format!("Missing {name} column"))
-        };
-        let timestamp_col = column("timestamp")?;
-        let [open_col, high_col, low_col, close_col, volume_col] = [
-            column("open")?,
-            column("high")?,
-            column("low")?,
-            column("close")?,
-            column("volume")?,
-        ];
+        let width = headers.len();
+        let indices = required_column_indices(headers.iter())?;
+        let [
+            timestamp_col,
+            open_col,
+            high_col,
+            low_col,
+            close_col,
+            volume_col,
+        ] = indices.try_into().expect("six required columns");
         let mut bars = Vec::new();
         let mut row = csv::StringRecord::new();
         while csv.read_record(&mut row)? {
             let position = bars.len() + 1;
+            ensure!(
+                row.len() <= width,
+                "Bar {position}: expected at most {width} fields, found {}",
+                row.len()
+            );
             let number = |column, name| {
                 let text = row
                     .get(column)
@@ -342,7 +343,7 @@ impl PriceSeries {
         let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path)?)?;
         let count = checked_parquet_row_count(reader.metadata().file_metadata().num_rows())?;
         let root = reader.parquet_schema().root_schema();
-        let indices = parquet_projection(root.get_fields().iter().map(|field| field.name()))?;
+        let indices = required_column_indices(root.get_fields().iter().map(|field| field.name()))?;
         let projection = ProjectionMask::roots(reader.parquet_schema(), indices);
         let mut bars = Vec::new();
         for batch in reader.with_projection(projection).build()? {
@@ -387,7 +388,9 @@ fn checked_parquet_row_count(count: i64) -> Result<usize> {
     Ok(count)
 }
 
-fn parquet_projection<'a>(fields: impl Iterator<Item = &'a str> + Clone) -> Result<Vec<usize>> {
+fn required_column_indices<'a>(
+    fields: impl Iterator<Item = &'a str> + Clone,
+) -> Result<Vec<usize>> {
     OHLCV_COLUMNS
         .into_iter()
         .map(|name| {
@@ -685,6 +688,11 @@ mod tests {
         assert_eq!(series.bars[0].timestamp.timestamp(), 1_577_836_800);
         for (row, error) in [
             ("2020-01-01T00:00Z,10,10,10,,1", "Bar 1: missing close"),
+            ("2020-01-01T00:00Z,10,10,10,10", "Bar 1: missing volume"),
+            (
+                "2020-01-01T00:00Z,10,10,10,10,1,2",
+                "Bar 1: expected at most 6 fields, found 7",
+            ),
             ("2020-01-01T00:00Z,10,10,10,  ,1", "Bar 1: missing close"),
             (
                 "2020-01-01T00:00Z,banana,10,10,10,1",
@@ -703,6 +711,12 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "Missing volume column"
+        );
+        assert_eq!(
+            load_csv(&format!("{header},open\n"))
+                .unwrap_err()
+                .to_string(),
+            "Duplicate open column"
         );
         Ok(())
     }
@@ -745,6 +759,25 @@ mod tests {
     }
 
     #[test]
+    fn parquet_writer_uses_legacy_column_orders() -> Result<()> {
+        use parquet::basic::ColumnOrder;
+
+        let path = temp_file("legacy-column-orders.parquet");
+        series_with_timestamps(&[0, 3600]).to_parquet(&path)?;
+        let column_orders = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)
+            .map(|reader| reader.metadata().file_metadata().column_orders().cloned());
+        std::fs::remove_file(&path)?;
+        let column_orders = column_orders?.context("missing column orders")?;
+        assert_eq!(column_orders.len(), OHLCV_COLUMNS.len());
+        assert!(
+            column_orders
+                .iter()
+                .all(|order| matches!(order, ColumnOrder::TYPE_DEFINED_ORDER(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn parquet_null_and_schema_checks() -> Result<()> {
         let a = series_with_timestamps(&[0, 3600]).to_record_batch()?;
         let mut columns = a.columns().to_vec();
@@ -756,7 +789,7 @@ mod tests {
             "Bar 2: missing close"
         );
         assert_eq!(
-            parquet_projection(OHLCV_COLUMNS.into_iter().chain(["open"]))
+            required_column_indices(OHLCV_COLUMNS.into_iter().chain(["open"]))
                 .unwrap_err()
                 .to_string(),
             "Duplicate open column"

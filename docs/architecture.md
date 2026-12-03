@@ -43,6 +43,10 @@ not move to an Arrow writer that emits newer column-order tags until the
 supported legacy readers handle them, or equivalent compatible output has
 passed both cross-version round-trip tests.
 
+Parquet input is capped at 10 million rows per file (about 19 years of
+one-minute bars). CSV has no equivalent row cap. Both loaders reject
+duplicate required OHLCV column names.
+
 For CSV numeric cells, QBT parses integer tokens before decimal tokens, so
 integer `-0` loads as positive zero while explicit `-0.0` keeps its sign.
 Polars inferred a type for the whole column, so integer `-0` in a mixed
