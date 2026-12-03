@@ -392,6 +392,14 @@ def verify_rule_documents(dataset):
 
     oversized = {"schema": "qbt.rule/1", "padding": "x" * (64 * 1024)}
     request("/v1/rules/validate", json.dumps(oversized).encode(), expected_status=413)
+    oversized_unknown_schema = {**oversized, "schema": "qbt.rule/2"}
+    request("/v1/rules/validate", json.dumps(oversized_unknown_schema).encode(), expected_status=413)
+    for schema_case in ({k: v for k, v in document.items() if k != "schema"}, {**document, "schema": "qbt.rule/2"}):
+        schema_result = json.loads(
+            request("/v1/rules/validate", json.dumps(schema_case).encode(), expected_status=200)
+        )
+        assert schema_result["valid"] is False and schema_result["warm_up"] is None
+        assert schema_result["errors"][0]["path"] == "schema"
 
     with connect() as db:
         before = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]

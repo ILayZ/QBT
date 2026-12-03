@@ -92,6 +92,9 @@ def validate_rule_document(document):
         raise HTTPException(422, "Rule document must contain JSON values") from error
     if len(encoded) > MAX_RULE_DOCUMENT_BYTES:
         raise HTTPException(413, "Rule document exceeds 64 KiB")
+    if document.get("schema") != "qbt.rule/1":
+        message = "Rule document schema must be 'qbt.rule/1'"
+        return {"valid": False, "errors": [{"path": "schema", "message": message}], "warm_up": None}
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "rule.json"
         path.write_bytes(encoded)
@@ -392,8 +395,6 @@ def list_datasets(project_id: ProjectID):
 
 @app.post("/v1/rules/validate")
 def validate_rule(document: dict[str, Any], _project_id: ProjectID):
-    if document.get("schema") != "qbt.rule/1":
-        raise HTTPException(422, "Rule document schema must be 'qbt.rule/1'")
     return validate_rule_document(document)
 
 
