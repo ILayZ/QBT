@@ -229,6 +229,17 @@ docker compose exec -T postgres psql -U qbt -d qbt \
 
 Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
 
+## Dependencies
+
+The image installs `requirements.lock`, which pins every package with hashes. Edit `requirements.txt`, then regenerate the lock on Linux with Python 3.12 so platform markers match the image:
+
+```bash
+docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
+  sh -c "pip install pip-tools && pip-compile --generate-hashes --strip-extras --output-file requirements.lock requirements.txt"
+```
+
+Base images are pinned by digest in `Dockerfile` and `compose.yaml`. Dependabot proposes weekly updates against `develop`.
+
 ## Machine-readable results
 
 New single and comparison runs publish `summary.json` and `equity.json` alongside the HTML, ledger and manifest. Discover available artifacts through `GET /v1/runs/{id}`. Earlier runs retain their original downloads. For a local run or replay, pass `--summary summary.json --equity equity.json`.

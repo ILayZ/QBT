@@ -1,0 +1,29 @@
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2025-0003", reason = "fast-float via polars 0.42 has no fixed release; QBT parses CSV it validated first. Revisit with the Polars spike (#149)." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no replacement release; used by QBT and polars-time. Migration is a separate change." },
+]
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0"]
+confidence-threshold = 0.8
+exceptions = [
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+]
+
+[[licenses.clarify]]
+crate = "polars-arrow-format"
+expression = "Apache-2.0"
+license-files = [{ path = "LICENSE", hash = 0x83f06875 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
