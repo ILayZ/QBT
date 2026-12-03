@@ -30,7 +30,15 @@ jobs:
           python-version: '3.12'
       - name: Check Python
         run: |
-          python -m pip install "$(grep '^ruff==' apps/platform/requirements-dev.txt)"
+          ruff_lock=$(mktemp)
+          trap 'rm -f "$ruff_lock"' EXIT
+          awk '
+            /^ruff==/ { found = 1 }
+            found && (/^ruff==/ || /^[[:space:]]+--hash=/) { print; next }
+            found { exit }
+          ' apps/platform/requirements-dev.lock > "$ruff_lock"
+          test -s "$ruff_lock"
+          python -m pip install --require-hashes --no-deps -r "$ruff_lock"
           ruff check apps sdk scripts
 
   supply-chain:
@@ -54,6 +62,7 @@ jobs:
         run: |
           python -m pip install pip-audit==2.10.1
           pip-audit --require-hashes --disable-pip -r apps/platform/requirements.lock
+          pip-audit --require-hashes --disable-pip -r apps/platform/requirements-dev.lock
 
   build:
     name: Build & Test
@@ -148,26 +157,13 @@ jobs:
           cache: pip
           cache-dependency-path: |
             apps/platform/requirements.lock
-            apps/platform/requirements-dev.txt
+            apps/platform/requirements-dev.lock
             sdk/python/pyproject.toml
 
-      - name: Verify API and worker against CLI artifacts
-        env:
-          DATABASE_URL: postgresql://postgres:qbt@127.0.0.1:5432/qbt
+      - name: Install locked platform dependencies
         run: |
           python -m pip install --require-hashes -r apps/platform/requirements.lock
-          python -m pip install -r apps/platform/requirements-dev.txt
-          python -m uvicorn api:app --app-dir apps/platform --host 127.0.0.1 --port 8765 &
-          api_pid=$!
-          python apps/platform/worker.py &
-          worker_pid=$!
-          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true' EXIT
-          QBT_TEST_REUSE_SERVICES=1 QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m "not compose and not s3"
-          python -m pip install -e sdk/python
-          python sdk/python/tests/test_client.py
-          python sdk/python/tests/test_live.py
-          python -m pip install -r apps/mcp/requirements.txt
-          python apps/mcp/test_mcp.py
+          python -m pip install --require-hashes -r apps/platform/requirements-dev.lock
 
       - name: Verify private object publication and signed link expiration
         env:
@@ -195,6 +191,22 @@ jobs:
             "$QBT_TEST_OBJECT_ENDPOINT/health" || { cat "$storage_dir/rustfs.log"; exit 1; }
           python -c 'import boto3, os; boto3.client("s3", endpoint_url=os.environ["QBT_TEST_OBJECT_ENDPOINT"]).create_bucket(Bucket=os.environ["QBT_TEST_OBJECT_BUCKET"])'
           QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m s3
+
+      - name: Verify API and worker against CLI artifacts
+        env:
+          DATABASE_URL: postgresql://postgres:qbt@127.0.0.1:5432/qbt
+        run: |
+          python -m uvicorn api:app --app-dir apps/platform --host 127.0.0.1 --port 8765 &
+          api_pid=$!
+          python apps/platform/worker.py &
+          worker_pid=$!
+          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true' EXIT
+          QBT_TEST_REUSE_SERVICES=1 QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m "not compose and not s3"
+          python -m pip install -e sdk/python
+          python sdk/python/tests/test_client.py
+          python sdk/python/tests/test_live.py
+          python -m pip install -r apps/mcp/requirements.txt
+          python apps/mcp/test_mcp.py
 
       - name: Save sample comparison report and order journal
         uses: actions/upload-artifact@v4

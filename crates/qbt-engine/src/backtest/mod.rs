@@ -189,31 +189,32 @@ pub struct CashFlow {
 
 impl CashFlow {
     pub fn from_csv(path: &Path) -> Result<Vec<Self>> {
-        use polars::prelude::*;
-
-        let schema = Schema::from_iter([
-            Field::new("timestamp", DataType::String),
-            Field::new("amount", DataType::String),
-        ]);
-        let data = CsvReadOptions::default()
-            .with_schema_overwrite(Some(std::sync::Arc::new(schema)))
-            .try_into_reader_with_file_path(Some(path.to_path_buf()))?
-            .finish()?;
+        let mut reader = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
         ensure!(
-            data.get_column_names() == ["timestamp", "amount"],
+            reader.headers()?.iter().eq(["timestamp", "amount"]),
             "Cash flow CSV must have header timestamp,amount"
         );
-        let timestamps = data.column("timestamp")?;
-        let amounts = data.column("amount")?.str()?;
-        (0..data.height())
-            .map(|index| {
-                let timestamp = crate::data::read_timestamp(timestamps, index)
-                    .with_context(|| format!("Cash flow row {}: invalid timestamp", index + 2))?;
-                let amount = amounts
-                    .get(index)
+        reader
+            .records()
+            .enumerate()
+            .map(|(index, record)| {
+                let row = index + 2;
+                let record =
+                    record.with_context(|| format!("Cash flow row {row}: invalid CSV record"))?;
+                ensure!(
+                    record.len() <= 2,
+                    "Cash flow row {row}: expected timestamp,amount"
+                );
+                let timestamp = record
+                    .get(0)
+                    .context("missing timestamp")
+                    .and_then(crate::data::parse_timestamp_text)
+                    .with_context(|| format!("Cash flow row {row}: invalid timestamp"))?;
+                let amount = record
+                    .get(1)
                     .context("missing amount")
                     .and_then(|amount| Ok(amount.trim().parse()?))
-                    .with_context(|| format!("Cash flow row {}: invalid amount", index + 2))?;
+                    .with_context(|| format!("Cash flow row {row}: invalid amount"))?;
                 Ok(Self { timestamp, amount })
             })
             .collect()

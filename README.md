@@ -27,7 +27,7 @@ Fast, reproducible, and yours.
 - **Windowed evaluation** — each test window starts with fresh capital and indicators. The CLI uses fixed parameters. It reports mean window return and the fraction of profitable windows.
 - **Metrics:** total/annualized return, Sharpe, Sortino, max drawdown, win rate, profit factor, volatility.
 - **HTML report** — self-contained, shareable, with charts.
-- **Fast** — Rust + Polars; handles large datasets without notebooks.
+- **Fast** — Rust + Arrow; handles large datasets without notebooks.
 
 ## Install
 
@@ -132,7 +132,7 @@ timestamp,open,high,low,close,volume
 - `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive bars in ascending order at the selected timeframe.
 - A signal uses the current close and fills at the following open when funds and position allow. Equity is valued at each close. The final close signal expires.
 - Prices must be finite and positive. The low and high must contain both the open and the close. Volume must be finite and nonnegative.
-- Parquet uses the same column names with a datetime `timestamp` column.
+- Parquet uses the same column names with a datetime `timestamp` column and is limited to 10 million rows per file.
 
 The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
