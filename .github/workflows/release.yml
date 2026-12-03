@@ -12,6 +12,9 @@ defaults:
   run:
     shell: bash
 
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -23,20 +26,40 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       image: ${{ steps.release.outputs.image }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Validate release coordinates
         id: release
         env:
           OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           version=v0.0.0-rc.1
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             [[ "$GITHUB_REF" == refs/tags/* ]] || exit 1
             version="${GITHUB_REF#refs/tags/}"
           fi
-          [[ "$version" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]] || {
-            echo "Tag is not a valid version and OCI tag" >&2
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$version" =~ $semver || ${#version} -gt 128 ]]; then
+            echo "Tag $version is not a SemVer version usable as an OCI tag" >&2
             exit 1
-          }
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            crate=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+            tag_core="${version#v}"
+            if [[ "${tag_core%%-*}" != "${crate%%-*}" ]]; then
+              echo "Tag $version does not match workspace version $crate in Cargo.toml" >&2
+              exit 1
+            fi
+            git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || {
+              echo "Tag $version must point to a commit on $DEFAULT_BRANCH" >&2
+              exit 1
+            }
+          fi
           {
             echo "version=$version"
             echo "image=ghcr.io/${OWNER,,}/qbt-platform"
@@ -49,14 +72,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Older runner keeps the binary's glibc requirement at 2.35.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             extension: ''
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             extension: .exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # No dependency cache: release builds must not consume caches other workflows can write.
+    timeout-minutes: 90
     env:
       TARGET: ${{ matrix.target }}
       EXTENSION: ${{ matrix.extension }}
@@ -76,9 +101,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libfontconfig1-dev
 
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
       - name: Build locked CLI and record checksums
         run: |
-          rustup target add "$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo build --locked --release --package qbt-cli --target "$TARGET"
           mkdir -p assets
           binary="qbt-${VERSION}-${TARGET}${EXTENSION}"
@@ -111,6 +140,7 @@ jobs:
 
       - name: Generate workspace CycloneDX SBOMs
         run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install cargo-cyclonedx --version 0.5.10 --locked
           cargo metadata --locked --format-version 1 > /dev/null
           cargo cyclonedx --target all --format json --spec-version 1.5 --override-filename release-workspace
@@ -129,13 +159,9 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$VERSION" \
             --tag "$IMAGE:$VERSION" .
-          container=$(docker create "$IMAGE:$VERSION")
-          trap 'docker rm "$container" >/dev/null' EXIT
-          docker cp "$container:/usr/local/bin/qbt" "$RUNNER_TEMP/qbt-image"
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libfontconfig1
-          python3 scripts/release_checksums.py "$RUNNER_TEMP/qbt-image" \
-            --name /usr/local/bin/qbt > assets/platform-checksums.txt
+          docker run --rm --network none --volume "$PWD:/src:ro" --entrypoint python "$IMAGE:$VERSION" \
+            /src/scripts/release_checksums.py /usr/local/bin/qbt --name /usr/local/bin/qbt \
+            > assets/platform-checksums.txt
 
       - name: Generate platform SPDX SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
@@ -269,8 +295,8 @@ jobs:
           docker load --input "$RUNNER_TEMP/qbt-platform.tar.gz"
           source=$(docker image inspect "$IMAGE:$VERSION" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
           test "$source" = "$GITHUB_SHA"
-          docker push "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/push.log"
-          digest=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size:.*$/\1/p' "$RUNNER_TEMP/push.log")
+          docker push "$IMAGE:$VERSION"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           printf '%s@%s\n' "$IMAGE" "$digest" > assets/platform-image.txt

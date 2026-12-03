@@ -6,6 +6,15 @@ to GHCR and creates a **draft** GitHub Release. Creating/pushing the tag and
 later publishing the draft are separate release decisions. A draft does not hide
 the image: tag builds push it to the registry before the draft is created.
 
+A tag must be SemVer (`vMAJOR.MINOR.PATCH` with an optional `-prerelease`),
+its `MAJOR.MINOR.PATCH` must equal the workspace version in `Cargo.toml`, and it
+must point to a commit on the default branch. The Linux binary needs glibc 2.35
+or newer.
+
+A newly created GHCR package is private; make it public in the package settings
+after the first release if needed. Re-running a failed tag run pushes the image
+tag again, so only re-run while the release is still a draft or absent.
+
 ## Dry run
 
 Once this workflow is available on the default branch (or a fork's default
