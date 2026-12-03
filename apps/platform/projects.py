@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import os
 import re
 from dataclasses import dataclass
 from typing import Annotated
@@ -18,20 +17,6 @@ Credentials = Annotated[HTTPBasicCredentials | None, Depends(basic)]
 
 def token_digest(token):
     return hashlib.sha256(token.encode("ascii")).digest()
-
-
-def access_mode():
-    setting = os.environ.get("QBT_SHARED_ACCESS", "0")
-    if setting not in {"0", "1"}:
-        raise RuntimeError("Set QBT_SHARED_ACCESS to 0 (local) or 1 (shared)")
-    with connect() as db:
-        row = db.execute("SELECT owner_id FROM qbt_projects WHERE id = %s", (LOCAL_PROJECT_ID,)).fetchone()
-    bootstrapped = row["owner_id"] is not None
-    if setting == "1" and not bootstrapped:
-        raise RuntimeError("Bootstrap the Local project owner before enabling shared access")
-    if setting == "0" and bootstrapped:
-        raise RuntimeError("The Local project has an owner; set QBT_SHARED_ACCESS=1")
-    return setting == "1"
 
 
 def authenticate(request: Request, credentials: Credentials):
