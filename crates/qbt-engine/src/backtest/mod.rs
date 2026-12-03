@@ -340,6 +340,7 @@ impl BuyBudget {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct OrderEvent {
     pub signal_time: chrono::DateTime<chrono::Utc>,
     pub execution_time: chrono::DateTime<chrono::Utc>,
@@ -875,6 +876,14 @@ impl Simulation {
                 progress.next_report = completed + progress.interval;
             }
         }
+    }
+
+    pub(crate) fn account_snapshot(&self) -> (f64, f64, f64) {
+        (
+            self.portfolio.cash,
+            self.portfolio.position_quantity,
+            *self.equity.last().unwrap(),
+        )
     }
 
     pub(crate) fn result(&self) -> BacktestResult {
