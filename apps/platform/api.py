@@ -4,7 +4,8 @@ import math
 import os
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -44,6 +45,30 @@ PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 UI_CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'"
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
+CLI_SLOT_TIMEOUT_SECONDS = 5
+
+
+def cli_concurrency():
+    try:
+        size = int(os.environ.get("QBT_API_CLI_CONCURRENCY", "2"))
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise ValueError("QBT_API_CLI_CONCURRENCY must be a positive integer")
+    return size
+
+
+CLI_SLOTS = threading.BoundedSemaphore(cli_concurrency())
+
+
+@contextmanager
+def cli_slot():
+    if not CLI_SLOTS.acquire(timeout=CLI_SLOT_TIMEOUT_SECONDS):
+        raise HTTPException(503, "QBT is busy; retry shortly", headers={"Retry-After": "5"})
+    try:
+        yield
+    finally:
+        CLI_SLOTS.release()
 
 
 def load_strategy_catalog():
@@ -267,9 +292,10 @@ def inspect_dataset(content, file_format):
         path = Path(tmp) / f"input.{file_format}"
         path.write_bytes(content)
         try:
-            result = subprocess.run([str(BINARY), "inspect-dataset", "--input", str(path)],
-                                    capture_output=True, text=True, errors="replace", timeout=30,
-                                    env={**os.environ, "RUST_BACKTRACE": "0"})
+            with cli_slot():
+                result = subprocess.run([str(BINARY), "inspect-dataset", "--input", str(path)],
+                                        capture_output=True, text=True, errors="replace", timeout=30,
+                                        env={**os.environ, "RUST_BACKTRACE": "0"})
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Dataset validation timed out") from exc
     if result.returncode:
@@ -410,8 +436,9 @@ def freeze_run(dataset, options):
         execution = {key: value for key, value in options.items() if key != "windows"}
         flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
         try:
-            result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
-                                     "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
+            with cli_slot():
+                result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
+                                         "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Run resolution timed out") from exc
         if result.returncode:

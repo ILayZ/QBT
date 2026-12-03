@@ -86,6 +86,7 @@ services:
 | `QBT_MAX_DATASETS_PER_PROJECT` | 100 | Maximum number of distinct stored datasets per project. A new upload over this limit returns HTTP 409. |
 | `QBT_MAX_DATASET_BYTES_PER_PROJECT` | 1073741824 | Maximum total stored dataset bytes per project (1 GiB). A new upload over this limit returns HTTP 413. |
 | `QBT_MAX_ACTIVE_RUNS_PER_PROJECT` | 10 | Maximum queued and running runs per project. New submissions and repeats over this limit return HTTP 429. |
+| `QBT_API_CLI_CONCURRENCY` | 2 | Maximum concurrent `qbt` processes in the API for validation and submission. A request waiting 5 seconds for a slot returns HTTP 503 with `Retry-After: 5`. Must be a positive integer. |
 
 Reuploading an existing dataset and retrying an existing run with its `Idempotency-Key` remain successful at the limit. Quota checks and writes are serialized per project in PostgreSQL, so concurrent requests cannot exceed a configured limit.
 
