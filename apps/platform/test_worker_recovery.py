@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 
 from api import app, cancel, status
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
+from worker import main as worker_main
 from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
 
 LEASE = 2
@@ -408,6 +409,25 @@ class WorkerRecoveryTest(unittest.TestCase):
             process(run, settings)
         self.assertIn(f"Lost lease for run {self.run_id}", logs.output[0])
         self.assertEqual(self.run_state()["state"], "cancelled")
+
+
+class WorkerShutdownTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "SIGTERM handler requires POSIX")
+    def test_shutdown_survives_suppressed_system_exit(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+
+        def interrupt_iteration(*_):
+            with self.assertRaises(SystemExit):
+                signal.raise_signal(signal.SIGTERM)
+            return False
+
+        with patch("worker.initialize"), patch("worker.build_id"), \
+                patch("worker.run_once", side_effect=interrupt_iteration) as iteration, \
+                patch("worker.time.sleep", side_effect=AssertionError("Worker ignored SIGTERM")), \
+                self.assertRaises(SystemExit) as stopped:
+            worker_main()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        iteration.assert_called_once()
 
 
 if __name__ == "__main__":

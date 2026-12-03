@@ -281,10 +281,6 @@ def process(run, settings):
         finish(run, None, str(exc), error_class=error_class)
 
 
-def stop_worker(signum, _frame):
-    raise SystemExit(128 + signum)
-
-
 def step(build, settings):
     reconcile(build, settings.lease)
     run = claim(build, settings.lease)
@@ -312,13 +308,22 @@ def main():
         settings = Settings.from_environment()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    stop_status = None
+
+    def stop_worker(signum, _frame):
+        nonlocal stop_status
+        # A finalizer can swallow SystemExit, so also remember the request between iterations.
+        stop_status = 128 + signum
+        raise SystemExit(stop_status)
+
     if os.name == "posix":
         signal.signal(signal.SIGTERM, stop_worker)
     initialize()
     build = build_id()
-    while True:
-        if not run_once(build, settings):
+    while stop_status is None:
+        if not run_once(build, settings) and stop_status is None:
             time.sleep(IDLE_SECONDS)
+    raise SystemExit(stop_status)
 
 
 if __name__ == "__main__":
