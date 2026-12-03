@@ -253,12 +253,24 @@ and zero realized losses. See the [performance ratio definitions](../../README.m
 
 ## Platform tests
 
-From the repository root, install the platform and test dependencies:
+The runtime and development lock files target Linux with Python 3.12 (the
+container and CI environment). On other hosts, use a Linux container for the
+locked installation. From the repository root, install the platform and test
+dependencies:
 
 ```bash
 python -m pip install --require-hashes -r apps/platform/requirements.lock
-python -m pip install -r apps/platform/requirements-dev.txt
+python -m pip install --require-hashes -r apps/platform/requirements-dev.lock
 ruff check apps sdk scripts
+```
+
+When changing `requirements-dev.in`, regenerate its lock with the runtime lock
+as a constraint so the test and runtime environments agree on shared packages:
+
+```bash
+docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
+  sh -c 'pip install pip-tools && pip-compile --generate-hashes --no-emit-index-url --strip-extras \
+    -c requirements.lock --output-file=requirements-dev.lock requirements-dev.in'
 ```
 
 Use a disposable PostgreSQL instance and a built release CLI (or set `QBT_BINARY`
