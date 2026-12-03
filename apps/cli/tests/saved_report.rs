@@ -388,6 +388,13 @@ fn cli_rejects_other_exports_and_reports_the_export_command() -> Result<()> {
 
 #[test]
 fn volume_capped_run_saves_policy_and_replays_partial_fills() -> Result<()> {
+    for version in [1, 2] {
+        assert_volume_capped_replay(version)?;
+    }
+    Ok(())
+}
+
+fn assert_volume_capped_replay(version: u32) -> Result<()> {
     let dir = TestDir::new()?;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::copy(
@@ -398,7 +405,7 @@ fn volume_capped_run_saves_policy_and_replays_partial_fills() -> Result<()> {
         root.join("data/thin-volume-hourly.csv"),
         dir.0.join("thin.csv"),
     )?;
-    let policy = json!({"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}});
+    let policy = json!({"model":"volume_capped","version":version,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}});
     dir.successful(&[
         "run",
         "--strategy",

@@ -36,7 +36,10 @@ impl ExecutionPolicy {
             remainder,
         } = self
         {
-            ensure!(*version == 1, "Unsupported volume_capped version {version}");
+            ensure!(
+                matches!(version, 1 | 2),
+                "Unsupported volume_capped version {version}"
+            );
             ensure!(
                 *participation > 0.0 && *participation <= 1.0,
                 "Participation must be in (0, 1]"
@@ -63,11 +66,12 @@ impl ExecutionPolicy {
         match *self {
             Self::NextOpen => Box::new(next_open),
             Self::VolumeCapped {
+                version,
                 participation,
                 remainder,
-                ..
             } => Box::new(VolumeCappedExecution {
                 next_open,
+                version,
                 participation,
                 remainder,
                 pending: None,
@@ -607,6 +611,7 @@ struct Pending {
 
 struct VolumeCappedExecution {
     next_open: NextOpenExecution,
+    version: u32,
     participation: f64,
     remainder: Remainder,
     pending: Option<Pending>,
@@ -630,6 +635,12 @@ impl VolumeCappedExecution {
             (Order::Buy(_), Signal::Buy { .. } | Signal::BuyReserve)
                 | (Order::SellQuantity(_), Signal::Sell { .. })
         );
+        if self.version == 2 && signal.is_action() && !same_side {
+            let price = pending.order.price(&self.next_open, ctx.exec_bar.open);
+            open.event(pending.order, "cancelled", price, 0.0, 0.0)?;
+            open.signal_time = ctx.signal_bar.timestamp;
+            return Ok(Stage::Fresh);
+        }
         let remaining = match open.execute(&mut self.next_open, pending.order)? {
             Attempt::Complete => None,
             Attempt::Remaining(order) => Some(order),
@@ -706,7 +717,8 @@ impl ExecutionModel for VolumeCappedExecution {
                 ..
             })
         );
-        let mut stage = if carried_buy {
+        let cancel_before_sell = self.version == 2 && matches!(signal, Signal::Sell { .. });
+        let mut stage = if carried_buy && !cancel_before_sell {
             Stage::Carried
         } else {
             self.carried(signal, ctx, &mut open)?
@@ -808,9 +820,21 @@ mod tests {
         fee: f64,
         allocation: Option<f64>,
     ) -> (Vec<OrderEvent>, BacktestResult) {
+        simulate_version(1, series, signals, remainder, budget, fee, allocation)
+    }
+
+    fn simulate_version(
+        version: u32,
+        series: &PriceSeries,
+        signals: Vec<Signal>,
+        remainder: Remainder,
+        budget: BuyBudget,
+        fee: f64,
+        allocation: Option<f64>,
+    ) -> (Vec<OrderEvent>, BacktestResult) {
         let config = BacktestConfig {
             execution: ExecutionPolicy::VolumeCapped {
-                version: 1,
+                version,
                 participation: 0.5,
                 remainder,
             },
@@ -911,6 +935,46 @@ mod tests {
     }
 
     #[test]
+    fn v2_cancels_the_carried_buy_before_the_fresh_sell_uses_full_capacity() {
+        let mut series = fixture();
+        series.bars[1].volume = 4.0;
+        for version in [1, 2] {
+            let (ledger, _) = simulate_version(
+                version,
+                &series,
+                vec![BUY, SELL],
+                CARRY,
+                BuyBudget::default(),
+                0.0,
+                None,
+            );
+            let expected: &[_] = if version == 1 {
+                &[
+                    (0, 1, "buy", "partial", 10.0, 2.0, 9980.0),
+                    (0, 2, "buy", "partial", 10.0, 2.0, 9960.0),
+                    (0, 2, "buy", "cancelled", 10.0, 0.0, 9960.0),
+                    (1, 4, "sell", "filled", 10.0, 4.0, 10000.0),
+                ]
+            } else {
+                &[
+                    (0, 1, "buy", "partial", 10.0, 2.0, 9980.0),
+                    (0, 2, "buy", "cancelled", 10.0, 0.0, 9980.0),
+                    (1, 2, "sell", "filled", 10.0, 2.0, 10000.0),
+                ]
+            };
+            assert_rows(&ledger, expected);
+            assert_eq!(
+                ledger
+                    .iter()
+                    .find(|order| order.status == "cancelled")
+                    .unwrap()
+                    .fee,
+                0.0
+            );
+        }
+    }
+
+    #[test]
     fn partial_sell_carries_quantity_across_a_price_change() {
         let mut series = fixture();
         series.bars[0].volume = 20.0;
@@ -1000,7 +1064,8 @@ mod tests {
     #[test]
     fn invalid_volume_policies_fail_before_simulation() {
         for (version, participation, max_bars) in [
-            (2, 0.5, 1),
+            (0, 0.5, 1),
+            (3, 0.5, 1),
             (1, 0.0, 1),
             (1, 1.5, 1),
             (1, 0.5, 0),
