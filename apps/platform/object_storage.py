@@ -168,7 +168,7 @@ def verify(content, reference):
 
 
 def stage(db, store, key, content, media_type, *, attachment=None):
-    """Hold the key lock until the transaction that can publish it ends."""
+    """Stage and verify bytes under a transaction-scoped key lock."""
     if db.autocommit:
         raise RuntimeError("Object upload requires a publication transaction")
     object_lock(db, key)

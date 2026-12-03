@@ -79,6 +79,14 @@ def store_dataset(
         validation = inspect_dataset(content, file_format, cli_slot=cli_slot)
 
     store = storage.configured_store() if row is None else None
+    content_size = len(content)
+    ref = (None, None, None)
+    if store is not None:
+        with connect() as db, db.transaction():
+            key = storage.dataset_key(db, project_id, dataset_id)
+            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
+        content = None
+
     with connect() as db, db.transaction():
         if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
             db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
@@ -97,16 +105,10 @@ def store_dataset(
                         409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded",
                     )
                 byte_limit = quotas["dataset_bytes"]
-                if byte_limit is not None and stored["dataset_bytes"] + len(content) > byte_limit:
+                if byte_limit is not None and stored["dataset_bytes"] + content_size > byte_limit:
                     raise DatasetError(
                         413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded",
                     )
-        ref = (None, None, None)
-        if store is not None:
-            key = storage.dataset_key(db, project_id, dataset_id)
-            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
-            content = None
-
         # Backfill metadata even if a concurrent upload recorded the hash.
         # Keep the winning immutable bytes and let collection remove a losing upload.
         row = db.execute(f"""
