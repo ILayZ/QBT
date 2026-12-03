@@ -82,6 +82,8 @@ pub(crate) struct OpenContext<'a> {
     pub exec_bar: &'a Bar,
     pub budget: &'a BuyBudget,
     pub minimum: f64,
+    pub cash_before_flow: f64,
+    pub cap_reserve_by_cash: bool,
     pub position_policy: PositionPolicy,
 }
 
@@ -210,6 +212,7 @@ impl NextOpenExecution {
         cash: f64,
         minimum: f64,
         budget: &BuyBudget,
+        cap_reserve_by_cash: bool,
     ) -> BuyDecision {
         let price = open * (1.0 + self.slippage);
         let fee_factor = if budget.include_fees {
@@ -223,6 +226,11 @@ impl NextOpenExecution {
         if self.allocation.is_some() {
             amount = amount.min(self.reserve / (1.0 + self.trading_fee));
         }
+        let available_notional = (self.allocation.is_some() && cap_reserve_by_cash)
+            .then(|| cash / (1.0 + self.trading_fee));
+        if let Some(available) = available_notional {
+            amount = amount.min(available);
+        }
         let fee = amount * self.trading_fee;
         let total_cost = if budget.include_fees {
             (amount * fee_factor).min(remaining)
@@ -231,6 +239,11 @@ impl NextOpenExecution {
         };
         let total_cost = if self.allocation.is_some() {
             total_cost.min(self.reserve)
+        } else {
+            total_cost
+        };
+        let total_cost = if available_notional == Some(amount) {
+            total_cost.min(cash)
         } else {
             total_cost
         };
@@ -488,6 +501,7 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             self.portfolio.cash,
             self.ctx.minimum,
             self.ctx.budget,
+            self.ctx.cap_reserve_by_cash,
         );
         let (quote, rejection) = match decision {
             BuyDecision::EmptyReserve(q) => (q, Some("empty_reserve")),
@@ -566,7 +580,7 @@ impl ExecutionModel for NextOpenExecution {
         trades: &mut Vec<Trade>,
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<()> {
-        self.begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+        self.begin_bar(ctx.exec_bar.timestamp, ctx.cash_before_flow);
         let mut open = TradingOpen::new(ctx, portfolio, trades, record, f64::INFINITY);
         let stage = if matches!(signal, Signal::Sell { .. }) {
             self.fresh(signal, &mut open)?;
@@ -691,7 +705,7 @@ impl ExecutionModel for VolumeCappedExecution {
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<()> {
         self.next_open
-            .begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+            .begin_bar(ctx.exec_bar.timestamp, ctx.cash_before_flow);
         let mut open = TradingOpen::new(
             ctx,
             portfolio,

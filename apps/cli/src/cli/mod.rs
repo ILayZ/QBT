@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{
-    BacktestConfig, Backtester, BuyBudget, ExecutionPolicy, WalkForwardConfig,
+    BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, WalkForwardConfig,
 };
 use qbt_engine::data::{PriceSeries, Timeframe};
 use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy_for};
@@ -58,6 +58,9 @@ pub struct RunArgs {
     /// input CSV or Parquet file (OHLCV)
     #[argh(option)]
     pub input: PathBuf,
+    /// external deposits and withdrawals CSV (timestamp,amount)
+    #[argh(option)]
+    pub cash_flows: Option<PathBuf>,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -271,6 +274,9 @@ pub struct WalkForwardArgs {
     /// input CSV or Parquet file
     #[argh(option)]
     pub input: PathBuf,
+    /// external deposits and withdrawals CSV (timestamp,amount)
+    #[argh(option)]
+    pub cash_flows: Option<PathBuf>,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -594,6 +600,12 @@ impl RunArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                cash_flows: self
+                    .cash_flows
+                    .as_deref()
+                    .map(CashFlow::from_csv)
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -615,6 +627,7 @@ impl RunArgs {
         distinct_paths(&[
             self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
+            self.cash_flows.as_deref(),
             Some(&self.output),
             self.ledger.as_deref(),
             self.save_manifest.as_deref(),
@@ -789,6 +802,7 @@ impl WalkForwardArgs {
         distinct_paths(&[
             self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
+            self.cash_flows.as_deref(),
             Some(&self.output),
             self.summary.as_deref(),
         ])?;
@@ -817,6 +831,12 @@ impl WalkForwardArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                cash_flows: self
+                    .cash_flows
+                    .as_deref()
+                    .map(CashFlow::from_csv)
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -958,7 +978,7 @@ fn render_windows(
             .iter()
             .zip(&result.bounds)
             .map(|(run, bounds)| {
-                json!({
+                let mut window = json!({
                     "bounds": bounds, "strategy": run.strategy_name,
                     "initial_capital": run.initial_capital, "final_equity": run.final_value,
                     "total_return": run.total_return, "max_drawdown": run.max_drawdown,
@@ -966,7 +986,11 @@ fn render_windows(
                     "calmar_ratio": run.calmar_ratio, "win_rate": run.win_rate,
                     "profit_factor": run.profit_factor, "completed_trades": run.num_trades,
                     "executed_orders": run.executed_orders
-                })
+                });
+                if let Some(metrics) = &run.cash_flow_metrics {
+                    window["cash_flows"] = json!(metrics);
+                }
+                window
             })
             .collect();
         let mut data = json!({
