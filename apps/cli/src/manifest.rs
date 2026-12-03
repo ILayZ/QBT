@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use qbt_engine::data::PriceSeries;
+use qbt_engine::portfolio::PortfolioSpec;
 use qbt_engine::run::RunSpec;
 use qbt_report::json::DatasetMetadata;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,30 @@ pub struct RunManifest {
     pub windows: Option<qbt_engine::backtest::WalkForwardConfig>,
     #[serde(default, skip_serializing_if = "DatasetMetadata::is_empty")]
     pub dataset_metadata: DatasetMetadata,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioManifest {
+    version: u32,
+    kind: PortfolioKind,
+    executable_xxh3_128: String,
+    legs: Vec<PortfolioManifestLeg>,
+    pub spec: PortfolioSpec,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PortfolioKind {
+    Portfolio,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortfolioManifestLeg {
+    symbol: String,
+    bars_xxh3_128: String,
+    quote_currency: Option<String>,
 }
 
 pub(crate) fn executable_hash() -> Result<String> {
@@ -64,7 +89,17 @@ impl RunManifest {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_reader(File::open(path)?)?)
+        #[derive(Deserialize)]
+        struct ManifestKind {
+            kind: Option<String>,
+        }
+        let manifest = fs::read(path)?;
+        let discriminator: ManifestKind = serde_json::from_slice(&manifest)?;
+        ensure!(
+            discriminator.kind.as_deref() != Some("portfolio"),
+            "Use qbt portfolio --manifest"
+        );
+        Ok(serde_json::from_slice(&manifest)?)
     }
 
     pub fn verify(&self, series: &PriceSeries) -> Result<()> {
@@ -95,11 +130,93 @@ impl RunManifest {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::to_vec_pretty(self)?;
-        let mut file = File::create_new(path).context("Choose a new manifest path")?;
-        file.write_all(&json)?;
+        save_manifest(path, self)
+    }
+}
+
+impl PortfolioManifest {
+    pub fn new(spec: PortfolioSpec, series: &[PriceSeries]) -> Result<Self> {
+        ensure!(
+            spec.legs.len() == series.len(),
+            "Portfolio manifest leg count mismatch"
+        );
+        let legs = spec
+            .legs
+            .iter()
+            .zip(series)
+            .map(|(leg, data)| PortfolioManifestLeg {
+                symbol: leg.symbol.clone(),
+                bars_xxh3_128: bars_hash(data),
+                quote_currency: leg.quote_currency.clone(),
+            })
+            .collect();
+        Ok(Self {
+            version: 1,
+            kind: PortfolioKind::Portfolio,
+            executable_xxh3_128: executable_hash()?,
+            legs,
+            spec,
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_reader(File::open(path)?)?)
+    }
+
+    pub fn verify(&self, series: &[PriceSeries]) -> Result<()> {
+        ensure!(
+            self.version == 1,
+            "Unsupported manifest version {} (this QBT reads version 1)",
+            self.version
+        );
+        ensure!(
+            self.spec.version == PortfolioSpec::VERSION,
+            "Unsupported portfolio spec version {} (this QBT reads version {})",
+            self.spec.version,
+            PortfolioSpec::VERSION
+        );
+        ensure!(
+            self.legs.len() == self.spec.legs.len() && self.legs.len() == series.len(),
+            "Portfolio manifest leg count mismatch"
+        );
+        for ((saved, spec), data) in self.legs.iter().zip(&self.spec.legs).zip(series) {
+            ensure!(
+                saved.symbol == spec.symbol && saved.symbol == data.symbol,
+                "Leg {}: portfolio manifest symbol does not match the spec",
+                spec.symbol
+            );
+            ensure!(
+                saved.quote_currency == spec.quote_currency,
+                "Leg {}: portfolio manifest quote currency does not match the spec",
+                spec.symbol
+            );
+            let bars = bars_hash(data);
+            ensure!(
+                saved.bars_xxh3_128 == bars,
+                "Leg {}: Dataset mismatch: manifest expects {}, input hashes to {bars}",
+                spec.symbol,
+                saved.bars_xxh3_128
+            );
+        }
+        let executable = executable_hash()?;
+        ensure!(
+            self.executable_xxh3_128 == executable,
+            "QBT build mismatch: manifest was saved by build {}, this binary is {executable}",
+            self.executable_xxh3_128
+        );
         Ok(())
     }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        save_manifest(path, self)
+    }
+}
+
+fn save_manifest(path: &Path, manifest: &impl Serialize) -> Result<()> {
+    let json = serde_json::to_vec_pretty(manifest)?;
+    let mut file = File::create_new(path).context("Choose a new manifest path")?;
+    file.write_all(&json)?;
+    Ok(())
 }
 
 fn resolved(path: &Path) -> Result<PathBuf> {

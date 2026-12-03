@@ -240,6 +240,20 @@ qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
 
 The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
 
+### Multi-asset portfolios
+
+Run the BTC DCA and ETH MomentumSMA strategies in [the example spec](examples/portfolio.json) on one shared cash account. Supply a separate CSV or Parquet file for every symbol, with prices expressed in the same quote currency.
+
+```bash
+qbt portfolio --spec examples/portfolio.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output portfolio.html --ledger orders.csv --summary summary.json --equity equity.json \
+  --save-manifest portfolio-run.json
+qbt portfolio --manifest portfolio-run.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output replay.html --ledger replay-orders.csv
+```
+
+The spec sets execution priority through its leg order, independent of the order of the input flags. By default, each leg must have the same timestamp grid; set `"missing_bars": "skip"` to carry its last close through gaps and trade on its next available bar. The HTML report has a combined equity curve and a Legs table, and the ledger starts with the symbol column. The manifest embeds the spec, quote currencies and per-leg hashes of the parsed bars. Replay uses the same QBT build and verifies every input before writing outputs. Portfolio mode does not support external cash flows.
+
 ### External cash flows
 
 Add `--cash-flows flows.csv` to `qbt run` or `qbt walk-forward` to model deposits and withdrawals independently of orders and fees. Use a `timestamp,amount` header and ISO 8601 timestamps (the same format as the price CSV):
