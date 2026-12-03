@@ -51,6 +51,11 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <label>Buy amount <input id="rule-amount" type="number" required min="0" step="any" value="100"></label>
 <p>Qualifying orders execute at the next hourly open.</p>
 </fieldset>
+<fieldset id="document-editor" disabled hidden><legend>Build a rule</legend>
+<div id="document-editor-fields"></div>
+<p id="rule-validation-status" aria-live="polite"></p>
+<button type="button" id="download-rule">Download rule JSON</button>
+</fieldset>
 <label>Daily buy limit <input name="daily_limit" type="number" step="any" min="0" placeholder="Unlimited"></label>
 <label>Minimum order <input name="min_notional" type="number" step="any" min="0" placeholder="No minimum"></label>
 </div>

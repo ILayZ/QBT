@@ -1,15 +1,18 @@
 """Exercise the local workspace against the running API and worker in CI."""
 import csv
 import hashlib
+import json
 import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from shared import LOCAL_PROJECT_ID, connect
+from shared import BINARY, LOCAL_PROJECT_ID, connect
 
 pytestmark = [pytest.mark.db, pytest.mark.browser]
 
@@ -19,7 +22,8 @@ def verify_strategy_fields(page):
     strategy = page.get_by_label("Strategy", exact=True)
     expect(strategy).to_have_value(catalog["default_strategy"])
     assert strategy.locator("option").evaluate_all("(options) => options.map(option => option.value)") == [
-        *(item["id"] for item in catalog["strategies"]), catalog["user_rule_id"], catalog["comparison_id"]
+        *(item["id"] for item in catalog["strategies"]), catalog["user_rule_id"],
+        "rule-document", catalog["comparison_id"]
     ]
     page.get_by_text("Execution and strategy settings", exact=True).click()
     selected = {item["id"]: set(item["parameter_ids"]) for item in catalog["strategies"]}
@@ -216,6 +220,146 @@ def verify_rule_workflow(page):
     page.goto(base + "/?run=" + original["id"])
     repeated = run("Repeat exactly")
     assert repeated["resolved_spec"] == original["resolved_spec"]
+
+
+def verify_rule_document_workflow(page):
+    base = "http://127.0.0.1:8765"
+    page.goto(base)
+    csv_path = Path("data/sample_btc_1h.csv")
+    uploaded = page.request.post(
+        base + "/v1/datasets", data=csv_path.read_bytes(),
+        headers={"X-QBT-Request": "1", "Content-Type": "text/csv"},
+    )
+    assert uploaded.status == 201, uploaded.text()
+    dataset = uploaded.json()["id"]
+    page.reload()
+    page.locator("#dataset").select_option(dataset)
+    page.get_by_label("Strategy", exact=True).select_option(label="Build a rule")
+    page.get_by_label("Initial capital").fill("1800")
+    editor = page.locator("#document-editor")
+    start = page.get_by_role("button", name="Start backtest", exact=True)
+
+    def node(path):
+        return editor.locator(f'[data-path="{path}"]')
+
+    def op(path, value):
+        node(path).locator(":scope > label").get_by_label("Operator").select_option(value)
+
+    root = "entry.when"
+    op(root, "and")
+    add_condition = node(root).get_by_role("button", name="Add condition", exact=True)
+    add_condition.click()
+    third = node(root + ".args[2]")
+    expect(third).to_be_visible()
+    third.get_by_role("button", name="Remove", exact=True).click()
+    expect(third).to_have_count(0)
+    assert all(button.is_disabled() for button in node(root).get_by_role("button", name="Remove", exact=True).all())
+    exit_rule = editor.get_by_label("Exit rule", exact=True)
+    exit_rule.check()
+    expect(node("exit.when")).to_be_visible()
+    exit_rule.uncheck()
+    expect(node("exit.when")).to_have_count(0)
+    first = root + ".args[0]"
+    second = root + ".args[1]"
+    op(first + ".right", "indicator")
+    sma = node(first + ".right")
+    sma.get_by_label("Indicator", exact=True).select_option("sma")
+    sma.get_by_label("Period", exact=True).fill("20")
+    op(second, "lt")
+    op(second + ".left", "indicator")
+    rsi = node(second + ".left")
+    rsi.get_by_label("Indicator", exact=True).select_option("rsi")
+    rsi.get_by_label("Period", exact=True).fill("14")
+    op(second + ".right", "const")
+    node(second + ".right").get_by_label("Value", exact=True).fill("70")
+    expect(start).to_be_enabled()
+
+    def recent_runs():
+        return page.request.get(base + "/v1/runs?limit=100").json()["runs"]
+
+    before = len(recent_runs())
+    sma.get_by_label("Period", exact=True).fill("0")
+    expect(start).to_be_disabled()
+    expect(sma.locator(".field-error")).to_contain_text("period must be between")
+    expect(sma).to_have_attribute("aria-invalid", "true")
+    page.locator("form").evaluate("(form) => form.requestSubmit()")
+    assert len(recent_runs()) == before
+    sma.get_by_label("Period", exact=True).fill("20")
+    expect(start).to_be_enabled()
+    expect(sma.locator(".field-error")).to_have_count(0)
+
+    def reject_rule(route):
+        route.fulfill(status=422, json={"detail": [{
+            "loc": ["body", "options", "rule", "entry", "when", "args", 0, "right", "spec", "period"],
+            "msg": "Test submission validation", "type": "rule_document",
+        }]})
+
+    page.route("**/v1/runs", reject_rule)
+    start.click()
+    expect(sma.locator(".field-error")).to_have_text("Test submission validation")
+    expect(start).to_be_disabled()
+    page.unroute("**/v1/runs", reject_rule)
+    sma.get_by_label("Period", exact=True).fill("21")
+    sma.get_by_label("Period", exact=True).fill("20")
+    expect(start).to_be_enabled()
+
+    def submit(button, endpoint):
+        with page.expect_response(
+            lambda response: urlsplit(response.url).path == endpoint and response.request.method == "POST"
+        ) as received:
+            page.get_by_role("button", name=button, exact=True).click()
+        response = received.value
+        assert response.status == 202, response.text()
+        run_id = response.json()["id"]
+        expect(page).to_have_url(base + "/?run=" + run_id)
+        expect(page.get_by_role("status")).to_have_text("succeeded", timeout=90000)
+        return page.request.get(base + "/v1/runs/" + run_id).json()
+
+    original = submit("Start backtest", "/v1/runs")
+    assert original["options"]["rule"]["revision"] == 1
+    assert original["options"]["rule"]["entry"]["when"]["args"][1] == {
+        "op": "lt", "left": {"op": "indicator", "spec": {"indicator": "rsi", "period": 14}, "source": "close"},
+        "right": {"op": "const", "value": 70},
+    }
+
+    read_only = page.get_by_role("region", name="Rule document (read-only)")
+    expect(read_only).to_be_visible()
+    controls = read_only.locator("input, select, button")
+    assert controls.count() > 0
+    assert all(controls.nth(i).is_disabled() for i in range(controls.count()))
+    assert read_only.locator("pre").count() == 0
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory)
+        with page.expect_download() as downloaded:
+            editor.get_by_role("button", name="Download rule JSON").click()
+        assert downloaded.value.suggested_filename == "CustomRule-r1.json"
+        rule_path = path / downloaded.value.suggested_filename
+        downloaded.value.save_as(rule_path)
+        assert json.loads(rule_path.read_bytes()) == original["options"]["rule"]
+        ledger = path / "orders.csv"
+        subprocess.run(
+            [BINARY, "run", "--strategy", "@" + str(rule_path), "--input", csv_path,
+             "--capital", "1800", "--ledger", ledger, "--output", path / "report.html"],
+            check=True, capture_output=True,
+        )
+        with page.expect_download() as downloaded_ledger:
+            page.get_by_role("link", name="Download order ledger").click()
+        assert Path(downloaded_ledger.value.path()).read_bytes() == ledger.read_bytes()
+
+    page.get_by_role("button", name="Edit a copy", exact=True).click()
+    revision = editor.get_by_label("Revision", exact=True)
+    expect(revision).to_have_value("1")
+    sma.get_by_label("Period", exact=True).fill("22")
+    expect(revision).to_have_value("2")
+    sma.get_by_label("Period", exact=True).fill("23")
+    expect(revision).to_have_value("2")
+    revised = submit("Start backtest", "/v1/runs")
+    assert revised["options"]["rule"]["revision"] == 2
+    assert revised["options"]["rule"]["entry"]["when"]["args"][0]["right"]["spec"]["period"] == 23
+    repeated = submit("Repeat exactly", f"/v1/runs/{revised['id']}/repeat")
+    assert repeated["resolved_spec"] == revised["resolved_spec"]
+    assert read_only.locator("input:enabled, select:enabled, button:enabled").count() == 0
 
 
 def run(playwright):
@@ -562,6 +706,7 @@ def run(playwright):
     verify_dataset_validation(page)
     page.unroute_all()
     verify_rule_workflow(page)
+    verify_rule_document_workflow(page)
     browser.close()
 
 

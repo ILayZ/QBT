@@ -1,3 +1,5 @@
+import {createRuleEditor} from "./rule-editor.js";
+
 const executionFields = [
   ["Initial capital", "initial_capital", "capital"],
   ["Fee (fraction)", "trading_fee", "fee"],
@@ -41,22 +43,22 @@ function addFields(list, fields, resolved, options) {
   }
 }
 
-export function renderSettings(section, run) {
+export function renderSettings(section, run, ruleCatalog) {
   section.hidden = !run;
   const settings = section.querySelector("dl");
   const parameters = section.querySelector("details");
   const strategies = parameters.querySelector("div");
-  let ruleView = section.querySelector("pre[data-rule-document]");
+  let ruleView = section.querySelector("[data-rule-document]");
   if (!ruleView) {
-    ruleView = document.createElement("pre");
+    ruleView = document.createElement("section");
     ruleView.dataset.ruleDocument = "true";
-    ruleView.setAttribute("aria-label", "Rule document JSON");
+    ruleView.setAttribute("aria-label", "Rule document (read-only)");
     settings.after(ruleView);
   }
   settings.replaceChildren();
   strategies.replaceChildren();
   ruleView.hidden = true;
-  ruleView.textContent = "";
+  ruleView.replaceChildren();
   parameters.open = false;
   if (!run) return;
 
@@ -70,8 +72,10 @@ export function renderSettings(section, run) {
   if (options.rule?.schema) {
     addSetting(settings, "Revision", options.rule.revision);
     addSetting(settings, "Position", options.rule.position ?? "accumulate");
-    ruleView.textContent = JSON.stringify(options.rule, null, 2);
-    ruleView.hidden = false;
+    if (ruleCatalog) {
+      createRuleEditor(ruleView, ruleCatalog, {readOnly: true}).load(options.rule);
+      ruleView.hidden = false;
+    }
   }
   addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
   addFields(settings, executionFields, spec?.config, options);
