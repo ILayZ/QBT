@@ -696,6 +696,11 @@ fn render(
         },
         |event| progress.simulation(event),
     )?;
+    for result in &results {
+        for warning in qbt_report::strategy_warnings(result) {
+            eprintln!("warning: {}: {warning}", result.strategy_name);
+        }
+    }
     progress.rendering();
     if let Some(w) = &mut ledger {
         w.flush()?;

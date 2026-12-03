@@ -9,6 +9,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub fn strategy_warnings(result: &BacktestResult) -> Vec<String> {
+    if result.executed_orders == Some(0) && result.below_minimum_buys > 0 {
+        vec!["no fills: every buy was below min_notional".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// HTML report generator
 pub struct HtmlReport;
 
@@ -58,6 +66,8 @@ struct ComparisonPortfolio {
     mean_asset_weight: f64,
     skipped_buys: usize,
     below_minimum_buys: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     equity: Vec<f64>,
 }
 
@@ -123,6 +133,7 @@ impl ReportData {
                         mean_asset_weight: r.mean_asset_weight.unwrap_or_default(),
                         skipped_buys: r.skipped_buys,
                         below_minimum_buys: r.below_minimum_buys,
+                        warnings: strategy_warnings(r),
                         equity: r.equity_curve.clone(),
                     })
                     .collect(),
@@ -403,8 +414,20 @@ fn comparison_section(
             r.below_minimum_buys
         )?;
     }
+    let warnings: String = results
+        .iter()
+        .flat_map(|result| {
+            result.warnings.iter().map(move |warning| {
+                format!(
+                    "<p><strong>{}</strong>: {}</p>",
+                    escape_html(&result.name),
+                    escape_html(warning)
+                )
+            })
+        })
+        .collect();
     Ok(format!(
-        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs {} ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>",
+        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs {} ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table>{warnings}</section>",
         escape_html(baseline_name)
     ))
 }
@@ -650,5 +673,53 @@ mod tests {
             escape_html(r#"<a href="x" title='y'>&</a>"#),
             "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn below_minimum_without_fills_warns_in_json_and_comparison_html() {
+        use serde_json::{Value, json};
+
+        let result = |name: &str, executed_orders, below_minimum_buys| BacktestResult {
+            strategy_name: name.into(),
+            mean_asset_weight: None,
+            dip_reserve: None,
+            max_reserve_wait_hours: 0,
+            skipped_buys: below_minimum_buys,
+            below_minimum_buys,
+            initial_capital: 100.0,
+            final_value: 100.0,
+            total_return: 0.0,
+            cagr: 0.0,
+            sharpe_ratio: None,
+            sortino_ratio: None,
+            calmar_ratio: None,
+            max_drawdown: 0.0,
+            ulcer_index: 0.0,
+            win_rate: None,
+            profit_factor: None,
+            num_trades: 0,
+            executed_orders,
+            equity_curve: vec![100.0],
+            trade_log: Vec::new(),
+        };
+        let no_fills = result("VolAdjustedDCA<&>", Some(0), 4);
+        let normal = result("DCA", Some(1), 0);
+        let summary_path =
+            std::env::temp_dir().join(format!("qbt-report-warnings-{}.json", std::process::id()));
+
+        json::summary(&summary_path, &[no_fills.clone(), normal.clone()]).unwrap();
+        let summary: Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(
+            summary["portfolios"][0]["warnings"],
+            json!(["no fills: every buy was below min_notional"])
+        );
+        assert!(summary["portfolios"][1].get("warnings").is_none());
+
+        let report = ReportData::new(&[no_fills], true).unwrap();
+        let html = report.render().unwrap();
+        assert!(html.contains("<strong>VolAdjustedDCA&lt;&amp;&gt;</strong>: no fills: every buy was below min_notional"));
+        assert!(html.contains("<tr><td>VolAdjustedDCA&lt;&amp;&gt;</td>"));
+        std::fs::remove_file(summary_path).unwrap();
     }
 }
