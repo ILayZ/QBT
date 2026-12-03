@@ -1,4 +1,4 @@
-mod execution;
+pub(crate) mod execution;
 
 use crate::data::{PriceSeries, Timeframe};
 use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio};
@@ -15,9 +15,9 @@ use tracing::{info, instrument};
 pub(crate) struct StrategyRun<'a> {
     name: &'a str,
     strategy: Option<&'a Strategy>,
-    runtime: Box<dyn StrategyRuntime>,
-    position_policy: PositionPolicy,
-    allocation: Option<f64>,
+    pub(crate) runtime: Box<dyn StrategyRuntime>,
+    pub(crate) position_policy: PositionPolicy,
+    pub(crate) allocation: Option<f64>,
 }
 
 impl<'a> StrategyRun<'a> {
@@ -52,13 +52,13 @@ pub(crate) struct Lot {
 
 #[derive(Debug)]
 pub(crate) struct Portfolio {
-    cash: f64,
+    pub(crate) cash: f64,
     lots: Vec<Lot>,
-    position_quantity: f64,
+    pub(crate) position_quantity: f64,
 }
 
 impl Portfolio {
-    fn new(cash: f64) -> Self {
+    pub(crate) fn new(cash: f64) -> Self {
         Self {
             cash,
             lots: Vec::new(),
@@ -202,6 +202,21 @@ impl Default for BacktestConfig {
     }
 }
 
+impl BacktestConfig {
+    pub(crate) fn validate_account(&self) -> anyhow::Result<()> {
+        if !self.initial_capital.is_finite() || self.initial_capital <= 0.0 {
+            anyhow::bail!("Initial capital must be positive");
+        }
+        if !(0.0..1.0).contains(&self.trading_fee) {
+            anyhow::bail!("Trading fee must be in [0, 1)");
+        }
+        if !(0.0..1.0).contains(&self.slippage) {
+            anyhow::bail!("Slippage must be in [0, 1)");
+        }
+        self.execution.validate()
+    }
+}
+
 /// Fixed-parameter window evaluation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalkForwardConfig {
@@ -251,6 +266,21 @@ pub struct BuyBudget {
     pub min_notional: Option<f64>,
     pub include_fees: bool,
     pub entry_amount: Option<f64>,
+}
+
+impl BuyBudget {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        for value in [self.daily_limit, self.entry_amount, self.min_notional]
+            .into_iter()
+            .flatten()
+        {
+            anyhow::ensure!(
+                value.is_finite() && value > 0.0,
+                "Budget must be finite and positive"
+            );
+        }
+        Ok(())
+    }
 }
 
 pub struct OrderEvent {
@@ -311,6 +341,8 @@ impl Backtester {
         mut record: impl FnMut(OrderEvent) -> Result<()>,
         mut progress: impl FnMut(usize),
     ) -> Result<BacktestResult> {
+        budget.validate()?;
+        self.config.validate_account()?;
         let StrategyRun {
             name: strategy_name,
             strategy,
@@ -319,25 +351,6 @@ impl Backtester {
             allocation,
         } = run;
         runtime.set_schedule_offset(trade_from);
-        for value in [budget.daily_limit, budget.entry_amount, budget.min_notional]
-            .into_iter()
-            .flatten()
-        {
-            anyhow::ensure!(
-                value.is_finite() && value > 0.0,
-                "Budget must be finite and positive"
-            );
-        }
-        if !self.config.initial_capital.is_finite() || self.config.initial_capital <= 0.0 {
-            anyhow::bail!("Initial capital must be positive");
-        }
-        if !(0.0..1.0).contains(&self.config.trading_fee) {
-            anyhow::bail!("Trading fee must be in [0, 1)");
-        }
-        if !(0.0..1.0).contains(&self.config.slippage) {
-            anyhow::bail!("Slippage must be in [0, 1)");
-        }
-        self.config.execution.validate()?;
         let timeframe = self.config.timeframe;
         series.validate_with(timeframe)?;
         anyhow::ensure!(
@@ -605,7 +618,7 @@ impl Backtester {
     }
 }
 
-fn calculate_metrics(
+pub(crate) fn calculate_metrics(
     equity: &[f64],
     trades: &[Trade],
     risk_free_rate: f64,
