@@ -21,7 +21,7 @@ with Client() as client:
     client.download_artifact(run["id"], "report.html", "report.html")
 ```
 
-For shared mode, pass the account ID, token and project ID:
+For shared mode, pass the account ID, token and project ID. This SDK example reads the project from `QBT_PROJECT_ID`. The MCP server reads `QBT_PROJECT`.
 
 ```python
 import os
@@ -41,7 +41,7 @@ Submissions generate an idempotency key before the first request and return it
 along with the run ID and state. The same key is used for automatic retries. To
 resume after an ambiguous failure across calls or process restarts, generate and
 save your own key beforehand, then pass the same key with the same submission.
-Retries use exponential backoff for transport failures and HTTP 502, 503 or 504.
+Retries use exponential backoff for transport failures and HTTP 429, 502, 503 or 504.
 `repeat()` sends one request because each successful repeat creates a new run.
 
 `QBTError` exposes `status` and `detail`. Polling raises `RunFailed` for a failed or

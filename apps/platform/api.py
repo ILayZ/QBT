@@ -267,9 +267,15 @@ def inspect_dataset(content, file_format):
         path = Path(tmp) / f"input.{file_format}"
         path.write_bytes(content)
         try:
-            result = subprocess.run([str(BINARY), "inspect-dataset", "--input", str(path)],
-                                    capture_output=True, text=True, errors="replace", timeout=30,
-                                    env={**os.environ, "RUST_BACKTRACE": "0"})
+            command = [str(BINARY), "inspect-dataset", "--input", str(path)]
+            settings = dict(capture_output=True, text=True, errors="replace", timeout=30,
+                            env={**os.environ, "RUST_BACKTRACE": "0"})
+            result = subprocess.run([*command, "--timeframe", "auto"], **settings)
+            if result.returncode and result.stderr.startswith((
+                "Error: At least two bars are required", "Error: Unsupported bar gap",
+            )):
+                # Preserve single-bar uploads and the original hourly validation diagnostics.
+                result = subprocess.run(command, **settings)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Dataset validation timed out") from exc
     if result.returncode:
@@ -389,16 +395,21 @@ def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
     return dataset_metadata(row)
 
 
+BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1}
+
+
 def freeze_run(dataset, options):
+    timeframe = (dataset["validation"] or {}).get("timeframe", "1h")
     windows = options.get("windows")
     if windows:
         if options["strategy"] == COMPARISON_ID:
             raise HTTPException(422, "Select one strategy for walk-forward")
         if dataset["validation"] is None:
             raise HTTPException(422, "Validate this dataset before evaluating windows")
-        required = (windows["train_months"] + windows["test_months"]) * 720
+        required = (windows["train_months"] + windows["test_months"]) * 30 * BARS_PER_DAY[timeframe]
         if dataset["validation"]["row_count"] < required:
-            raise HTTPException(422, f"Walk-forward requires at least {required} hourly bars")
+            interval = "hourly" if timeframe == "1h" else timeframe
+            raise HTTPException(422, f"Walk-forward requires at least {required} {interval} bars")
     if dataset["validation"] is None:
         if options.get("rule"):
             raise HTTPException(422, "Validate this dataset before submitting a user rule")
@@ -409,6 +420,8 @@ def freeze_run(dataset, options):
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
         flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
+        if timeframe != "1h":
+            flags.extend(["--timeframe", timeframe])
         try:
             result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
                                      "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
