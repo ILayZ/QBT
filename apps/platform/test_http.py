@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -17,8 +18,13 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import pytest
+from fastapi import Request as ASGIRequest
+from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
 
-from shared import LOCAL_PROJECT_ID, connect
+from migrations import MIGRATIONS
+from shared import LOCAL_PROJECT_ID, JsonLogFormatter, connect
+from test_migrations import scratch_database
 
 pytestmark = pytest.mark.db
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -138,12 +144,18 @@ def verify_frozen_defaults(dataset):
 
     app.state.build = BUILD
     app.state.project_quotas = project_quotas(False)
+    def direct_submit(submission, idempotency_key=None):
+        req = ASGIRequest({"type": "http"})
+        result = submit(req, submission, LOCAL_PROJECT_ID, idempotency_key)
+        assert req.state.run_id == result["id"]
+        return result
+
     key = uuid4().hex
-    original = submit(Submission(dataset=dataset), LOCAL_PROJECT_ID, [key])
+    original = direct_submit(Submission(dataset=dataset), [key])
     changed = create_model("ChangedDefaults", __base__=Options, capital=(float, 5000.0))
     new_submission = Submission(dataset=dataset, options=changed())
-    assert submit(new_submission, LOCAL_PROJECT_ID, [key])["id"] == original["id"]
-    new_run = submit(new_submission, LOCAL_PROJECT_ID)
+    assert direct_submit(new_submission, [key])["id"] == original["id"]
+    new_run = direct_submit(new_submission)
     original_url = f"/v1/runs/{original['id']}"
     repeated = json.loads(request(original_url + "/repeat", b"", expected_status=202))
     results = []
@@ -318,6 +330,7 @@ def verify_local_guards(dataset):
     rejected(Request(BASE + "/v1/runs/validate", data=body,
                      headers={**json_headers, "X-QBT-Request": "1", "Host": "evil.test"}), 400)
     rejected(Request(BASE + "/healthz", headers={"Host": "evil.test:8765"}), 400)
+    rejected(Request(BASE + "/metrics", headers={"Host": "evil.test:8765"}), 400)
     with urlopen(BASE + "/", timeout=10) as response:
         assert response.headers["Content-Security-Policy"] == "default-src 'self'; frame-ancestors 'none'"
         assert response.headers["Referrer-Policy"] == "no-referrer"
@@ -428,11 +441,48 @@ def verify_rule_documents(dataset):
 
     with tempfile.TemporaryDirectory() as directory:
         local_ledger = Path(directory) / "orders.csv"
+        # Keep the CLI's HTML side output alongside the scratch ledger, not in the checkout.
         subprocess.run([
             BINARY, "run", "--strategy", "@" + str(root / "examples/rules/sma-cross.json"),
             "--input", str(root / "data/sample_btc_1h.csv"), "--capital", "1800", "--ledger", str(local_ledger),
+            "--output", str(Path(directory) / "report.html"),
         ], check=True)
         assert first_ledger == local_ledger.read_bytes()
+
+
+def metrics_samples():
+    with urlopen(BASE + "/metrics", timeout=10) as response:
+        assert response.headers["Content-Type"].startswith("text/plain")
+        assert response.headers["Cache-Control"] == "private, no-store"
+        content = response.read().decode()
+    return {(sample.name, tuple(sorted(sample.labels.items()))): sample.value
+            for metric in text_string_to_metric_families(content) for sample in metric.samples}
+
+
+def verify_observability(run_id):
+    client_id = "http-smoke-test"
+    for supplied, expected in ((client_id, client_id), ("abc def", None), ("a" * 129, None)):
+        req = Request(f"{BASE}/v1/runs/{run_id}?diagnostic=not-a-label", headers={"X-Request-ID": supplied})
+        with urlopen(req, timeout=10) as response:
+            echoed = response.headers["X-Request-ID"]
+            if expected:
+                assert echoed == expected
+            else:
+                assert len(echoed) == 32 and int(echoed, 16)
+    with urlopen(BASE + "/readyz", timeout=10) as response:
+        assert response.status == 200 and json.load(response) == {"status": "ready"}
+        assert len(response.headers["X-Request-ID"]) == 32
+    assert request("/unmatched-probe", expected_status=404)
+    samples = metrics_samples()
+    assert samples["qbt_runs", (("state", "succeeded"),)] > 0
+    assert samples["qbt_run_duration_seconds", (("state", "succeeded"),)] >= 0
+    assert samples["qbt_queue_oldest_seconds", ()] >= 0
+    assert samples["qbt_http_request_seconds_count", ()] > 0
+    run_route = (("method", "GET"), ("route", "/v1/runs/{run_id}"), ("status", "200"))
+    assert samples["qbt_http_requests_total", run_route] > 0
+    assert samples["qbt_http_requests_total", (("method", "GET"), ("route", "unmatched"), ("status", "404"))] > 0
+    assert all(run_id not in str(labels) and client_id not in str(labels) and "not-a-label" not in str(labels)
+               for _, labels in samples)
 
 
 def main():
@@ -467,6 +517,7 @@ def main():
     assert json.loads(request("/v1/datasets"))["datasets"].count(sample) == 1
     snapshot = verify_run_validation(sample["id"], options)
     status = run(sample["id"], "succeeded", options)
+    verify_observability(status["id"])
     assert status["resolved_spec"] == snapshot
     assert status["symbol"] == "BTC" and status["quote_currency"] == "USD"
     files = status["artifacts"]
@@ -555,6 +606,8 @@ def main():
     assert json.loads(request(f"/v1/datasets/{legacy_id}"))["schema_version"] is None
     failed = run(legacy_id, "failed", {})
     assert failed["error"] and not failed["artifacts"]
+    failure_class = failed["error_class"]
+    assert metrics_samples()["qbt_run_failures", (("error_class", failure_class),)] > 0
     try:
         request(f"/v1/runs/{failed['id']}/artifacts/report.html")
     except HTTPError as exc:
@@ -568,6 +621,43 @@ def main():
     verify_rule_documents(sample["id"])
     verify_frozen_defaults(sample["id"])
     verify_windows(sample["id"])
+
+
+def test_readiness_rejects_build_and_schema_mismatches(monkeypatch):
+    import api
+
+    with scratch_database():
+        monkeypatch.setenv("QBT_ALLOWED_HOSTS", "testserver")
+        with TestClient(api.app) as client:
+            assert client.get("/readyz").status_code == 200
+            with monkeypatch.context() as patch:
+                patch.setattr(api, "build_id", lambda: "different")
+                assert client.get("/readyz").status_code == 503
+                assert client.get("/healthz").status_code == 200
+
+            unknown = MIGRATIONS[-1][0] + 1
+            with connect() as db:
+                db.execute("INSERT INTO qbt_schema_migrations (version, name) VALUES (%s, 'future')", (unknown,))
+            assert client.get("/readyz").status_code == 503
+            assert client.get("/healthz").status_code == 200
+            with connect() as db:
+                db.execute("DELETE FROM qbt_schema_migrations WHERE version = %s", (unknown,))
+                db.execute("DELETE FROM qbt_schema_migrations WHERE version = %s", (MIGRATIONS[-1][0],))
+            assert client.get("/readyz").status_code == 503
+            assert client.get("/healthz").status_code == 200
+
+
+def test_json_log_format():
+    record = logging.makeLogRecord({
+        "name": "qbt.api", "levelname": "INFO", "msg": "request", "request_id": "test-id",
+        "run_id": uuid4(), "method": "POST", "route": "/v1/runs", "status": 202, "duration_seconds": 0.01,
+    })
+    result = json.loads(JsonLogFormatter().format(record))
+    assert datetime.fromisoformat(result.pop("ts")).utcoffset().total_seconds() == 0
+    assert result == {
+        "logger": "qbt.api", "level": "INFO", "msg": "request", "request_id": "test-id",
+        "run_id": str(record.run_id), "method": "POST", "route": "/v1/runs", "status": 202, "duration_seconds": 0.01,
+    }
 
 
 def test_platform_http(platform_services):
