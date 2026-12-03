@@ -88,6 +88,7 @@ def reconcile(build, lease):
             INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp())
             ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
         """, (WORKER_ID, build))
+        db.execute("DELETE FROM qbt_workers WHERE last_seen < clock_timestamp() - interval '1 day'")
         db.execute("""
             WITH stranded AS (
                 SELECT r.id, r.build, r.state, r.expires_at FROM qbt_runs r
