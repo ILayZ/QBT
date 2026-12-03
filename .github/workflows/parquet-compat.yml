@@ -1,0 +1,57 @@
+name: Parquet compatibility
+
+on:
+  pull_request:
+    branches: [master, main, develop]
+    paths:
+      - .github/workflows/parquet-compat.yml
+      - Cargo.lock
+      - Cargo.toml
+      - 'crates/qbt-engine/**'
+      - 'apps/cli/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parquet-compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  legacy-reader:
+    name: Legacy reader and Arrow writer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # v0.1.0-alpha's CLI does not have a Parquet input or manifest command.
+      - name: Check out the last pre-migration develop baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 60f8fd270be80da76f0dea0380d3d458f7cd6108
+          path: legacy
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+
+      - name: Build the Polars-based CLI
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/qbt-legacy-target
+        working-directory: legacy
+        run: cargo build --release --locked -p qbt-cli
+
+      - name: Verify bidirectional Parquet compatibility
+        env:
+          QBT_LEGACY_BIN: ${{ runner.temp }}/qbt-legacy-target/release/qbt
+        run: |
+          cargo test --release --locked -p qbt-cli --test dataset_compat
+          cargo test --release --locked -p qbt-cli --test dataset_compat legacy_cli_reads_arrow_output -- --ignored

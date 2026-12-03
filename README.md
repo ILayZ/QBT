@@ -27,7 +27,7 @@ Fast, reproducible, and yours.
 - **Windowed evaluation** — each test window starts with fresh capital and indicators. The CLI uses fixed parameters. It reports mean window return and the fraction of profitable windows.
 - **Metrics:** total/annualized return, Sharpe, Sortino, max drawdown, win rate, profit factor, volatility.
 - **HTML report** — self-contained, shareable, with charts.
-- **Fast** — Rust + Polars; handles large datasets without notebooks.
+- **Fast** — Rust + Arrow; handles large datasets without notebooks.
 
 ## Install
 
@@ -132,7 +132,7 @@ timestamp,open,high,low,close,volume
 - `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive bars in ascending order at the selected timeframe.
 - A signal uses the current close and fills at the following open when funds and position allow. Equity is valued at each close. The final close signal expires.
 - Prices must be finite and positive. The low and high must contain both the open and the close. Volume must be finite and nonnegative.
-- Parquet uses the same column names with a datetime `timestamp` column.
+- Parquet uses the same column names with a datetime `timestamp` column and is limited to 10 million rows per file.
 
 The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
@@ -239,6 +239,21 @@ qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
 ```
 
 The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
+
+### External cash flows
+
+Add `--cash-flows flows.csv` to `qbt run` or `qbt walk-forward` to model deposits and withdrawals independently of orders and fees. Use a `timestamp,amount` header and ISO 8601 timestamps (the same format as the price CSV):
+
+```csv
+timestamp,amount
+2024-01-02T12:00:00Z,1000
+2024-01-03T12:00:00Z,-250
+```
+
+Use timestamps from your dataset, strictly increasing, with one finite nonzero amount per timestamp. Positive amounts deposit cash; negative amounts withdraw cash. The flow is applied at the bar open before fills. The first bar establishes the initial valuation and cannot execute flows. Walk-forward runs independently apply flows after the initial valuation of each test window through its last bar. A flow that cannot execute in any test window is rejected. Each window starts at the configured initial capital; a withdrawal larger than that window's available cash fails the whole run, even if a full run could fund it. A withdrawal does not directly reduce the DipDCA reserve, but DipDCA buys are capped by available cash. The optional ledger records flows with status `external` and side `deposit` or `withdrawal`, separate from executed orders. For these rows, `quantity` is the absolute cash amount in the quote currency, `price` and `fee` are zero, and `cash` is the balance after the flow. Saved run manifests embed flows; replay does not need the original cash-flow CSV.
+
+Use **TWR** (time-weighted return) to compare runs with flows. TWR compounds the bar returns after adjusting the starting value of each bar for its flow. Sharpe, Sortino, drawdown, ulcer, and Calmar use the adjusted returns or their compounded index; total return and CAGR still use the raw equity curve and include external flows. When flows are present, Calmar uses the CAGR of the TWR index divided by its maximum drawdown, not the reported raw CAGR. **XIRR** is the investor's annualized return using actual elapsed days on a 365-day year. It is `N/A` in HTML and `null` in JSON if there is no solution in the supported range or if the investor's cash-flow signs change more than once.
+
 
 ### Strategy catalog
 
