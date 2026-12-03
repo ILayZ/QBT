@@ -41,6 +41,7 @@ DATASET_FORMATS = {
 DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation", "source")
 DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
+UI_CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'"
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
 
@@ -191,10 +192,22 @@ class Submission(BaseModel):
     origin_run_id: UUID | None = None
 
 
+def allowed_hosts():
+    value = os.environ.get("QBT_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]")
+    return {host.strip().lower() for host in value.split(",") if host.strip()}
+
+
+def host_name(value):
+    if value.startswith("["):
+        return value[:value.find("]") + 1]
+    return value.split(":", 1)[0]
+
+
 @asynccontextmanager
 async def lifespan(app):
     initialize()
     app.state.shared_access = access_mode()
+    app.state.allowed_hosts = allowed_hosts()
     app.state.project_quotas = project_quotas(app.state.shared_access)
     app.state.build = BUILD
     yield
@@ -211,9 +224,17 @@ async def storage_unavailable(_request, _error):
 
 @app.middleware("http")
 async def private_responses(request, call_next):
-    response = await call_next(request)
+    if not request.app.state.shared_access and host_name(request.headers.get("host", "").lower()) not in request.app.state.allowed_hosts:
+        response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
+    else:
+        response = await call_next(request)
     if request.app.state.shared_access:
         response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    path = request.url.path
+    if path in {"/", "/ui"} or path.startswith("/ui/"):
+        response.headers["Content-Security-Policy"] = UI_CONTENT_SECURITY_POLICY
     return response
 
 

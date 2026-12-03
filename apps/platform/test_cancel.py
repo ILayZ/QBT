@@ -52,7 +52,7 @@ time.sleep(120)
     browser = playwright.chromium.launch(executable_path=shutil.which("google-chrome") or shutil.which("chromium"))
     page = browser.new_page()
     http = page.request
-    dataset = http.post(f"{BASE}/v1/datasets", headers={"Content-Type": "text/csv"},
+    dataset = http.post(f"{BASE}/v1/datasets", headers={"Content-Type": "text/csv", "X-QBT-Request": "1"},
                         data=Path("data/sample_btc_1h.csv").read_bytes()).json()["id"]
     queued = enqueue(build, dataset)
     page.goto(BASE + "/?run=" + queued.rsplit("/", 1)[1])
@@ -63,7 +63,7 @@ time.sleep(120)
     page.get_by_role("button", name="Cancel run").click()
     expect(page.get_by_role("status")).to_have_text("cancelled")
     expect(meter).to_be_hidden()
-    assert http.post(queued + "/cancel").ok
+    assert http.post(queued + "/cancel", headers={"X-QBT-Request": "1"}).ok
     assert http.get(queued).json()["artifacts"] == {}
 
     running = enqueue(build, dataset)
@@ -77,7 +77,7 @@ time.sleep(120)
         expect(meter).to_have_attribute("value", "1")
         expect(page.get_by_text("1 of 10 bars")).to_be_visible()
         assert http.get(running).json()["state"] == "running"
-        assert http.post(running + "/cancel").ok
+        assert http.post(running + "/cancel", headers={"X-QBT-Request": "1"}).ok
         expect(page.get_by_role("status")).to_have_text("cancelled")
         expect(meter).to_be_hidden()
         wait_until(lambda: not Path(f"/proc/{pid}").exists())
@@ -86,7 +86,7 @@ time.sleep(120)
         assert worker.poll() is None
         with connect() as db:
             completed = db.execute("SELECT id FROM qbt_runs WHERE state = 'succeeded' LIMIT 1").fetchone()["id"]
-        assert http.post(f"{BASE}/v1/runs/{completed}/cancel").status == 409
+        assert http.post(f"{BASE}/v1/runs/{completed}/cancel", headers={"X-QBT-Request": "1"}).status == 409
         assert http.get(f"{BASE}/v1/runs/{completed}/artifacts/report.html").ok
     finally:
         worker.terminate()

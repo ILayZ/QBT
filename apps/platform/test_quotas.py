@@ -74,7 +74,7 @@ def running_api(quotas):
 
 
 def call(base, path, *, method="GET", status=200, raw=None, payload=None, headers=None):
-    request_headers = dict(headers or {})
+    request_headers = {"X-QBT-Request": "1", **(headers or {})}
     data = raw
     if raw is not None:
         request_headers["Content-Type"] = "text/csv"
@@ -93,7 +93,7 @@ def call(base, path, *, method="GET", status=200, raw=None, payload=None, header
 
 
 def post_status(base, path, *, raw=None, payload=None):
-    headers = {}
+    headers = {"X-QBT-Request": "1"}
     data = raw
     if raw is not None:
         headers["Content-Type"] = "text/csv"

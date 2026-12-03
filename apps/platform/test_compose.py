@@ -16,7 +16,7 @@ EXPECTED_ARTIFACTS = {"report.html", "orders.csv", "summary.json", "equity.json"
 
 
 def request(path, data=None, content_type="application/json"):
-    with urlopen(Request(BASE + path, data=data, headers={"Content-Type": content_type}), timeout=10) as response:
+    with urlopen(Request(BASE + path, data=data, headers={"Content-Type": content_type, "X-QBT-Request": "1"}), timeout=10) as response:
         return response.read()
 
 

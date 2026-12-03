@@ -85,7 +85,8 @@ class StorageDatabaseTest(unittest.TestCase):
                 db.execute(f"DROP SCHEMA {schema} CASCADE")
 
         self.addCleanup(drop_schema)
-        env = {"DATABASE_URL": make_conninfo(dsn, options=f"-c search_path={schema}"), "QBT_SHARED_ACCESS": "0"}
+        env = {"DATABASE_URL": make_conninfo(dsn, options=f"-c search_path={schema}"), "QBT_SHARED_ACCESS": "0",
+               "QBT_ALLOWED_HOSTS": "testserver"}
         self.enterContext(patch.dict(os.environ, env))
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = MemoryStore()
@@ -199,7 +200,7 @@ class StorageDatabaseTest(unittest.TestCase):
         def cancel(_key):
             self.store.after_put = None
             with TestClient(app) as client:
-                response = client.post(f"/v1/runs/{run_id}/cancel")
+                response = client.post(f"/v1/runs/{run_id}/cancel", headers={"X-QBT-Request": "1"})
                 self.assertEqual(response.status_code, 200, response.text)
 
         self.store.after_put = cancel
@@ -290,9 +291,11 @@ class StorageDatabaseTest(unittest.TestCase):
     def test_object_backed_run_replays_the_frozen_dataset(self):
         fixture = Path(__file__).with_name("fixtures") / "hourly.csv"
         with TestClient(app) as client:
-            upload = client.post("/v1/datasets", content=fixture.read_bytes(), headers={"Content-Type": "text/csv"})
+            upload = client.post("/v1/datasets", content=fixture.read_bytes(),
+                                 headers={"Content-Type": "text/csv", "X-QBT-Request": "1"})
             self.assertEqual(upload.status_code, 201, upload.text)
-            pending = client.post("/v1/runs", json={"dataset": upload.json()["id"]})
+            pending = client.post("/v1/runs", json={"dataset": upload.json()["id"]},
+                                  headers={"X-QBT-Request": "1"})
             self.assertEqual(pending.status_code, 202, pending.text)
             process(claim(BUILD, 30), Settings())
             url = f"/v1/runs/{pending.json()['id']}"
@@ -300,7 +303,7 @@ class StorageDatabaseTest(unittest.TestCase):
             self.assertEqual(original["state"], "succeeded", original)
             self.assertEqual(original["resolved_spec"]["dataset"], upload.json())
             self.assertEqual(set(original["artifacts"]), set(ARTIFACTS))
-            repeated = client.post(url + "/repeat")
+            repeated = client.post(url + "/repeat", headers={"X-QBT-Request": "1"})
             self.assertEqual(repeated.status_code, 202, repeated.text)
             process(claim(BUILD, 30), Settings())
             replay = client.get(f"/v1/runs/{repeated.json()['id']}").json()

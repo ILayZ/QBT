@@ -68,6 +68,9 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
                       x_qbt_request: Annotated[list[str] | None, Header()] = None):
     if len(request.query_params.getlist("project")) > 1:
         raise HTTPException(422, "Select one project")
+    # A required non-simple header stops cross-site pages from sending writes in either mode.
+    if request.method not in {"GET", "HEAD"} and x_qbt_request != ["1"]:
+        raise HTTPException(403, "Writes require X-QBT-Request: 1")
     if account_id is None:
         if project is not None and project != LOCAL_PROJECT_ID:
             raise HTTPException(404, "Unknown project")
@@ -83,9 +86,6 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
         """, (account_id, account_id, project, account_id)).fetchone()
     if row is None:
         raise HTTPException(404, "Unknown project")
-    # A required non-simple header protects mutations made with cached browser credentials.
-    if request.method not in {"GET", "HEAD"} and x_qbt_request != ["1"]:
-        raise HTTPException(403, "Shared writes require X-QBT-Request: 1")
     return ProjectAccess(project, "owner" if row["is_owner"] else "member")
 
 
