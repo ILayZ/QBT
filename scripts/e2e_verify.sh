@@ -4,7 +4,10 @@
 # Usage: ./scripts/e2e_verify.sh [path-to-binary]
 set -uo pipefail
 
-BIN="${1:-target/release/qbt}"
+PYTHON=${PYTHON:-python3}
+default_bin="target/release/qbt"
+if [[ ${OS:-} == Windows_NT ]]; then default_bin+=".exe"; fi
+BIN="${1:-$default_bin}"
 DATA="data/sample_btc_1h.csv"
 OUT_DIR=".e2e"
 mkdir -p "$OUT_DIR"
@@ -29,7 +32,7 @@ if [[ -x "$BIN" ]]; then
   fi
 fi
 
-if python3 scripts/check_bar_rule.py "$BIN"; then
+if "$PYTHON" scripts/check_bar_rule.py "$BIN"; then
   ok "versioned bar rule execution, validation and replay"
 else
   bad "versioned bar rule execution, validation and replay"
@@ -89,7 +92,7 @@ for mode in exclusive inclusive; do
   [[ "$mode" == inclusive ]] && flags+=(--limit-includes-fees)
   if "$BIN" run --input "$DATA" --strategy all --capital 1800 --order-amount 10 \
       --daily-limit 10 "${flags[@]}" --ledger "$OUT_DIR/orders.csv" --output "$OUT_DIR/all.html" &&
-      python3 scripts/check_budget.py "$DATA" "$OUT_DIR/orders.csv" "$OUT_DIR/all.html" "$mode"; then
+      "$PYTHON" scripts/check_budget.py "$DATA" "$OUT_DIR/orders.csv" "$OUT_DIR/all.html" "$mode"; then
     ok "daily limit and portfolio reconciliation ($mode)"
   else
     bad "daily limit and portfolio reconciliation ($mode)"
@@ -98,7 +101,7 @@ done
 
 if "$BIN" run --input "$DATA" --strategy all --capital 1800 --order-amount 10 \
     --daily-limit 10 --min-notional 1 --quote-currency USD --output "$OUT_DIR/min.html" --ledger "$OUT_DIR/min.csv" &&
-    python3 - "$OUT_DIR/min.html" "$OUT_DIR/min.csv" <<'PYTHON'
+    "$PYTHON" - "$OUT_DIR/min.html" "$OUT_DIR/min.csv" <<'PYTHON'
 import csv
 import hashlib
 import re
@@ -144,7 +147,7 @@ fi
 
 if "$BIN" run --input "$DATA" --strategy DipDCA --capital 1800 --order-amount 10 \
     --min-notional 1 --ledger "$OUT_DIR/dip.csv" --output "$OUT_DIR/dip.html" &&
-    python3 - "$DATA" "$OUT_DIR/dip.csv" "$OUT_DIR/dip.html" <<'PYTHON'
+    "$PYTHON" - "$DATA" "$OUT_DIR/dip.csv" "$OUT_DIR/dip.html" <<'PYTHON'
 import csv, math, sys
 from pathlib import Path
 
@@ -209,7 +212,7 @@ else
   bad "supported strategy with no orders replays successfully"
 fi
 
-if python3 - "$no_orders_dir" <<'PYTHON'
+if "$PYTHON" - "$no_orders_dir" <<'PYTHON'
 import json
 import sys
 from pathlib import Path
