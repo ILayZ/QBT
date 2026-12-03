@@ -589,6 +589,7 @@ mod tests {
             executed_orders: Some(0),
             equity_curve: Vec::new(),
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         }
     }
 

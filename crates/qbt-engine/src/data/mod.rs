@@ -559,7 +559,7 @@ fn timestamp_reader(column: &ArrayRef) -> Result<impl Fn(usize) -> Result<DateTi
     })
 }
 
-fn parse_timestamp_text(value: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_timestamp_text(value: &str) -> Result<DateTime<Utc>> {
     let value = value.trim();
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
         return Ok(timestamp.with_timezone(&Utc));

@@ -110,6 +110,10 @@ impl PortfolioSpec {
         }
         self.budget.validate()?;
         self.config.validate_account()?;
+        ensure!(
+            self.config.cash_flows.is_empty(),
+            "Cash flows are not supported for portfolio runs"
+        );
         match self.missing_bars {
             MissingBars::Error => {
                 for price_series in series {
@@ -238,6 +242,7 @@ pub fn run_portfolio(
         &trades,
         config.risk_free_rate,
         timeframe.bars_per_year(),
+        None,
     );
     metrics.dip_reserve = states.iter().any(|s| s.has_allocation).then(|| {
         states
@@ -353,6 +358,8 @@ impl<'a> LegState<'a> {
             exec_bar: &series.bars[self.cursor],
             budget,
             minimum: budget.min_notional.unwrap_or(0.0),
+            cash_before_flow: *cash,
+            cap_reserve_by_cash: false,
             position_policy: self.position_policy,
         };
         let symbol = series.symbol.as_str();
@@ -547,6 +554,32 @@ mod tests {
             && a.quantity.to_bits() == b.quantity.to_bits()
             && a.fee.to_bits() == b.fee.to_bits()
             && a.cash.to_bits() == b.cash.to_bits()
+    }
+
+    #[test]
+    fn portfolio_rejects_external_cash_flows() {
+        let series = synthetic("TEST", 2);
+        let mut spec = spec(
+            vec![(
+                "TEST",
+                Strategy::DCA {
+                    interval_hours: 24,
+                    amount: 100.0,
+                },
+            )],
+            1_000.0,
+            0.0,
+            MissingBars::Error,
+        );
+        spec.config.cash_flows.push(crate::backtest::CashFlow {
+            timestamp: series.bars[1].timestamp,
+            amount: 100.0,
+        });
+        let error = spec.validate(&[series]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Cash flows are not supported for portfolio runs"
+        );
     }
 
     #[test]

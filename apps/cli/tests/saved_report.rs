@@ -424,7 +424,9 @@ fn assert_volume_capped_replay(version: u32) -> Result<()> {
         "run.json",
     ])?;
     let manifest: Value = serde_json::from_str(&dir.read("run.json")?)?;
-    assert_eq!(manifest["spec"]["config"]["execution"], policy);
+    let saved_policy = &manifest["spec"]["config"]["execution"];
+    assert_eq!(saved_policy["version"].as_u64(), Some(u64::from(version)));
+    assert_eq!(saved_policy, &policy);
     let ledger = dir.read("orders.csv")?;
     assert_eq!(
         ledger,
