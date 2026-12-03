@@ -212,6 +212,11 @@ cancels any still-pending remainder and can trade using the unused volume.
 The ledger keeps the original signal time for each order. Saved manifests
 include the selected volume policy and version.
 
+Set `"version":2` to cancel the entire carried order before an opposite-side
+signal trades. The fresh order can use the full volume at that open. This also
+lets fresh sells fund other portfolio legs’ buys at the same open. Version 1
+retains the behavior shown above.
+
 ### Performance ratios
 
 Undefined ratios appear as `N/A` in HTML and `null` in JSON. Sharpe requires
@@ -239,6 +244,24 @@ qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
 ```
 
 The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
+
+### Multi-asset portfolios
+
+Run the BTC DCA and ETH MomentumSMA strategies in [the example spec](examples/portfolio.json) on one shared cash account. Supply a separate CSV or Parquet file for every symbol, with prices expressed in the same quote currency.
+
+```bash
+qbt portfolio --spec examples/portfolio.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output portfolio.html --ledger orders.csv --summary summary.json --equity equity.json \
+  --save-manifest portfolio-run.json
+qbt portfolio --manifest portfolio-run.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output replay.html --ledger replay-orders.csv
+```
+
+The spec sets execution priority through its leg order, independent of the order of the input flags. By default, each leg must have the same timestamp grid; set `"missing_bars": "skip"` to carry its last close through gaps and trade on its next available bar. The HTML report has a combined equity curve and a Legs table, and the ledger starts with the symbol column. Portfolio mode does not support external cash flows.
+
+The manifest embeds the spec, quote currencies and per-leg hashes of the parsed bars. Replay checks the QBT executable and bar hashes and validates the embedded spec. The manifest is trusted configuration, not signed or protected against spec edits.
+
+Portfolio files are staged beside their destinations and published only after simulation and report generation succeed. Each published file is complete, but publishing several paths is not atomic as a group: if a final rename or manifest link fails, earlier files can already have been published. A saved manifest never overwrites an existing file.
 
 ### External cash flows
 
