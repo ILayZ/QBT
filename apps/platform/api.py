@@ -1,12 +1,13 @@
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import threading
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
@@ -15,12 +16,15 @@ from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
+    Discriminator,
     Field,
     StrictFloat,
     StrictInt,
     StrictStr,
+    Tag,
     create_model,
     field_validator,
     model_validator,
@@ -55,6 +59,7 @@ DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
 
 
 CLI_SLOT_TIMEOUT_SECONDS = 5
+MAX_RULE_DOCUMENT_BYTES = 64 * 1024
 
 
 def cli_concurrency():
@@ -78,6 +83,37 @@ def cli_slot():
         yield
     finally:
         CLI_SLOTS.release()
+
+
+def validate_rule_document(document):
+    try:
+        encoded = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError) as error:
+        raise HTTPException(422, "Rule document must contain JSON values") from error
+    if len(encoded) > MAX_RULE_DOCUMENT_BYTES:
+        raise HTTPException(413, "Rule document exceeds 64 KiB")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "rule.json"
+        path.write_bytes(encoded)
+        try:
+            with cli_slot():
+                result = subprocess.run(
+                    [str(BINARY), "validate-rule", "--input", str(path)],
+                    capture_output=True,
+                    timeout=30,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(503, "Rule validation timed out") from exc
+    if result.returncode not in (0, 1):
+        raise HTTPException(503, "Rule validator unavailable")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(503, "Rule validator returned an invalid response") from exc
+
+
+def rule_error_location(path):
+    return [int(part) if part.isdigit() else part for part in re.findall(r"[^.\[\]]+", path)]
 
 
 def load_strategy_catalog():
@@ -119,8 +155,31 @@ class BarRule(BaseModel):
     amount: float = Field(strict=True, gt=0)
 
 
+def check_rule_document(value):
+    if value.get("schema") != "qbt.rule/1":
+        raise ValueError("Rule document schema must be 'qbt.rule/1'")
+    try:
+        size = len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode())
+    except (TypeError, ValueError) as error:
+        raise ValueError("Rule document must contain JSON values") from error
+    if size > MAX_RULE_DOCUMENT_BYTES:
+        raise ValueError("Rule document exceeds 64 KiB")
+    return value
+
+
+def rule_kind(value):
+    return "document" if isinstance(value, dict) and "schema" in value else "bar_rule"
+
+
+RuleDocument = Annotated[dict[str, Any], AfterValidator(check_rule_document)]
+Rule = Annotated[
+    Annotated[BarRule, Tag("bar_rule")] | Annotated[RuleDocument, Tag("document")],
+    Discriminator(rule_kind),
+]
+
+
 class ExecutionOptions(BaseModel):
-    rule: BarRule | None = None
+    rule: Rule | None = None
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     params: dict[str, StrictInt | StrictFloat | StrictStr] = Field(default_factory=dict)
     capital: float = Field(default=10000, gt=0)
@@ -130,7 +189,6 @@ class ExecutionOptions(BaseModel):
     fee: float = Field(default=0.001, ge=0, lt=1)
     slippage: float = Field(default=0.0005, ge=0, lt=1)
     risk_free: float = 0.03
-
 
     @model_validator(mode="after")
     def validate_rule_selection(self):
@@ -332,6 +390,13 @@ def list_datasets(project_id: ProjectID):
     return {"datasets": [dataset_metadata(row) for row in rows]}
 
 
+@app.post("/v1/rules/validate")
+def validate_rule(document: dict[str, Any], _project_id: ProjectID):
+    if document.get("schema") != "qbt.rule/1":
+        raise HTTPException(422, "Rule document schema must be 'qbt.rule/1'")
+    return validate_rule_document(document)
+
+
 @app.get("/v1/datasets/{dataset_id}")
 def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
     with connect() as db:
@@ -346,6 +411,18 @@ BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, 
 
 
 def freeze_run(dataset, options):
+    rule = options.get("rule")
+    if isinstance(rule, dict) and "schema" in rule:
+        validation = validate_rule_document(rule)
+        if not validation["valid"]:
+            raise HTTPException(422, detail=[
+                {
+                    "loc": ["body", "options", "rule", *rule_error_location(error["path"])],
+                    "msg": error["message"],
+                    "type": "rule_document",
+                }
+                for error in validation["errors"]
+            ])
     timeframe = (dataset["validation"] or {}).get("timeframe", "1h")
     windows = options.get("windows")
     if windows:

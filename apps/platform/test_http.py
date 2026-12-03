@@ -327,6 +327,7 @@ def verify_strategy_schema():
     catalog = json.loads(subprocess.check_output([BINARY, "strategies", "--json"]))
     schema = json.loads(request("/v1/run-options"))
     assert schema["strategy_catalog"] == catalog
+    assert schema["strategy_catalog"]["rule_document"]["schema"] == "qbt.rule/1"
     assert schema["properties"]["strategy"]["enum"] == [
         *(strategy["id"] for strategy in catalog["strategies"]), catalog["user_rule_id"], catalog["comparison_id"]
     ]
@@ -373,6 +374,57 @@ def verify_strategy_params(dataset):
     with connect() as db:
         queued_after = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
     assert queued_after == queued_before
+
+
+def verify_rule_documents(dataset):
+    root = Path(__file__).resolve().parents[2]
+    document = json.loads((root / "examples/rules/sma-cross.json").read_bytes())
+    validation = json.loads(request("/v1/rules/validate", json.dumps(document).encode(), expected_status=200))
+    assert validation["valid"] is True and validation["warm_up"] == 20
+
+    invalid = json.loads(json.dumps(document))
+    invalid["entry"]["when"]["left"] = {
+        "op": "gt", "left": {"op": "const", "value": 1}, "right": {"op": "const", "value": 2},
+    }
+    invalid_result = json.loads(request("/v1/rules/validate", json.dumps(invalid).encode(), expected_status=200))
+    assert invalid_result["valid"] is False
+    assert invalid_result["errors"][0]["path"] == "entry.when.left"
+
+    oversized = {"schema": "qbt.rule/1", "padding": "x" * (64 * 1024)}
+    request("/v1/rules/validate", json.dumps(oversized).encode(), expected_status=413)
+
+    with connect() as db:
+        before = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+    payload = {
+        "dataset": dataset,
+        "options": {"strategy": "UserRule", "rule": invalid, "capital": 1800},
+    }
+    request("/v1/runs", json.dumps(payload).encode(), expected_status=422)
+    error = json.loads(request("/v1/runs/validate", json.dumps(payload).encode(), expected_status=422))
+    assert error["detail"][0]["loc"] == ["body", "options", "rule", "entry", "when", "left"]
+    with connect() as db:
+        after = db.execute("SELECT count(*) AS count FROM qbt_runs").fetchone()["count"]
+    assert after == before
+
+    options = {"strategy": "UserRule", "rule": document, "capital": 1800}
+    first = run(dataset, "succeeded", options)
+    first_ledger = request(first["artifacts"]["orders.csv"])
+    repeated = json.loads(request(f"/v1/runs/{first['id']}/repeat", b"", expected_status=202))
+    for _ in range(120):
+        repeated_status = json.loads(request(f"/v1/runs/{repeated['id']}"))
+        if repeated_status["state"] in ("failed", "succeeded"):
+            break
+        time.sleep(0.5)
+    assert repeated_status["state"] == "succeeded", repeated_status
+    assert request(repeated_status["artifacts"]["orders.csv"]) == first_ledger
+
+    with tempfile.TemporaryDirectory() as directory:
+        local_ledger = Path(directory) / "orders.csv"
+        subprocess.run([
+            BINARY, "run", "--strategy", "@" + str(root / "examples/rules/sma-cross.json"),
+            "--input", str(root / "data/sample_btc_1h.csv"), "--capital", "1800", "--ledger", str(local_ledger),
+        ], check=True)
+        assert first_ledger == local_ledger.read_bytes()
 
 
 def main():
@@ -505,6 +557,7 @@ def main():
     request(f"/v1/runs/{failed['id']}/repeat", b"", expected_status=409)
     verify_idempotency()
     verify_strategy_params(sample["id"])
+    verify_rule_documents(sample["id"])
     verify_frozen_defaults(sample["id"])
     verify_windows(sample["id"])
 

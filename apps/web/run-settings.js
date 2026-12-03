@@ -46,8 +46,17 @@ export function renderSettings(section, run) {
   const settings = section.querySelector("dl");
   const parameters = section.querySelector("details");
   const strategies = parameters.querySelector("div");
+  let ruleView = section.querySelector("pre[data-rule-document]");
+  if (!ruleView) {
+    ruleView = document.createElement("pre");
+    ruleView.dataset.ruleDocument = "true";
+    ruleView.setAttribute("aria-label", "Rule document JSON");
+    settings.after(ruleView);
+  }
   settings.replaceChildren();
   strategies.replaceChildren();
+  ruleView.hidden = true;
+  ruleView.textContent = "";
   parameters.open = false;
   if (!run) return;
 
@@ -58,6 +67,12 @@ export function renderSettings(section, run) {
   const windows = spec ? manifest.windows : options.windows;
   const strategy = options.strategy === "all" ? "Compare all strategies" : options.strategy;
   addSetting(settings, "Strategy", options.rule?.name ?? strategy);
+  if (options.rule?.schema) {
+    addSetting(settings, "Revision", options.rule.revision);
+    addSetting(settings, "Position", options.rule.position ?? "accumulate");
+    ruleView.textContent = JSON.stringify(options.rule, null, 2);
+    ruleView.hidden = false;
+  }
   addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
   addFields(settings, executionFields, spec?.config, options);
   addFields(settings, budgetFields, spec?.budget, options);

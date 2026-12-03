@@ -1,7 +1,9 @@
 use super::PositionPolicy;
 use super::bar_rule::{BarRule, Condition};
 use super::indicators::IndicatorSpec;
+use super::indicators::streaming::{MAX_INDICATOR_PERIOD, MIN_INDICATOR_PERIOD};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 mod eval;
 pub(super) use eval::DslRuntime;
@@ -12,6 +14,42 @@ pub use validate::RuleError;
 mod tests;
 
 pub const SCHEMA: &str = "qbt.rule/1";
+
+pub fn catalog() -> Value {
+    json!({
+        "schema": SCHEMA,
+        "fields": ["open", "high", "low", "close", "volume"],
+        "positions": ["accumulate", "single"],
+        "operators": [
+            {"op": "const", "returns": "number", "params": {"value": "number"}},
+            {"op": "field", "returns": "number", "params": {"field": "field", "offset": "integer"}},
+            {"op": "indicator", "returns": "number", "params": {"spec": "indicator", "source": "field"}},
+            {"op": "add", "returns": "number", "args": ["number", "number"]},
+            {"op": "sub", "returns": "number", "args": ["number", "number"]},
+            {"op": "mul", "returns": "number", "args": ["number", "number"]},
+            {"op": "div", "returns": "number", "args": ["number", "number"]},
+            {"op": "gt", "returns": "bool", "args": ["number", "number"]},
+            {"op": "ge", "returns": "bool", "args": ["number", "number"]},
+            {"op": "lt", "returns": "bool", "args": ["number", "number"]},
+            {"op": "le", "returns": "bool", "args": ["number", "number"]},
+            {"op": "and", "returns": "bool", "variadic": "bool", "min_args": validate::MIN_VARIADIC_ARGS, "max_args": validate::MAX_VARIADIC_ARGS},
+            {"op": "or", "returns": "bool", "variadic": "bool", "min_args": validate::MIN_VARIADIC_ARGS, "max_args": validate::MAX_VARIADIC_ARGS},
+            {"op": "not", "returns": "bool", "args": ["bool"]}
+        ],
+        "indicators": [
+            {"id": "sma", "label": "SMA", "parameters": [{"id": "period", "type": "integer", "minimum": MIN_INDICATOR_PERIOD, "maximum": MAX_INDICATOR_PERIOD}]},
+            {"id": "ema", "label": "EMA", "parameters": [{"id": "period", "type": "integer", "minimum": MIN_INDICATOR_PERIOD, "maximum": MAX_INDICATOR_PERIOD}]},
+            {"id": "rsi", "label": "RSI", "parameters": [{"id": "period", "type": "integer", "minimum": MIN_INDICATOR_PERIOD, "maximum": MAX_INDICATOR_PERIOD}]},
+            {"id": "rolling_vol", "label": "Rolling Volatility", "parameters": [{"id": "period", "type": "integer", "minimum": MIN_INDICATOR_PERIOD, "maximum": MAX_INDICATOR_PERIOD}]},
+            {"id": "rolling_max", "label": "Rolling Maximum", "parameters": [{"id": "period", "type": "integer", "minimum": MIN_INDICATOR_PERIOD, "maximum": MAX_INDICATOR_PERIOD}]}
+        ],
+        "limits": {
+            "max_nodes": validate::MAX_NODES,
+            "max_depth": validate::MAX_DEPTH,
+            "max_offset": validate::MAX_OFFSET
+        }
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
