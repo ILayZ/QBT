@@ -441,6 +441,7 @@ def verify_rule_documents(dataset):
 
     with tempfile.TemporaryDirectory() as directory:
         local_ledger = Path(directory) / "orders.csv"
+        # Keep the CLI's HTML side output alongside the scratch ledger, not in the checkout.
         subprocess.run([
             BINARY, "run", "--strategy", "@" + str(root / "examples/rules/sma-cross.json"),
             "--input", str(root / "data/sample_btc_1h.csv"), "--capital", "1800", "--ledger", str(local_ledger),
@@ -634,7 +635,13 @@ def test_readiness_rejects_build_and_schema_mismatches(monkeypatch):
                 assert client.get("/readyz").status_code == 503
                 assert client.get("/healthz").status_code == 200
 
+            unknown = MIGRATIONS[-1][0] + 1
             with connect() as db:
+                db.execute("INSERT INTO qbt_schema_migrations (version, name) VALUES (%s, 'future')", (unknown,))
+            assert client.get("/readyz").status_code == 503
+            assert client.get("/healthz").status_code == 200
+            with connect() as db:
+                db.execute("DELETE FROM qbt_schema_migrations WHERE version = %s", (unknown,))
                 db.execute("DELETE FROM qbt_schema_migrations WHERE version = %s", (MIGRATIONS[-1][0],))
             assert client.get("/readyz").status_code == 503
             assert client.get("/healthz").status_code == 200

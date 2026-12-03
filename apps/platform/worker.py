@@ -78,8 +78,8 @@ class Poller:
         self.idle = min(self.idle * 2, self.settings.idle_max)
 
 
-def log_run(level, event, run, error_class=None):
-    fields = {"run_id": str(run["id"]), "project_id": str(run["project_id"])}
+def log_run(level, event, run, error_class=None, **details):
+    fields = {"run_id": str(run["id"]), "project_id": str(run["project_id"]), **details}
     if error_class is not None:
         fields["error_class"] = error_class
     LOGGER.log(level, event, extra=fields)
@@ -319,9 +319,9 @@ def process(run, settings):
                 log_run(logging.INFO, "published", run)
             else:
                 log_run(logging.WARNING, "lost_lease", run)
-    except storage.StorageError:
+    except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
-        log_run(logging.WARNING, "storage_retry", run, "publication")
+        log_run(logging.WARNING, "storage_retry", run, **exc.log_details())
     except subprocess.TimeoutExpired as exc:
         report_failure(exc, "execution_timeout")
     except ValueError as exc:

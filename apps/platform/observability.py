@@ -70,11 +70,16 @@ def request_id(request):
     return uuid4().hex
 
 
+def route_label(request):
+    route = getattr(request.scope.get("route"), "path", None)
+    if route is not None:
+        return route
+    return "/ui" if request.url.path.startswith("/ui/") else "unmatched"
+
+
 def log_http(logger, request, status, start):
     duration = perf_counter() - start
-    route = getattr(request.scope.get("route"), "path", None)
-    if route is None:
-        route = "/ui" if request.url.path.startswith("/ui/") else "unmatched"
+    route = route_label(request)
     method = request.method if request.method in METHODS else "OTHER"
     REQUESTS.labels(method, route, str(status)).inc()
     REQUEST_SECONDS.observe(duration)

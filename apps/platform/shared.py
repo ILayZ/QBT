@@ -29,7 +29,11 @@ PROJECT_QUOTA_DEFAULTS = {
 }
 
 
-LOG_FIELDS = ("request_id", "run_id", "project_id", "method", "route", "status", "duration_seconds", "error_class")
+LOG_FIELDS = (
+    "request_id", "run_id", "project_id", "method", "route", "status", "duration_seconds", "error_class",
+    "exception_type", "storage_operation", "storage_failure",
+)
+_build_fingerprint = None
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -93,8 +97,17 @@ def project_quotas(shared_access):
 
 
 def build_id():
+    global _build_fingerprint
     with BINARY.open("rb") as binary:
-        return hashlib.file_digest(binary, "sha256").hexdigest()
+        stat = os.fstat(binary.fileno())
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        cached = _build_fingerprint
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+        # Assign as one tuple so concurrent readiness probes always read a matched pair.
+        _build_fingerprint = (identity, digest)
+        return digest
 
 
 def connect(**kwargs):

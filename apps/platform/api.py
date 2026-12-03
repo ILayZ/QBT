@@ -38,7 +38,7 @@ from starlette.concurrency import run_in_threadpool
 import object_storage as storage
 from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from migrations import MIGRATIONS
-from observability import REGISTRY, log_http, request_id
+from observability import REGISTRY, log_http, request_id, route_label
 from projects import AccountID, ProjectID, router
 from shared import (
     ARTIFACTS,
@@ -341,8 +341,12 @@ async def private_responses(request, call_next):
         response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
     else:
         response = await call_next(request)
-    if request.app.state.shared_access:
-        response.headers["Cache-Control"] = "private, no-store"
+    return response_headers(request, response)
+
+
+def response_headers(request, response, *, private=False):
+    if private or request.app.state.shared_access:
+        response.headers.update(PRIVATE_HEADERS)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     path = request.url.path
@@ -351,20 +355,23 @@ async def private_responses(request, call_next):
     return response
 
 
-@app.exception_handler(Exception)
-async def unexpected_error(request, _error):
-    identifier = getattr(request.state, "request_id", None) or request_id(request)
-    headers = {"X-Request-ID": identifier, **PRIVATE_HEADERS}
-    return PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
-
-
 @app.middleware("http")
 async def observe_requests(request, call_next):
     request.state.request_id = request_id(request)
     start = perf_counter()
     status = 500
     try:
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            # Raw exception text/tracebacks can contain credentials or request data.
+            LOGGER.error("unexpected_error", extra={
+                "request_id": request.state.request_id, "status": 500,
+                "route": route_label(request), "exception_type": type(error).__name__,
+            })
+            response = response_headers(
+                request, PlainTextResponse("Internal Server Error", status_code=500), private=True,
+            )
         status = response.status_code
         response.headers["X-Request-ID"] = request.state.request_id
         return response
