@@ -12,7 +12,7 @@ use qbt_engine::strategy::catalog::{
 };
 use qbt_engine::strategy::{BarRule, Strategy, dsl};
 use qbt_report::json::DatasetMetadata;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +35,8 @@ pub enum Command {
     Run(RunArgs),
     /// Validate and describe an OHLCV dataset
     InspectDataset(InspectDatasetArgs),
+    /// Validate a legacy bar rule or rule document
+    ValidateRule(ValidateRuleArgs),
     /// Replay a saved run
     Replay(ReplayArgs),
     /// Evaluate fixed parameters across independent time windows
@@ -150,6 +152,63 @@ pub struct InspectDatasetArgs {
     /// bar timeframe (auto, 1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = r#""1h".to_owned()"#)]
     pub timeframe: String,
+}
+
+/// Print validation results for a legacy bar rule or qbt.rule document
+#[derive(FromArgs)]
+#[argh(subcommand, name = "validate-rule")]
+pub struct ValidateRuleArgs {
+    /// rule JSON file
+    #[argh(option)]
+    pub input: PathBuf,
+}
+
+impl ValidateRuleArgs {
+    pub fn execute(&self) -> Result<()> {
+        let text = std::fs::read_to_string(&self.input)
+            .with_context(|| format!("Open rule {}", self.input.display()))?;
+        let (valid, errors, warm_up) = match serde_json::from_str::<Value>(&text) {
+            Err(error) => (
+                false,
+                vec![json!({"path": "", "message": error.to_string()})],
+                Value::Null,
+            ),
+            Ok(value) if value.get("schema").is_some() => match dsl::parse(&text) {
+                Ok(document) => (true, Vec::new(), json!(document.warm_up())),
+                Err(errors) => (
+                    false,
+                    errors
+                        .into_iter()
+                        .map(|error| json!({"path": error.path, "message": error.message}))
+                        .collect(),
+                    Value::Null,
+                ),
+            },
+            Ok(_) => match serde_json::from_str::<BarRule>(&text) {
+                Ok(rule) => match rule.validate() {
+                    Ok(()) => (true, Vec::new(), Value::Null),
+                    Err(error) => (
+                        false,
+                        vec![json!({"path": "", "message": error.to_string()})],
+                        Value::Null,
+                    ),
+                },
+                Err(error) => (
+                    false,
+                    vec![json!({"path": "", "message": error.to_string()})],
+                    Value::Null,
+                ),
+            },
+        };
+        println!(
+            "{}",
+            json!({"valid": valid, "errors": errors, "warm_up": warm_up})
+        );
+        if !valid {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
 }
 
 impl InspectDatasetArgs {
