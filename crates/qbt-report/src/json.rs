@@ -2,6 +2,7 @@ use crate::strategy_warnings;
 use anyhow::{Result, ensure};
 use qbt_engine::backtest::BacktestResult;
 use qbt_engine::data::PriceSeries;
+use qbt_engine::portfolio::PortfolioResult;
 use serde::Serialize;
 use serde_json::json;
 use std::fs::File;
@@ -53,32 +54,7 @@ pub fn summary_with_metadata(
     let portfolios: Vec<_> = results
         .iter()
         .map(|r| {
-            let mut portfolio = json!({
-                "name": r.strategy_name,
-                "initial_capital": r.initial_capital,
-                "final_equity": r.final_value,
-                "total_return": r.total_return,
-                "max_drawdown": r.max_drawdown,
-                "sharpe_ratio": r.sharpe_ratio,
-                "sortino_ratio": r.sortino_ratio,
-                "calmar_ratio": r.calmar_ratio,
-                "win_rate": r.win_rate,
-                "profit_factor": r.profit_factor,
-                "completed_trades": r.num_trades,
-                "executed_orders": r.executed_orders,
-                "skipped_buys": r.skipped_buys,
-                "below_minimum_buys": r.below_minimum_buys,
-                "mean_asset_weight": r.mean_asset_weight,
-                "unspent_reserve": r.dip_reserve,
-                "max_reserve_wait_hours": r.dip_reserve.map(|_| r.max_reserve_wait_hours),
-            });
-            if let Some(metrics) = &r.cash_flow_metrics {
-                portfolio["cash_flows"] = json!(metrics);
-            }
-            let warnings = strategy_warnings(r);
-            if !warnings.is_empty() {
-                portfolio["warnings"] = json!(warnings);
-            }
+            let mut portfolio = summary_fields(r);
             if let (Some(key), Some(baseline)) = (&difference_key, baseline) {
                 portfolio[key] = json!(r.final_value - baseline.final_value);
             }
@@ -93,6 +69,68 @@ pub fn summary_with_metadata(
         report["quote_currency"] = json!(quote_currency);
     }
     write_json(path, &report)
+}
+
+fn summary_fields(r: &BacktestResult) -> serde_json::Value {
+    let mut portfolio = json!({
+        "name": r.strategy_name,
+        "initial_capital": r.initial_capital,
+        "final_equity": r.final_value,
+        "total_return": r.total_return,
+        "max_drawdown": r.max_drawdown,
+        "sharpe_ratio": r.sharpe_ratio,
+        "sortino_ratio": r.sortino_ratio,
+        "calmar_ratio": r.calmar_ratio,
+        "win_rate": r.win_rate,
+        "profit_factor": r.profit_factor,
+        "completed_trades": r.num_trades,
+        "executed_orders": r.executed_orders,
+        "skipped_buys": r.skipped_buys,
+        "below_minimum_buys": r.below_minimum_buys,
+        "mean_asset_weight": r.mean_asset_weight,
+        "unspent_reserve": r.dip_reserve,
+        "max_reserve_wait_hours": r.dip_reserve.map(|_| r.max_reserve_wait_hours),
+    });
+    if let Some(metrics) = &r.cash_flow_metrics {
+        portfolio["cash_flows"] = json!(metrics);
+    }
+    let warnings = strategy_warnings(r);
+    if !warnings.is_empty() {
+        portfolio["warnings"] = json!(warnings);
+    }
+    portfolio
+}
+
+pub fn portfolio_summary(
+    path: &Path,
+    result: &PortfolioResult,
+    quote_currency: Option<&str>,
+) -> Result<()> {
+    write_json(
+        path,
+        &json!({
+            "version": 1,
+            "kind": "portfolio",
+            "quote_currency": quote_currency,
+            "portfolio": summary_fields(&result.result),
+            "legs": result.legs,
+        }),
+    )
+}
+
+pub fn portfolio_equity(path: &Path, result: &PortfolioResult) -> Result<()> {
+    ensure!(
+        result.timestamps.len() == result.result.equity_curve.len(),
+        "Equity length mismatch"
+    );
+    write_json(
+        path,
+        &json!({
+            "version": 1,
+            "timestamps": result.timestamps,
+            "equity": result.result.equity_curve,
+        }),
+    )
 }
 
 pub fn equity(path: &Path, series: &PriceSeries, results: &[BacktestResult]) -> Result<()> {
