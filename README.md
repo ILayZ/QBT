@@ -212,6 +212,11 @@ cancels any still-pending remainder and can trade using the unused volume.
 The ledger keeps the original signal time for each order. Saved manifests
 include the selected volume policy and version.
 
+Set `"version":2` to cancel the entire carried order before an opposite-side
+signal trades. The fresh order can use the full volume at that open. This also
+lets fresh sells fund other portfolio legs’ buys at the same open. Version 1
+retains the behavior shown above.
+
 ### Performance ratios
 
 Undefined ratios appear as `N/A` in HTML and `null` in JSON. Sharpe requires
