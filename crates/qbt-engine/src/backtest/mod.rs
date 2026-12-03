@@ -1,12 +1,12 @@
 pub(crate) mod execution;
 
-use crate::data::{PriceSeries, Timeframe};
+use crate::data::{Bar, PriceSeries, Timeframe};
 use crate::metrics::{PerformanceMetrics, ProfitFactor, finite_ratio, xirr};
 use crate::run::{ProgressUnit, RunProgress};
 use crate::strategy::{BarContext, PortfolioView, PositionPolicy, Strategy, StrategyRuntime};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use execution::OpenContext;
+use execution::{ExecutionModel, OpenContext};
 pub use execution::{ExecutionPolicy, Remainder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -431,225 +431,44 @@ impl Backtester {
     ) -> Result<BacktestResult> {
         budget.validate()?;
         self.config.validate_account()?;
-        let StrategyRun {
-            name: strategy_name,
-            strategy,
-            mut runtime,
-            position_policy,
-            allocation,
-        } = run;
-        runtime.set_schedule_offset(trade_from);
         let timeframe = self.config.timeframe;
         series.validate_with(timeframe)?;
-        anyhow::ensure!(
+        ensure!(
             trade_from < series.len(),
             "Trade offset exceeds series length"
         );
-        let flows = &self.config.cash_flows;
-        validate_cash_flows(flows, series, trade_from)?;
-        if let Some(strategy) = strategy {
-            strategy.validate_runtime_for(timeframe)?;
-        }
+        validate_cash_flows(&self.config.cash_flows, series, trade_from)?;
+        let mut sim = Simulation::new(
+            &self.config,
+            run,
+            budget,
+            trade_from,
+            &series.bars[trade_from],
+        )?;
 
-        info!(
-            symbol = %series.symbol,
-            strategy = strategy_name,
-            bars = series.len(),
-            "Starting backtest"
-        );
-
-        if let (None, Some(allocation)) = (strategy, allocation) {
-            anyhow::ensure!(
-                allocation.is_finite() && allocation > 0.0,
-                "Daily allocation must be finite and positive"
-            );
-        }
-        let mut waiting = 0;
-        let mut max_waiting = 0;
+        info!(symbol = %series.symbol, strategy = sim.name, bars = series.len(), "Starting backtest");
         let total = series.len() - trade_from;
         let interval = total.div_ceil(100);
-        let mut next_report = interval;
+        sim.progress = Some(SimulationProgress {
+            total,
+            interval,
+            next_report: interval,
+        });
         progress(0);
-        let mut portfolio = Portfolio::new(self.config.initial_capital);
-        let mut equity = vec![portfolio.cash];
-        let mut remaining_flows = flows.iter().peekable();
-        let mut adjusted_returns = Vec::new();
-        let mut trades = Vec::new();
-        let mut executed_orders = 0;
-        let mut record = |order: OrderEvent| {
-            executed_orders += usize::from(matches!(order.status, "filled" | "partial"));
-            record(order)
-        };
-
-        let minimum = budget.min_notional.unwrap_or(0.0);
-        let mut weight_sum = 0.0;
-        let mut weight_count = 1;
-        let mut skipped_buys = 0;
-        let mut below_minimum_buys = 0;
-        let mut model = self.config.execution.build(
-            self.config.trading_fee,
-            self.config.slippage,
-            allocation,
-            self.config.initial_capital,
-            series.bars[trade_from].timestamp.date_naive(),
-        );
-
         // A close signal can only fill at the following open. Mark each bar at its close.
-        for (signal_index, pair) in series.bars.windows(2).enumerate() {
-            let position_view = PortfolioView {
-                cash: portfolio.cash,
-                position_quantity: portfolio.position_quantity,
-            };
-            let context = BarContext {
-                bars: &series.bars[..=signal_index],
-                index: signal_index,
-                portfolio: position_view,
-            };
-            let signal = runtime.on_bar(&context);
-            if signal_index < trade_from {
-                continue;
-            }
-            let bar = &pair[1];
-            let cash_before_flow = portfolio.cash;
-            let mut applied_flow = 0.0;
-            if remaining_flows
-                .peek()
-                .is_some_and(|flow| flow.timestamp == bar.timestamp)
-            {
-                let flow = remaining_flows.next().unwrap();
-                applied_flow = flow.amount;
-                ensure!(
-                    -applied_flow <= portfolio.cash,
-                    "Withdrawal of {} at {} exceeds cash {}",
-                    -applied_flow,
-                    flow.timestamp,
-                    portfolio.cash
-                );
-                portfolio.cash += applied_flow;
-                ensure!(
-                    portfolio.cash.is_finite(),
-                    "Cash flow at {} makes cash non-finite",
-                    flow.timestamp
-                );
-                record(OrderEvent {
-                    signal_time: flow.timestamp,
-                    execution_time: flow.timestamp,
-                    side: if applied_flow > 0.0 {
-                        "deposit"
-                    } else {
-                        "withdrawal"
-                    },
-                    status: "external",
-                    price: 0.0,
-                    quantity: applied_flow.abs(),
-                    fee: 0.0,
-                    cash: portfolio.cash,
-                })?;
-            }
-            let outcome = model.on_open(
-                signal,
-                &OpenContext {
-                    signal_bar: &pair[0],
-                    exec_bar: bar,
-                    budget,
-                    minimum,
-                    cash_before_flow,
-                    cap_reserve_by_cash: !flows.is_empty(),
-                    position_policy,
-                },
-                &mut portfolio,
-                &mut trades,
-                &mut record,
-            )?;
-            skipped_buys += outcome.skipped_buys;
-            below_minimum_buys += outcome.below_minimum_buys;
-            if model.reserve() > 0.0 && !outcome.dip_filled {
-                waiting += 1;
-                max_waiting = max_waiting.max(waiting);
-            } else {
-                waiting = 0;
-            }
-            let asset_value = portfolio.position_quantity * bar.close;
-            let value = portfolio.value_at(bar.close);
-            if flows.is_empty() || value != 0.0 {
-                weight_sum += asset_value / value;
-                weight_count += 1;
-            }
-            if !flows.is_empty() {
-                let denominator = equity.last().unwrap() + applied_flow;
-                // An unfunded account earns no return until it is funded again.
-                adjusted_returns.push(if denominator == 0.0 && value == 0.0 {
-                    0.0
-                } else {
-                    value / denominator - 1.0
-                });
-            }
-            equity.push(value);
-            if equity.len() >= next_report && equity.len() < total {
-                progress(equity.len());
-                next_report = equity.len() + interval;
+        for signal_index in 0..series.len().saturating_sub(1) {
+            sim.step(&series.bars, signal_index, &mut record)?;
+            if signal_index >= trade_from {
+                sim.report_progress(&mut progress);
             }
         }
-
-        let mut metrics = calculate_metrics(
-            &equity,
-            &trades,
-            self.config.risk_free_rate,
-            timeframe.bars_per_year(),
-            (!flows.is_empty()).then_some(adjusted_returns.as_slice()),
-        );
-        if !flows.is_empty() {
-            let start = series.bars[trade_from].timestamp;
-            let years = |timestamp: DateTime<Utc>| {
-                (timestamp - start).num_seconds() as f64 / (365.0 * 86_400.0)
-            };
-            let mut investor = vec![(0.0, -metrics.initial_capital)];
-            investor.extend(
-                flows
-                    .iter()
-                    .map(|flow| (years(flow.timestamp), -flow.amount)),
-            );
-            investor.push((
-                years(series.bars.last().unwrap().timestamp),
-                metrics.final_value,
-            ));
-            let deposits = flows
-                .iter()
-                .filter(|flow| flow.amount > 0.0)
-                .map(|flow| flow.amount)
-                .sum::<f64>();
-            let withdrawals = flows
-                .iter()
-                .filter(|flow| flow.amount < 0.0)
-                .map(|flow| -flow.amount)
-                .sum::<f64>();
-            metrics.cash_flow_metrics = Some(CashFlowMetrics {
-                deposits,
-                withdrawals,
-                net_flow: deposits - withdrawals,
-                twr: adjusted_returns
-                    .iter()
-                    .map(|ret| 1.0 + ret)
-                    .product::<f64>()
-                    - 1.0,
-                xirr: xirr(&investor),
-            });
-        }
-        metrics.dip_reserve = allocation.map(|_| model.reserve());
-        metrics.max_reserve_wait_hours = max_waiting * timeframe.seconds() as usize / 3_600;
-        metrics.mean_asset_weight = Some(weight_sum / weight_count as f64);
-        metrics.skipped_buys = skipped_buys;
-        metrics.below_minimum_buys = below_minimum_buys;
-        metrics.executed_orders = Some(executed_orders);
-        metrics.strategy_name = strategy_name.to_string();
-
+        let metrics = sim.result();
         info!(
             final_value = metrics.final_value,
             total_return = metrics.total_return,
             sharpe = metrics.sharpe_ratio,
             "Backtest complete"
         );
-
         progress(total);
         Ok(metrics)
     }
@@ -825,6 +644,293 @@ impl Backtester {
             avg_oos_sharpe,
             consistency,
         })
+    }
+}
+
+struct SimulationProgress {
+    total: usize,
+    interval: usize,
+    next_report: usize,
+}
+
+pub(crate) struct Simulation {
+    config: BacktestConfig,
+    budget: BuyBudget,
+    name: String,
+    runtime: Box<dyn StrategyRuntime>,
+    position_policy: PositionPolicy,
+    allocation: Option<f64>,
+    model: Box<dyn ExecutionModel>,
+    portfolio: Portfolio,
+    trade_from: usize,
+    first_timestamp: DateTime<Utc>,
+    last_timestamp: DateTime<Utc>,
+    equity: Vec<f64>,
+    trades: Vec<Trade>,
+    adjusted_returns: Vec<f64>,
+    flow_cursor: usize,
+    executed_orders: usize,
+    skipped_buys: usize,
+    below_minimum_buys: usize,
+    weight_sum: f64,
+    weight_count: usize,
+    waiting: usize,
+    max_waiting: usize,
+    progress: Option<SimulationProgress>,
+}
+
+impl Simulation {
+    pub(crate) fn new(
+        config: &BacktestConfig,
+        run: StrategyRun<'_>,
+        budget: &BuyBudget,
+        trade_from: usize,
+        first_bar: &Bar,
+    ) -> Result<Self> {
+        budget.validate()?;
+        config.validate_account()?;
+        let StrategyRun {
+            name,
+            strategy,
+            mut runtime,
+            position_policy,
+            allocation,
+        } = run;
+        runtime.set_schedule_offset(trade_from);
+        if let Some(strategy) = strategy {
+            strategy.validate_runtime_for(config.timeframe)?;
+        }
+        if let (None, Some(allocation)) = (strategy, allocation) {
+            ensure!(
+                allocation.is_finite() && allocation > 0.0,
+                "Daily allocation must be finite and positive"
+            );
+        }
+        let model = config.execution.build(
+            config.trading_fee,
+            config.slippage,
+            allocation,
+            config.initial_capital,
+            first_bar.timestamp.date_naive(),
+        );
+        Ok(Self {
+            config: config.clone(),
+            budget: budget.clone(),
+            name: name.to_owned(),
+            runtime,
+            position_policy,
+            allocation,
+            model,
+            portfolio: Portfolio::new(config.initial_capital),
+            trade_from,
+            first_timestamp: first_bar.timestamp,
+            last_timestamp: first_bar.timestamp,
+            equity: vec![config.initial_capital],
+            trades: Vec::new(),
+            adjusted_returns: Vec::new(),
+            flow_cursor: 0,
+            executed_orders: 0,
+            skipped_buys: 0,
+            below_minimum_buys: 0,
+            weight_sum: 0.0,
+            weight_count: 1,
+            waiting: 0,
+            max_waiting: 0,
+            progress: None,
+        })
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        bars: &[Bar],
+        signal_index: usize,
+        mut record: impl FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<()> {
+        let Self {
+            config,
+            budget,
+            runtime,
+            position_policy,
+            model,
+            portfolio,
+            trade_from,
+            last_timestamp,
+            equity,
+            trades,
+            adjusted_returns,
+            flow_cursor,
+            executed_orders,
+            skipped_buys,
+            below_minimum_buys,
+            weight_sum,
+            weight_count,
+            waiting,
+            max_waiting,
+            ..
+        } = self;
+        let flows = &config.cash_flows;
+        let minimum = budget.min_notional.unwrap_or(0.0);
+        let mut record = |order: OrderEvent| {
+            *executed_orders += usize::from(matches!(order.status, "filled" | "partial"));
+            record(order)
+        };
+        let position_view = PortfolioView {
+            cash: portfolio.cash,
+            position_quantity: portfolio.position_quantity,
+        };
+        let context = BarContext {
+            bars: &bars[..=signal_index],
+            index: signal_index,
+            portfolio: position_view,
+        };
+        let signal = runtime.on_bar(&context);
+        if signal_index < *trade_from {
+            return Ok(());
+        }
+        let bar = &bars[signal_index + 1];
+        let cash_before_flow = portfolio.cash;
+        let mut applied_flow = 0.0;
+        if let Some(flow) = flows
+            .get(*flow_cursor)
+            .filter(|flow| flow.timestamp == bar.timestamp)
+        {
+            *flow_cursor += 1;
+            applied_flow = flow.amount;
+            ensure!(
+                -applied_flow <= portfolio.cash,
+                "Withdrawal of {} at {} exceeds cash {}",
+                -applied_flow,
+                flow.timestamp,
+                portfolio.cash
+            );
+            portfolio.cash += applied_flow;
+            ensure!(
+                portfolio.cash.is_finite(),
+                "Cash flow at {} makes cash non-finite",
+                flow.timestamp
+            );
+            record(OrderEvent {
+                signal_time: flow.timestamp,
+                execution_time: flow.timestamp,
+                side: if applied_flow > 0.0 {
+                    "deposit"
+                } else {
+                    "withdrawal"
+                },
+                status: "external",
+                price: 0.0,
+                quantity: applied_flow.abs(),
+                fee: 0.0,
+                cash: portfolio.cash,
+            })?;
+        }
+        let outcome = model.on_open(
+            signal,
+            &OpenContext {
+                signal_bar: &bars[signal_index],
+                exec_bar: bar,
+                budget,
+                minimum,
+                cash_before_flow,
+                cap_reserve_by_cash: !flows.is_empty(),
+                position_policy: *position_policy,
+            },
+            portfolio,
+            trades,
+            &mut record,
+        )?;
+        *skipped_buys += outcome.skipped_buys;
+        *below_minimum_buys += outcome.below_minimum_buys;
+        if model.reserve() > 0.0 && !outcome.dip_filled {
+            *waiting += 1;
+            *max_waiting = (*max_waiting).max(*waiting);
+        } else {
+            *waiting = 0;
+        }
+        let asset_value = portfolio.position_quantity * bar.close;
+        let value = portfolio.value_at(bar.close);
+        if flows.is_empty() || value != 0.0 {
+            *weight_sum += asset_value / value;
+            *weight_count += 1;
+        }
+        if !flows.is_empty() {
+            let denominator = equity.last().unwrap() + applied_flow;
+            // An unfunded account earns no return until it is funded again.
+            adjusted_returns.push(if denominator == 0.0 && value == 0.0 {
+                0.0
+            } else {
+                value / denominator - 1.0
+            });
+        }
+        equity.push(value);
+        *last_timestamp = bar.timestamp;
+        Ok(())
+    }
+
+    fn report_progress(&mut self, report: &mut impl FnMut(usize)) {
+        if let Some(progress) = &mut self.progress {
+            let completed = self.equity.len();
+            if completed >= progress.next_report && completed < progress.total {
+                report(completed);
+                progress.next_report = completed + progress.interval;
+            }
+        }
+    }
+
+    pub(crate) fn result(&self) -> BacktestResult {
+        let flows = &self.config.cash_flows;
+        let timeframe = self.config.timeframe;
+        let mut metrics = calculate_metrics(
+            &self.equity,
+            &self.trades,
+            self.config.risk_free_rate,
+            timeframe.bars_per_year(),
+            (!flows.is_empty()).then_some(self.adjusted_returns.as_slice()),
+        );
+        if !flows.is_empty() {
+            let start = self.first_timestamp;
+            let years = |timestamp: DateTime<Utc>| {
+                (timestamp - start).num_seconds() as f64 / (365.0 * 86_400.0)
+            };
+            let mut investor = vec![(0.0, -metrics.initial_capital)];
+            investor.extend(
+                flows
+                    .iter()
+                    .map(|flow| (years(flow.timestamp), -flow.amount)),
+            );
+            investor.push((years(self.last_timestamp), metrics.final_value));
+            let deposits = flows
+                .iter()
+                .filter(|flow| flow.amount > 0.0)
+                .map(|flow| flow.amount)
+                .sum::<f64>();
+            let withdrawals = flows
+                .iter()
+                .filter(|flow| flow.amount < 0.0)
+                .map(|flow| -flow.amount)
+                .sum::<f64>();
+            metrics.cash_flow_metrics = Some(CashFlowMetrics {
+                deposits,
+                withdrawals,
+                net_flow: deposits - withdrawals,
+                twr: self
+                    .adjusted_returns
+                    .iter()
+                    .map(|ret| 1.0 + ret)
+                    .product::<f64>()
+                    - 1.0,
+                xirr: xirr(&investor),
+            });
+        }
+        metrics.dip_reserve = self.allocation.map(|_| self.model.reserve());
+        metrics.max_reserve_wait_hours = self.max_waiting * timeframe.seconds() as usize / 3_600;
+        metrics.mean_asset_weight = Some(self.weight_sum / self.weight_count as f64);
+        metrics.skipped_buys = self.skipped_buys;
+        metrics.below_minimum_buys = self.below_minimum_buys;
+        metrics.executed_orders = Some(self.executed_orders);
+        metrics.strategy_name = self.name.clone();
+
+        metrics
     }
 }
 
