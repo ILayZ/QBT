@@ -139,10 +139,12 @@ impl PaperSession {
         let bars_hash = hash_bar(self.bars_hash, &bar);
         if let Some(sim) = &mut self.sim {
             self.bars.push(bar);
+            // Paper steps have no external flows and record events in memory.
             sim.step(&self.bars, self.bars.len() - 2, |event| {
                 events.push(event);
                 Ok(())
-            })?;
+            })
+            .expect("paper simulation step must be infallible");
         } else {
             let strategy = &self.spec.strategies[0];
             let run = StrategyRun::for_strategy(strategy, self.spec.config.timeframe)?;
@@ -188,6 +190,10 @@ impl PaperSession {
     }
 
     /// Rebuild the runtime from the prefix covered by the checkpoint and verify the snapshot.
+    ///
+    /// The checkpoint supplies the trusted run spec. Replay checks consistency with the
+    /// history and saved account but does not authenticate the checkpoint or detect changes
+    /// to settings that leave these checks unchanged.
     pub fn restore(checkpoint: &PaperCheckpoint, history: &[Bar]) -> Result<Self> {
         ensure!(
             checkpoint.version == CHECKPOINT_VERSION,
@@ -483,6 +489,61 @@ mod tests {
     }
 
     #[test]
+    fn restore_rejects_each_inconsistent_checkpoint_field() -> Result<()> {
+        let series = sample()?;
+        let mut paper = PaperSession::new(dca())?;
+        feed(&mut paper, &series.bars[..20])?;
+        let checkpoint = paper.checkpoint();
+        assert_eq!(
+            PaperSession::restore(&checkpoint, &series.bars[..19])
+                .err()
+                .unwrap()
+                .to_string(),
+            "Checkpoint does not match the recorded history: bars"
+        );
+
+        let mut invalid_version = checkpoint.clone();
+        invalid_version.version = 2;
+        assert_eq!(
+            PaperSession::restore(&invalid_version, &series.bars)
+                .err()
+                .unwrap()
+                .to_string(),
+            "Unsupported paper checkpoint version 2"
+        );
+
+        type Tamper = fn(&mut PaperCheckpoint);
+        let cases: [(&str, Tamper); 5] = [
+            ("last_timestamp", |checkpoint| {
+                checkpoint.last_timestamp = None
+            }),
+            ("ledger_rows", |checkpoint| checkpoint.ledger_rows += 1),
+            ("position_quantity", |checkpoint| {
+                checkpoint.position_quantity =
+                    f64::from_bits(checkpoint.position_quantity.to_bits() + 1);
+            }),
+            ("last_equity", |checkpoint| {
+                checkpoint.last_equity = f64::from_bits(checkpoint.last_equity.to_bits() + 1);
+            }),
+            ("strategy_revision", |checkpoint| {
+                checkpoint.strategy_revision.push('0')
+            }),
+        ];
+        for (field, tamper) in cases {
+            let mut modified = checkpoint.clone();
+            tamper(&mut modified);
+            assert_eq!(
+                PaperSession::restore(&modified, &series.bars)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                format!("Checkpoint does not match the recorded history: {field}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unsupported_session_options() -> Result<()> {
         let mut with_benchmarks = dca();
         with_benchmarks.include_benchmarks = true;
@@ -505,6 +566,12 @@ mod tests {
         let mut no_strategy = dca();
         no_strategy.strategies.clear();
         assert!(PaperSession::new(no_strategy).is_err());
+        let mut multiple = dca();
+        multiple.strategies.push(multiple.strategies[0].clone());
+        assert_eq!(
+            PaperSession::new(multiple).err().unwrap().to_string(),
+            "Paper sessions require exactly one strategy and no benchmarks"
+        );
         Ok(())
     }
 }
