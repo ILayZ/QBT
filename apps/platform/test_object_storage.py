@@ -5,10 +5,11 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -38,6 +39,7 @@ class MemoryStore:
     def __init__(self):
         self.objects = {}
         self.timestamps = {}
+        self.age = 2 * DAY
         self.signed = []
         self.after_put = None
         self.after_list = None
@@ -47,7 +49,7 @@ class MemoryStore:
         if key in self.objects:
             raise storage.StorageError("Object already exists")
         self.objects[key] = content
-        self.timestamps[key] = datetime.now(timezone.utc) - 2 * DAY
+        self.timestamps[key] = datetime.now(timezone.utc) - self.age
         if self.after_put:
             self.after_put(key)
 
@@ -292,6 +294,109 @@ class StorageDatabaseTest(unittest.TestCase):
             self.store.corrupt = False
             self.store.delete(artifact["object_key"])
             self.assertEqual(client.get(url).status_code, 503)
+
+    def test_quota_rejected_datasets_leave_only_collectable_objects(self):
+        self.store.age = timedelta()
+        content = (Path(__file__).with_name("fixtures") / "hourly.csv").read_bytes()
+        headers = {"Content-Type": "text/csv", "X-QBT-Request": "1"}
+        for count, size, status, limit in (
+            (0, len(content), 409, "count limit QBT_MAX_DATASETS_PER_PROJECT=0"),
+            (1, len(content) - 1, 413, f"bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={len(content) - 1}"),
+        ):
+            with self.subTest(status=status), patch.dict(os.environ, QBT_MAX_DATASETS_PER_PROJECT=str(count),
+                                                        QBT_MAX_DATASET_BYTES_PER_PROJECT=str(size)):
+                with TestClient(self.app) as client:
+                    result = client.post("/v1/datasets", content=content, headers=headers)
+                self.assertEqual(result.status_code, status, result.text)
+                self.assertEqual(result.json(), {"detail": f"Project dataset {limit} exceeded"})
+                with connect() as db:
+                    self.assertFalse(db.execute("SELECT id FROM qbt_datasets").fetchall())
+
+        self.assertEqual(list(self.store.objects.values()), [content, content])
+        self.assertEqual(collect(self.store, DAY), 0)
+        for key in self.store.objects:
+            self.store.timestamps[key] -= 2 * DAY
+        self.assertEqual(collect(self.store, DAY), 2)
+        self.assertFalse(self.store.objects)
+
+    def post_dataset(self, content):
+        headers = {"Content-Type": "text/csv", "X-QBT-Request": "1"}
+        with closing(TestClient(self.app)) as client:
+            return client.post("/v1/datasets", content=content, headers=headers)
+
+    def test_collection_keeps_staged_dataset_until_publication(self):
+        from datasets import stage_dataset
+
+        content = (Path(__file__).with_name("fixtures") / "hourly.csv").read_bytes()
+        staged, publish = Event(), Event()
+
+        def wait_to_publish(*args):
+            ref = stage_dataset(*args)
+            staged.set()
+            if not publish.wait(10):
+                raise TimeoutError("Dataset publication was not resumed")
+            return ref
+
+        with patch("datasets.stage_dataset", side_effect=wait_to_publish):
+            with TestClient(self.app), ThreadPoolExecutor(max_workers=1) as pool:
+                uploaded = pool.submit(self.post_dataset, content)
+                try:
+                    self.assertTrue(staged.wait(10))
+                    with connect() as db:
+                        self.assertFalse(db.execute("SELECT id FROM qbt_datasets").fetchall())
+                    self.assertEqual(collect(self.store, DAY), 0)
+                    self.assertEqual(list(self.store.objects.values()), [content])
+                finally:
+                    publish.set()
+                response = uploaded.result(timeout=10)
+        self.assertEqual(response.status_code, 201, response.text)
+
+        with connect() as db:
+            row = db.execute(f"SELECT csv, {storage.REFERENCE_FIELDS} FROM qbt_datasets").fetchone()
+            self.assertTrue(storage.object_lock(db, row["object_key"], try_lock=True))
+        self.assertEqual(collect(self.store, DAY), 0)
+        self.assertEqual(storage.read_content(row, "csv"), content)
+
+    def test_failed_dataset_staging_releases_key_for_collection(self):
+        content = (Path(__file__).with_name("fixtures") / "hourly.csv").read_bytes()
+        self.store.corrupt = True
+        with TestClient(self.app):
+            response = self.post_dataset(content)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"detail": "Object storage unavailable"})
+        with connect() as db:
+            self.assertFalse(db.execute("SELECT id FROM qbt_datasets").fetchall())
+        self.assertEqual(collect(self.store, DAY), 1)
+        self.assertFalse(self.store.objects)
+
+    def test_concurrent_duplicate_datasets_keep_only_the_winning_reference(self):
+        self.store.age = timedelta()
+        content = (Path(__file__).with_name("fixtures") / "hourly.csv").read_bytes()
+        staged = Barrier(2, timeout=10)
+        self.store.after_put = lambda _key: staged.wait()
+        quotas = {"QBT_MAX_DATASETS_PER_PROJECT": "1", "QBT_MAX_DATASET_BYTES_PER_PROJECT": str(len(content))}
+        with patch.dict(os.environ, quotas):
+            with TestClient(self.app), ThreadPoolExecutor(max_workers=2) as pool:
+                uploads = [pool.submit(self.post_dataset, content) for _ in range(2)]
+                first, second = [upload.result(timeout=15) for upload in uploads]
+        for upload in first, second:
+            self.assertEqual(upload.status_code, 201, upload.text)
+        self.assertEqual(first.json(), second.json())
+
+        with connect() as db:
+            rows = db.execute(f"SELECT id, csv, {storage.REFERENCE_FIELDS} FROM qbt_datasets").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], hashlib.sha256(content).hexdigest())
+        self.assertIsNone(rows[0]["csv"])
+        winner = rows[0]["object_key"]
+        self.assertEqual(storage.read_content(rows[0], "csv"), content)
+        self.assertEqual(len(self.store.objects), 2)
+        self.assertEqual(collect(self.store, DAY), 0)
+        for key in self.store.objects:
+            self.store.timestamps[key] -= 2 * DAY
+        self.assertEqual(collect(self.store, DAY), 1)
+        self.assertEqual(self.store.objects, {winner: content})
+        self.assertEqual(storage.read_content(rows[0], "csv"), content)
 
     def test_object_backed_run_replays_the_frozen_dataset(self):
         fixture = Path(__file__).with_name("fixtures") / "hourly.csv"

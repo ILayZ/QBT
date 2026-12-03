@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 import re
@@ -7,12 +8,15 @@ import tempfile
 import threading
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from psycopg import Error as DatabaseError
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 from pydantic import (
@@ -33,6 +37,8 @@ from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
 from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
+from migrations import MIGRATIONS
+from observability import REGISTRY, log_http, request_id, route_label
 from projects import AccountID, ProjectID, router
 from shared import (
     ARTIFACTS,
@@ -41,12 +47,14 @@ from shared import (
     MAX_DATASET_BYTES,
     access_mode,
     build_id,
+    configure_logging,
     connect,
     initialize,
     option_flags,
     project_quotas,
 )
 
+LOGGER = logging.getLogger("qbt.api")
 MAX_BYTES = MAX_DATASET_BYTES
 DATASET_FORMATS = {
     "text/csv": "csv",
@@ -303,6 +311,7 @@ def host_name(value):
 
 @asynccontextmanager
 async def lifespan(app):
+    configure_logging(LOGGER)
     initialize()
     app.state.shared_access = access_mode()
     app.state.allowed_hosts = allowed_hosts()
@@ -332,14 +341,42 @@ async def private_responses(request, call_next):
         response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
     else:
         response = await call_next(request)
-    if request.app.state.shared_access:
-        response.headers["Cache-Control"] = "private, no-store"
+    return response_headers(request, response)
+
+
+def response_headers(request, response, *, private=False):
+    if private or request.app.state.shared_access:
+        response.headers.update(PRIVATE_HEADERS)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     path = request.url.path
     if path in {"/", "/ui"} or path.startswith("/ui/"):
         response.headers["Content-Security-Policy"] = UI_CONTENT_SECURITY_POLICY
     return response
+
+
+@app.middleware("http")
+async def observe_requests(request, call_next):
+    request.state.request_id = request_id(request)
+    start = perf_counter()
+    status = 500
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            # Raw exception text/tracebacks can contain credentials or request data.
+            LOGGER.error("unexpected_error", extra={
+                "request_id": request.state.request_id, "status": 500,
+                "route": route_label(request), "exception_type": type(error).__name__,
+            })
+            response = response_headers(
+                request, PlainTextResponse("Internal Server Error", status_code=500), private=True,
+            )
+        status = response.status_code
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+    finally:
+        log_http(LOGGER, request, status, start)
 
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -359,6 +396,30 @@ def health():
     except OperationalError:
         raise HTTPException(503, "Database unavailable") from None
     return {"status": "ok"}
+
+
+@app.get("/readyz", include_in_schema=False)
+def readiness():
+    try:
+        with connect(connect_timeout=3) as db:
+            applied = {row["version"] for row in db.execute("SELECT version FROM qbt_schema_migrations")}
+        ready = applied == {version for version, _, _ in MIGRATIONS} and build_id() == BUILD
+    except (DatabaseError, OSError):
+        ready = False
+    if not ready:
+        raise HTTPException(503, "Platform is not ready")
+    return {"status": "ready"}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics(request: Request):
+    if request.app.state.shared_access:
+        raise HTTPException(404, "Not found")
+    try:
+        content = generate_latest(REGISTRY)
+    except DatabaseError:
+        raise HTTPException(503, "Metrics unavailable") from None
+    return Response(content, headers={**PRIVATE_HEADERS, "Content-Type": CONTENT_TYPE_LATEST})
 
 
 @app.get("/v1/run-options")
@@ -526,7 +587,8 @@ def enforce_active_run_quota(db, project_id, quotas):
 
 @app.post("/v1/runs", status_code=202)
 def submit(
-    submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None,
+    request: Request, submission: Submission, project_id: ProjectID,
+    idempotency_key: Annotated[list[str] | None, Header()] = None,
 ):
     key = None
     if idempotency_key is not None:
@@ -545,6 +607,7 @@ def submit(
         if key is not None:
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
+                request.state.run_id = replayed["id"]
                 return replayed
 
         dataset = submission_dataset(db, project_id, submission)
@@ -555,6 +618,7 @@ def submit(
         if key is not None:
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
+                request.state.run_id = replayed["id"]
                 return replayed
         enforce_active_run_quota(db, project_id, app.state.project_quotas)
         row = db.execute("""
@@ -563,6 +627,7 @@ def submit(
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
         """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit,
               submission.origin_run_id, "copy" if submission.origin_run_id is not None else None)).fetchone()
+    request.state.run_id = row["id"]
     return {"id": row["id"], "state": row["state"]}
 
 
@@ -575,7 +640,7 @@ def validate_run(submission: Submission, project_id: ProjectID):
 
 
 @app.post("/v1/runs/{run_id}/repeat", status_code=202)
-def repeat(run_id: UUID, project_id: ProjectID):
+def repeat(request: Request, run_id: UUID, project_id: ProjectID):
     with connect() as db:
         source = db.execute("""
             SELECT build, resolved_spec IS NOT NULL AS frozen FROM qbt_runs WHERE project_id = %s AND id = %s
@@ -587,12 +652,14 @@ def repeat(run_id: UUID, project_id: ProjectID):
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
         enforce_active_run_quota(db, project_id, app.state.project_quotas)
-        return db.execute("""
+        row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec, origin_run_id, origin_kind)
             SELECT %s, project_id, dataset, options, build, resolved_spec, id, 'repeat'
             FROM qbt_runs WHERE project_id = %s AND id = %s
             RETURNING id, state
         """, (uuid4(), project_id, run_id)).fetchone()
+    request.state.run_id = row["id"]
+    return row
 
 
 @app.get("/v1/runs")

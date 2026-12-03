@@ -77,13 +77,15 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
 Access = Annotated[ProjectAccess, Depends(authorize_project)]
 
 
-def require_project(access: Access):
+def require_project(request: Request, access: Access):
+    request.state.project_id = access.id
     return access.id
 
 
-def require_owner(access: Access):
+def require_owner(request: Request, access: Access):
     if access.role != "owner":
         raise HTTPException(403, "Project owner required")
+    request.state.project_id = access.id
     return access.id
 
 

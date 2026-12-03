@@ -360,6 +360,8 @@ def main(argv=None):
         assert manage("bootstrap-owner", owner["account_id"])["project_id"] == str(LOCAL_PROJECT_ID)
         reject_startup(shared=False, diagnostic="The Local project has an owner")
         with running_services(shared=True, worker=True) as base:
+            call(base, "/metrics", status=404, check_private=True)
+            call(base, "/metrics", account=owner, status=404, check_private=True)
             verify_shared(base, owner, other, second, legacy, browser=not args.skip_browser)
     print("Project isolation and populated PostgreSQL upgrade checks passed")
 

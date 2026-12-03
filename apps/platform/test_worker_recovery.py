@@ -405,7 +405,7 @@ class WorkerRecoveryTest(unittest.TestCase):
     def test_unexpected_iteration_error_is_logged_and_loop_continues(self):
         settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
         with patch("worker.claim", side_effect=[IntegrityError("duplicate key"), None]), \
-                self.assertLogs("worker", level="ERROR") as logs:
+                self.assertLogs("qbt.worker", level="ERROR") as logs:
             self.assertFalse(run_once(self.build, settings))
             self.assertFalse(run_once(self.build, settings))
         self.assertIn("Worker iteration failed", logs.output[0])
@@ -415,9 +415,11 @@ class WorkerRecoveryTest(unittest.TestCase):
         run = claim(self.build, 20)
         self.assertIsNotNone(run)
         self.cancel(self.run_id, LOCAL_PROJECT_ID)
-        with self.assertLogs("worker", level="WARNING") as logs:
+        with self.assertLogs("qbt.worker", level="WARNING") as logs:
             process(run, settings)
-        self.assertIn(f"Lost lease for run {self.run_id}", logs.output[0])
+        self.assertEqual(logs.records[0].getMessage(), "lost_lease")
+        self.assertEqual(logs.records[0].run_id, str(self.run_id))
+        self.assertEqual(logs.records[0].project_id, str(LOCAL_PROJECT_ID))
         self.assertEqual(self.run_state()["state"], "cancelled")
 
 
