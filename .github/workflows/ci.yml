@@ -135,6 +135,7 @@ jobs:
           python apps/platform/test_worker_recovery.py
           python apps/platform/test_stale_builds.py
           python apps/platform/test_retention.py
+          python apps/platform/test_worker_poll.py
           python apps/platform/test_project_isolation.py
 
       - name: Verify private object publication and signed link expiration
