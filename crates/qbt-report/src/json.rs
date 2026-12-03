@@ -1,3 +1,4 @@
+use crate::strategy_warnings;
 use anyhow::{Result, ensure};
 use qbt_engine::backtest::BacktestResult;
 use qbt_engine::data::PriceSeries;
@@ -71,6 +72,10 @@ pub fn summary_with_metadata(
                 "unspent_reserve": r.dip_reserve,
                 "max_reserve_wait_hours": r.dip_reserve.map(|_| r.max_reserve_wait_hours),
             });
+            let warnings = strategy_warnings(r);
+            if !warnings.is_empty() {
+                portfolio["warnings"] = json!(warnings);
+            }
             if let (Some(key), Some(baseline)) = (&difference_key, baseline) {
                 portfolio[key] = json!(r.final_value - baseline.final_value);
             }

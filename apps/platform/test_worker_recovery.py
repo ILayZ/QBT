@@ -15,11 +15,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
+from psycopg.errors import IntegrityError
 from psycopg.types.json import Jsonb
 
 from api import app, cancel, status
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
-from worker import MAX_ATTEMPTS, claim, finish, read_progress, renew
+from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
 
 LEASE = 2
 HEARTBEAT = 0.1
@@ -389,6 +390,24 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assertEqual(self.artifacts(), {})
         self.assertFalse(process_is_running(pid))
         self.assertIsNone(worker.poll())
+
+    def test_unexpected_iteration_error_is_logged_and_loop_continues(self):
+        settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
+        with patch("worker.claim", side_effect=[IntegrityError("duplicate key"), None]), \
+                self.assertLogs("worker", level="ERROR") as logs:
+            self.assertFalse(run_once(self.build, settings))
+            self.assertFalse(run_once(self.build, settings))
+        self.assertIn("Worker iteration failed", logs.output[0])
+
+    def test_lost_lease_is_logged(self):
+        settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
+        run = claim(self.build, 20)
+        self.assertIsNotNone(run)
+        cancel(self.run_id, LOCAL_PROJECT_ID)
+        with self.assertLogs("worker", level="WARNING") as logs:
+            process(run, settings)
+        self.assertIn(f"Lost lease for run {self.run_id}", logs.output[0])
+        self.assertEqual(self.run_state()["state"], "cancelled")
 
 
 if __name__ == "__main__":

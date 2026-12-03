@@ -88,10 +88,12 @@ def reconcile(build, lease):
             INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp())
             ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
         """, (WORKER_ID, build))
+        db.execute("DELETE FROM qbt_workers WHERE last_seen < clock_timestamp() - interval '1 day'")
         db.execute("""
             WITH stranded AS (
-                SELECT r.id, r.build FROM qbt_runs r
-                WHERE r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                SELECT r.id, r.build, r.state, r.expires_at FROM qbt_runs r
+                WHERE (r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                    OR r.state = 'running' AND r.expires_at <= clock_timestamp() - %s * interval '1 second')
                     AND NOT EXISTS (
                         SELECT 1 FROM qbt_workers w
                         WHERE w.build = r.build AND w.last_seen > clock_timestamp() - %s * interval '1 second'
@@ -100,9 +102,11 @@ def reconcile(build, lease):
             )
             UPDATE qbt_runs r SET state = 'failed',
                 error = 'QBT build ' || left(stranded.build, 12) || ' is no longer deployed',
-                error_class = 'build_unavailable', finished_at = clock_timestamp()
+                error_class = 'build_unavailable',
+                finished_at = CASE WHEN stranded.state = 'running' THEN stranded.expires_at ELSE clock_timestamp() END,
+                attempt = NULL, expires_at = NULL, run_progress = NULL
             FROM stranded WHERE r.id = stranded.id
-        """, (grace, grace))
+        """, (grace, grace, grace))
 
 
 def lock_attempt(db, run):
@@ -260,9 +264,12 @@ def process(run, settings):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            if simulate(run, work, settings):
+            if not simulate(run, work, settings):
+                LOGGER.warning("Lost lease for run %s", run["id"])
+            else:
                 error_class = "publication"
-                finish(run, work, settings=settings)
+                if not finish(run, work, settings=settings):
+                    LOGGER.warning("Lost lease for run %s", run["id"])
     except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
         LOGGER.warning("Worker object operation failed for run %s: %s", run["id"], exc)
@@ -278,7 +285,29 @@ def stop_worker(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def step(build, settings):
+    reconcile(build, settings.lease)
+    run = claim(build, settings.lease)
+    if run is None:
+        return False
+    process(run, settings)
+    return True
+
+
+def run_once(build, settings):
+    try:
+        return step(build, settings)
+    except OperationalError as exc:
+        # The lease expires if a database outage interrupts the attempt.
+        LOGGER.warning("Worker database operation failed: %s", exc)
+    except Exception:
+        LOGGER.exception("Worker iteration failed")
+    return False
+
+
 def main():
+    logging.basicConfig(level=os.environ.get("QBT_LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         settings = Settings.from_environment()
     except ValueError as exc:
@@ -288,16 +317,8 @@ def main():
     initialize()
     build = build_id()
     while True:
-        try:
-            reconcile(build, settings.lease)
-            run = claim(build, settings.lease)
-            if run is not None:
-                process(run, settings)
-                continue
-        except OperationalError as exc:
-            # The lease expires if a database outage interrupts the attempt.
-            LOGGER.warning("Worker database operation failed: %s", exc)
-        time.sleep(IDLE_SECONDS)
+        if not run_once(build, settings):
+            time.sleep(IDLE_SECONDS)
 
 
 if __name__ == "__main__":

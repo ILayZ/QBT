@@ -9,11 +9,8 @@ they are autonomous (no approval) or require human authorization (B2).
 - [ ] 1. `cargo build --release` completes; `target/release/qbt` exists.
 - [ ] 2. `scripts/e2e_verify.sh` passes (binary, strategies --verbose, DCA run,
         walk-forward, HTML report present + non-trivial, metrics sane).
-- [ ] 3. Fix B7/P1 — walk_forward must slice the OOS window (backtest/mod.rs:
-        `let oos_series = &series;` currently uses the FULL series). Core logic fix;
-        do NOT edit source mid-build.
-- [ ] 4. Fix B7/P2 — BacktestResult.strategy_name set to String::new(); HTML report
-        shows blank "Strategy" row. Cosmetic; same constraint.
+- [x] 3. Walk-forward evaluates each out-of-sample window from the training boundary to the test boundary.
+- [x] 4. `Backtester::run_with_runtime` records the strategy name in the result used by the HTML report.
 - [ ] 5. Re-run E2E after fixes 3-4; all checks green.
 - [ ] 6. README final pass — verify usage examples match actual CLI flags
         (run, strategies, walk-forward subcommands; --input/--strategy/--output).

@@ -27,7 +27,7 @@ curl -fsS "$base/v1/runs/$run/artifacts/orders.csv" -o orders.csv
 curl -fsS "$base/v1/runs/$run/artifacts/manifest.json" -o manifest.json
 ```
 
-Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `POST /v1/datasets` with `Content-Type: text/csv` or `application/vnd.apache.parquet`. QBT validates the bars before saving them. Invalid data returns HTTP 422 with a diagnostic. Failed simulations expose their errors through the run status endpoint.
+Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `POST /v1/datasets` with `Content-Type: text/csv` or `application/vnd.apache.parquet`. QBT detects and validates consecutive bars for one symbol at intervals of 1m, 5m, 15m, 30m, 1h, 4h or 1d. A single bar defaults to 1h. Invalid data returns HTTP 422 with a diagnostic. Failed simulations expose their errors through the run status endpoint.
 
 The catalog uses the SHA-256 of the uploaded bytes as the dataset ID. Uploading the same bytes to the same project returns the existing ID. Changing the bytes creates a new entry. Optional `symbol` and `quote_currency` query parameters can fill missing metadata. Changing a recorded value for the same ID within a project returns HTTP 409. Values must start with an ASCII letter or digit and may include periods, underscores, colons, slashes and hyphens, up to 64 characters.
 
@@ -50,7 +50,7 @@ The workspace polls run status once a second while the selected run is queued or
 | Field | Meaning |
 | --- | --- |
 | `progress.stage` | `queued`, `loading`, `running`, `simulating`, `rendering`, `publishing`, `retrying`, `published`, `failed`, or `cancelled` |
-| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count hourly bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows. The three fields are null during stages without measured progress. |
+| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows. The three fields are null during stages without measured progress. |
 | `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
 | `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
 | `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
@@ -93,9 +93,9 @@ Use **Cancel run** in the workspace or `POST /v1/runs/{id}/cancel` to cancel a q
 
 ## Project access
 
-Local mode requires no credentials and keeps the existing URLs. The schema upgrade assigns existing datasets and runs to the reserved **Local** project in one transaction, keeping their IDs, links, idempotency keys, options, saved manifests, windows and artifact bytes. The CLI build requirement for an exact repeat still applies.
+Local mode requires no credentials and keeps the existing URLs. Requests that write data must include `X-QBT-Request: 1` in both modes. Local mode also rejects requests whose `Host` is not listed in `QBT_ALLOWED_HOSTS` (default `127.0.0.1,localhost,[::1]`) with HTTP 400; add your hostname there when you reach the API through another name. The schema upgrade assigns existing datasets and runs to the reserved **Local** project in one transaction, keeping their IDs, links, idempotency keys, options, saved manifests, windows and artifact bytes. The CLI build requirement for an exact repeat still applies.
 
-Shared mode uses HTTP Basic authentication with an account UUID as the username and an operator-issued token as the password. `GET /v1/projects` returns the account's project IDs and roles. Add `?project=<id>` to dataset, run and membership requests. Run details return artifact URLs with the project already selected. Include `X-QBT-Request: 1` on shared requests that write data. The workspace handles project selection and this write header automatically. Authentication is required by the shared workspace and private APIs. `/healthz`, `/v1/run-options` and the API schema expose service and catalog information publicly.
+Shared mode uses HTTP Basic authentication with an account UUID as the username and an operator-issued token as the password. `GET /v1/projects` returns the account's project IDs and roles. Add `?project=<id>` to dataset, run and membership requests. Run details return artifact URLs with the project already selected. Include `X-QBT-Request: 1` on requests that write data. The workspace handles project selection and this write header automatically. Authentication is required by the shared workspace and private APIs. `/healthz`, `/v1/run-options` and the API schema expose service and catalog information publicly.
 
 | Resource and action within the selected project | Owner | Member | Account outside project |
 | --- | --- | --- | --- |
@@ -173,6 +173,16 @@ docker compose exec -T worker python apps/platform/manage_objects.py collect --g
 ```
 
 Pair PostgreSQL backups with bucket backups or retained object versions. Retain the referenced object generations for at least as long as the database restore window. Exclude current object generations from age-based expiration. When restoring to a separate deployment, use a separate bucket copy. Pause collection during recovery and verify the restored database's referenced objects against their recorded sizes and hashes before resuming it.
+
+## Retention
+
+Back up the database before deleting run history: retention is permanent. Use `manage_retention.py` to preview or delete finished runs older than the selected number of days, optionally scoped to a project. After deletion, run `manage_objects.py collect` to remove unreferenced bucket objects. Scheduling with cron or systemd is up to the operator.
+
+```bash
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --dry-run
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --project PROJECT_UUID
+docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
+```
 
 ## Stop, back up, and restore
 

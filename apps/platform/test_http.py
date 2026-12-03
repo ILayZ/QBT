@@ -26,7 +26,7 @@ BINARY = os.environ.get("QBT_BINARY", "target/release/qbt")
 
 
 def request(path, data=None, content_type="application/json", headers=None, expected_status=None):
-    headers = {"Content-Type": content_type, **(headers or {})}
+    headers = {"Content-Type": content_type, "X-QBT-Request": "1", **(headers or {})}
     try:
         with urlopen(Request(BASE + path, data=data, headers=headers), timeout=10) as response:
             if expected_status is not None:
@@ -247,6 +247,22 @@ def upload(content, content_type="text/csv", *, query="", expected=201):
     return json.loads(request("/v1/datasets" + query, content, content_type, expected_status=expected))
 
 
+def verify_four_hour_dataset():
+    rows = ["timestamp,open,high,low,close,volume"]
+    for index in range(12):
+        rows.append(f"2024-01-{1 + index // 6:02d}T{index % 6 * 4:02d}:00:00Z,40,40,40,40,1")
+    dataset = upload(("\n".join(rows) + "\n").encode())
+    assert dataset["timeframe"] == "4h" and dataset["row_count"] == 12
+    options = {"strategy": "DCA"}
+    result = run(dataset["id"], "succeeded", options)
+    manifest = json.loads(request(result["artifacts"]["manifest.json"]))
+    assert manifest["spec"]["config"]["timeframe"] == "4h"
+    windows = {"train_months": 1, "test_months": 1, "step_months": 1}
+    payload = json.dumps({"dataset": dataset["id"], "options": options, "windows": windows}).encode()
+    error = json.loads(request("/v1/runs", payload, expected_status=422))
+    assert "requires at least 360 4h bars" in error["detail"]
+
+
 def check_invalid_datasets():
     header = b"timestamp,open,high,low,close,volume\n"
     first = b"2024-01-01T00:00:00Z,40,40,40,40,1\n"
@@ -277,6 +293,27 @@ def check_invalid_datasets():
         dataset = hashlib.sha256(data).hexdigest()
         unknown = json.loads(request(f"/v1/datasets/{dataset}", expected_status=404))
         assert unknown["detail"] == "Unknown dataset"
+
+
+def rejected(req, status):
+    try:
+        urlopen(req, timeout=10)
+    except HTTPError as exc:
+        assert exc.code == status, (exc.code, status)
+        return
+    raise AssertionError(f"Expected HTTP {status}")
+
+
+def verify_local_guards(dataset):
+    body = json.dumps({"dataset": dataset}).encode()
+    json_headers = {"Content-Type": "application/json"}
+    rejected(Request(BASE + "/v1/runs/validate", data=body, headers=json_headers), 403)
+    rejected(Request(BASE + "/v1/runs/validate", data=body,
+                     headers={**json_headers, "X-QBT-Request": "1", "Host": "evil.test"}), 400)
+    rejected(Request(BASE + "/healthz", headers={"Host": "evil.test:8765"}), 400)
+    with urlopen(BASE + "/", timeout=10) as response:
+        assert response.headers["Content-Security-Policy"] == "default-src 'self'; frame-ancestors 'none'"
+        assert response.headers["Referrer-Policy"] == "no-referrer"
 
 
 def verify_strategy_schema():
@@ -341,6 +378,7 @@ if __name__ == "__main__":
                 raise
             time.sleep(0.5)
     verify_strategy_schema()
+    verify_four_hour_dataset()
     options = {"strategy": "all", "capital": 1800, "daily_limit": 10, "order_amount": 10, "min_notional": 1}
     content = Path("data/sample_btc_1h.csv").read_bytes()
     sample = upload(content, query="?symbol=BTC&quote_currency=USD")
@@ -365,6 +403,8 @@ if __name__ == "__main__":
     assert status["resolved_spec"] == snapshot
     assert status["symbol"] == "BTC" and status["quote_currency"] == "USD"
     files = status["artifacts"]
+    with urlopen(BASE + files["orders.csv"], timeout=10) as response:
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert request(files["orders.csv"]) == Path(".e2e/min.csv").read_bytes()
     assert request(files["report.html"]) == Path(".e2e/min.html").read_bytes()
     assert json.loads(request(files["manifest.json"]))["spec"]["include_benchmarks"]
@@ -403,6 +443,7 @@ if __name__ == "__main__":
     assert spec["strategies"][0]["VolAdjustedDCA"]["base_amount"] == 1
 
     check_invalid_datasets()
+    verify_local_guards(sample["id"])
 
     # The equivalent fixtures have matching coverage and results and distinct content IDs.
     csv_data = (FIXTURES / "hourly.csv").read_bytes()

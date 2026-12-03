@@ -104,9 +104,8 @@ async function request(path, options) {
 }
 
 function requestForProject(project, path, options) {
-  if (!project) return fetchJson(path, options);
   const url = new URL(path, location.origin);
-  url.searchParams.set("project", project);
+  if (project) url.searchParams.set("project", project);
   const headers = new Headers(options?.headers);
   if (options?.method) headers.set("X-QBT-Request", "1");
   return fetchJson(url, {...options, headers});
@@ -478,7 +477,7 @@ const datasetSelect = el("dataset");
 function rememberDataset(dataset) {
   const name = [dataset.symbol, dataset.quote_currency].filter(Boolean).join(" / ");
   const coverage = dataset.row_count == null ? "Coverage unknown" :
-    `${hourlyBars(dataset.row_count)} (${dataset.start.slice(0, 10)} to ${dataset.end.slice(0, 10)} UTC)`;
+    `${formatBars(dataset.row_count, dataset.timeframe)} (${dataset.start.slice(0, 10)} to ${dataset.end.slice(0, 10)} UTC)`;
   const label = [name, coverage, dataset.format.toUpperCase(), dataset.id.slice(0, 12)].filter(Boolean).join(" · ");
   let option = catalog.get(dataset.id)?.option;
   if (option) option.text = label;
@@ -489,8 +488,8 @@ function rememberDataset(dataset) {
   catalog.set(dataset.id, {dataset, option});
 }
 
-function hourlyBars(count) {
-  return `${count.toLocaleString()} hourly ${count === 1 ? "bar" : "bars"}`;
+function formatBars(count, timeframe) {
+  return `${count.toLocaleString()} ${timeframe && timeframe !== "1h" ? timeframe : "hourly"} ${count === 1 ? "bar" : "bars"}`;
 }
 
 function selectedWindows() {
@@ -499,16 +498,17 @@ function selectedWindows() {
           test_months: el("test-months").valueAsNumber, step_months: el("step-months").valueAsNumber};
 }
 
-function requiredBars(windows) {
-  return (windows.train_months + windows.test_months) * 30 * 24;
+function requiredBars(windows, timeframe) {
+  const barsPerDay = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1};
+  return (windows.train_months + windows.test_months) * 30 * barsPerDay[timeframe ?? "1h"];
 }
 
 function coverageError(dataset, windows) {
   if (!dataset || !windows) return "";
   if (dataset.row_count == null) return "Re-upload this dataset to validate its coverage for walk-forward.";
-  const required = requiredBars(windows);
+  const required = requiredBars(windows, dataset.timeframe);
   if (dataset.row_count >= required) return "";
-  return `Walk-forward requires at least ${hourlyBars(required)}. Choose a longer dataset or shorten the history offset or test length.`;
+  return `Walk-forward requires at least ${formatBars(required, dataset.timeframe)}. Choose a longer dataset or shorten the history offset or test length.`;
 }
 
 function showCoverage() {
@@ -518,10 +518,10 @@ function showCoverage() {
   let note = "";
   if (saved) {
     note = saved.row_count == null ? "Coverage is unavailable for this dataset." :
-      `${hourlyBars(saved.row_count)} · ${saved.start} to ${saved.end} (UTC).`;
+      `${formatBars(saved.row_count, saved.timeframe)} · ${saved.start} to ${saved.end} (UTC).`;
     if (!validMonths) note += " Enter valid window lengths to check coverage.";
     else if (windows) note += " " + (coverageError(saved, windows) ||
-      `Fits the selected walk-forward settings (${hourlyBars(requiredBars(windows))} required).`);
+      `Fits the selected walk-forward settings (${formatBars(requiredBars(windows, saved.timeframe), saved.timeframe)} required).`);
     else if (saved.row_count != null) note += " Fits full dataset evaluation.";
   }
   el("dataset-note").textContent = note;

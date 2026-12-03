@@ -41,6 +41,7 @@ DATASET_FORMATS = {
 DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation", "source")
 DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
+UI_CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'"
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
 
@@ -191,10 +192,22 @@ class Submission(BaseModel):
     origin_run_id: UUID | None = None
 
 
+def allowed_hosts():
+    value = os.environ.get("QBT_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]")
+    return {host.strip().lower() for host in value.split(",") if host.strip()}
+
+
+def host_name(value):
+    if value.startswith("["):
+        return value[:value.find("]") + 1]
+    return value.split(":", 1)[0]
+
+
 @asynccontextmanager
 async def lifespan(app):
     initialize()
     app.state.shared_access = access_mode()
+    app.state.allowed_hosts = allowed_hosts()
     app.state.project_quotas = project_quotas(app.state.shared_access)
     app.state.build = BUILD
     yield
@@ -211,9 +224,17 @@ async def storage_unavailable(_request, _error):
 
 @app.middleware("http")
 async def private_responses(request, call_next):
-    response = await call_next(request)
+    if not request.app.state.shared_access and host_name(request.headers.get("host", "").lower()) not in request.app.state.allowed_hosts:
+        response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
+    else:
+        response = await call_next(request)
     if request.app.state.shared_access:
         response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    path = request.url.path
+    if path in {"/", "/ui"} or path.startswith("/ui/"):
+        response.headers["Content-Security-Policy"] = UI_CONTENT_SECURITY_POLICY
     return response
 
 
@@ -246,9 +267,15 @@ def inspect_dataset(content, file_format):
         path = Path(tmp) / f"input.{file_format}"
         path.write_bytes(content)
         try:
-            result = subprocess.run([str(BINARY), "inspect-dataset", "--input", str(path)],
-                                    capture_output=True, text=True, errors="replace", timeout=30,
-                                    env={**os.environ, "RUST_BACKTRACE": "0"})
+            command = [str(BINARY), "inspect-dataset", "--input", str(path)]
+            settings = dict(capture_output=True, text=True, errors="replace", timeout=30,
+                            env={**os.environ, "RUST_BACKTRACE": "0"})
+            result = subprocess.run([*command, "--timeframe", "auto"], **settings)
+            if result.returncode and result.stderr.startswith((
+                "Error: At least two bars are required", "Error: Unsupported bar gap",
+            )):
+                # Preserve single-bar uploads and the original hourly validation diagnostics.
+                result = subprocess.run(command, **settings)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Dataset validation timed out") from exc
     if result.returncode:
@@ -368,16 +395,21 @@ def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
     return dataset_metadata(row)
 
 
+BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1}
+
+
 def freeze_run(dataset, options):
+    timeframe = (dataset["validation"] or {}).get("timeframe", "1h")
     windows = options.get("windows")
     if windows:
         if options["strategy"] == COMPARISON_ID:
             raise HTTPException(422, "Select one strategy for walk-forward")
         if dataset["validation"] is None:
             raise HTTPException(422, "Validate this dataset before evaluating windows")
-        required = (windows["train_months"] + windows["test_months"]) * 720
+        required = (windows["train_months"] + windows["test_months"]) * 30 * BARS_PER_DAY[timeframe]
         if dataset["validation"]["row_count"] < required:
-            raise HTTPException(422, f"Walk-forward requires at least {required} hourly bars")
+            interval = "hourly" if timeframe == "1h" else timeframe
+            raise HTTPException(422, f"Walk-forward requires at least {required} {interval} bars")
     if dataset["validation"] is None:
         if options.get("rule"):
             raise HTTPException(422, "Validate this dataset before submitting a user rule")
@@ -388,6 +420,8 @@ def freeze_run(dataset, options):
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
         flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
+        if timeframe != "1h":
+            flags.extend(["--timeframe", timeframe])
         try:
             result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
                                      "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)

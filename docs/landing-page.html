@@ -37,7 +37,7 @@
     <div class="card"><h3>📊 Real metrics</h3><p>Sharpe, Sortino, max drawdown, win rate, profit factor, volatility.</p></div>
     <div class="card"><h3>🧪 Walk-forward</h3><p>Out-of-sample validation with train/test splits and consistency scoring.</p></div>
     <div class="card"><h3>📄 HTML reports</h3><p>Self-contained, shareable report with charts — no notebook needed.</p></div>
-    <div class="card"><h3>🔒 Yours</h3><p>Open-source core. Your data stays on your machine.</p></div>
+    <div class="card"><h3>🔒 Yours</h3><p>Open-source core. In local mode your data never leaves your machine.</p></div>
   </div>
 
   <h2>Quick start</h2>
@@ -59,7 +59,7 @@ qbt run --input btc_1h.csv --strategy DCA \
     </thead>
     <tbody style="color:var(--muted);">
       <tr><td style="padding:.5rem;border-bottom:1px solid var(--border);">Paid, slow, closed source</td><td style="padding:.5rem;border-bottom:1px solid var(--border);">Dependency hell, slow on big data</td><td style="padding:.5rem;border-bottom:1px solid var(--border);color:var(--fg);">Single self-contained binary; system fontconfig required on Linux</td></tr>
-      <tr><td style="padding:.5rem;border-bottom:1px solid var(--border);">Your data leaves your machine</td><td style="padding:.5rem;border-bottom:1px solid var(--border);">Local but fragile</td><td style="padding:.5rem;border-bottom:1px solid var(--border);color:var(--fg);">Your data never leaves your machine</td></tr>
+      <tr><td style="padding:.5rem;border-bottom:1px solid var(--border);">Your data leaves your machine</td><td style="padding:.5rem;border-bottom:1px solid var(--border);">Local but fragile</td><td style="padding:.5rem;border-bottom:1px solid var(--border);color:var(--fg);">In local mode your data never leaves your machine.</td></tr>
       <tr><td style="padding:.5rem;border-bottom:1px solid var(--border);">Rigid, preset strategies</td><td style="padding:.5rem;border-bottom:1px solid var(--border);">You write everything yourself</td><td style="padding:.5rem;border-bottom:1px solid var(--border);color:var(--fg);">Real engine + built-in strategies + walk-forward</td></tr>
       <tr><td style="padding:.5rem;">Opaque "AI" metrics</td><td style="padding:.5rem;">DIY, easy to get wrong</td><td style="padding:.5rem;color:var(--fg);">Standard metrics: Sharpe, Sortino, Max DD, Profit Factor</td></tr>
     </tbody>
@@ -81,7 +81,7 @@ qbt run --input btc_1h.csv --strategy DCA \
   <p style="color:var(--muted);font-size:.9rem;">Pro price is a proposal pending demand validation — pay-what-you-want launch may apply. Payments not yet enabled.</p>
 
   <h2>About</h2>
-  <p style="color:var(--muted);">QBT is a fast, scriptable, reproducible backtesting engine for retail traders and quant hobbyists. A single Rust CLI binary reads CSV or Parquet, runs five built-in strategies or a named buy rule comparing each hourly close with its open, computes standard risk-adjusted metrics (Sharpe, Sortino, max drawdown, profit factor), and outputs a self-contained HTML report — no cloud, no subscriptions, no Python environment. Data stays on your machine.</p>
+  <p style="color:var(--muted);">QBT is a fast, scriptable, reproducible backtesting engine for retail traders and quant hobbyists. A single Rust CLI binary reads CSV or Parquet, runs five built-in strategies or a named buy rule comparing each hourly close with its open, computes standard risk-adjusted metrics (Sharpe, Sortino, max drawdown, profit factor), and outputs a self-contained HTML report — no cloud, no subscriptions, no Python environment. In local mode your data never leaves your machine.</p>
 
   <div class="footer">
     QBT — open-source core with a paid Pro tier (extra strategies, automated reports, portfolio backtests). © 2026
