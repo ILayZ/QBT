@@ -243,7 +243,7 @@ def verify_rule_document_workflow(page):
         return editor.locator(f'[data-path="{path}"]')
 
     def op(path, value):
-        node(path).locator(":scope > label").get_by_label("Operator").select_option(value)
+        node(path + ".op").get_by_label("Operator").select_option(value)
 
     root = "entry.when"
     op(root, "and")
@@ -278,15 +278,26 @@ def verify_rule_document_workflow(page):
         return page.request.get(base + "/v1/runs?limit=100").json()["runs"]
 
     before = len(recent_runs())
-    sma.get_by_label("Period", exact=True).fill("0")
-    expect(start).to_be_disabled()
-    expect(sma.locator(".field-error")).to_contain_text("period must be between")
-    expect(sma).to_have_attribute("aria-invalid", "true")
+    period = sma.get_by_label("Period", exact=True)
+    download = editor.get_by_role("button", name="Download rule JSON")
+    period_field = node(first + ".right.spec.period")
+    for value, message in [("", "Enter a number."), ("20.5", "Enter a whole number."),
+                           ("0", "Enter a number of at least")]:
+        period.fill(value)
+        expect(start).to_be_disabled()
+        expect(download).to_be_disabled()
+        error = period_field.locator(".field-error")
+        expect(error).to_contain_text(message)
+        expect(period).to_have_attribute("aria-invalid", "true")
+        expect(period).to_have_attribute("aria-describedby", error.get_attribute("id"))
+        assert not error.evaluate("(error) => Boolean(error.closest('label'))")
     page.locator("form").evaluate("(form) => form.requestSubmit()")
     assert len(recent_runs()) == before
-    sma.get_by_label("Period", exact=True).fill("20")
+    period.fill("20")
     expect(start).to_be_enabled()
-    expect(sma.locator(".field-error")).to_have_count(0)
+    expect(download).to_be_enabled()
+    expect(period_field.locator(".field-error")).to_have_count(0)
+    expect(period).not_to_have_attribute("aria-invalid", "true")
 
     def reject_rule(route):
         route.fulfill(status=422, json={"detail": [{
@@ -302,6 +313,25 @@ def verify_rule_document_workflow(page):
     sma.get_by_label("Period", exact=True).fill("21")
     sma.get_by_label("Period", exact=True).fill("20")
     expect(start).to_be_enabled()
+
+    def switch_strategy_before_error(route):
+        page.locator("#strategy").evaluate(
+            """(strategy) => {
+              strategy.value = "DCA";
+              strategy.dispatchEvent(new Event("change"));
+            }"""
+        )
+        reject_rule(route)
+
+    page.route("**/v1/runs", switch_strategy_before_error)
+    try:
+        start.click()
+        expect(page.locator("#error")).to_contain_text("Test submission validation")
+        expect(editor).to_be_hidden()
+        page.get_by_label("Strategy", exact=True).select_option(label="Build a rule")
+        expect(start).to_be_enabled()
+    finally:
+        page.unroute("**/v1/runs", switch_strategy_before_error)
 
     def submit(button, endpoint):
         with page.expect_response(
@@ -360,6 +390,45 @@ def verify_rule_document_workflow(page):
     repeated = submit("Repeat exactly", f"/v1/runs/{revised['id']}/repeat")
     assert repeated["resolved_spec"] == revised["resolved_spec"]
     assert read_only.locator("input:enabled, select:enabled, button:enabled").count() == 0
+
+    # Without a rule catalog, preserve the saved rule as readable JSON.
+    def hide_rule_catalog(route):
+        response = route.fetch()
+        options = response.json()
+        options["strategy_catalog"].pop("rule_document")
+        route.fulfill(response=response, json=options)
+
+    page.route("**/v1/run-options", hide_rule_catalog)
+    try:
+        page.reload()
+        expect(start).to_be_enabled()
+        expect(read_only.locator("pre")).to_be_visible()
+        assert json.loads(read_only.locator("pre").text_content()) == revised["options"]["rule"]
+    finally:
+        page.unroute("**/v1/run-options", hide_rule_catalog)
+
+    # Incomplete saved expressions should render without discarding the source document.
+    malformed = {"schema": "qbt.rule/1", "name": "Incomplete", "revision": 1,
+                 "entry": {"amount": 100, "when": {"op": "and"}},
+                 "exit": {"when": {"op": "gt", "left": {"op": "indicator"}}}}
+    page.evaluate(
+        """async (rule) => {
+          const catalog = (await (await fetch("/v1/run-options")).json()).strategy_catalog.rule_document;
+          const {createRuleEditor} = await import("/ui/rule-editor.js");
+          const root = document.createElement("section");
+          root.id = "malformed-test";
+          document.querySelector("main").append(root);
+          const editor = createRuleEditor(root, catalog);
+          editor.load(rule);
+          if (JSON.stringify(editor.document()) !== JSON.stringify(rule)) {
+            throw new Error("Malformed source changed during load");
+          }
+        }""", malformed,
+    )
+    incomplete = page.locator("#malformed-test")
+    expect(incomplete.get_by_role("button", name="Add condition")).to_be_enabled()
+    expect(incomplete.get_by_label("Indicator", exact=True)).to_have_value("")
+    expect(incomplete.get_by_text("This expression is missing or unsupported.")).to_be_visible()
 
 
 def run(playwright):

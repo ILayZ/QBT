@@ -11,6 +11,8 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
   let revisionInput;
   let callback = () => {};
 
+  const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
   function element(tag, value) {
     const node = document.createElement(tag);
     if (value) node.textContent = value;
@@ -53,12 +55,19 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
   }
 
   function labelled(parent, label, input, path) {
-    const wrapper = path ? pathElement("label", path) : element("label");
+    const wrapper = element("label");
     const caption = element("span", label);
     caption.id = prefix + "-label-" + ++labelId;
     input.setAttribute("aria-labelledby", caption.id);
     wrapper.append(caption, input);
-    parent.append(wrapper);
+    if (path) {
+      const field = pathElement("div", path);
+      field.className = "rule-field";
+      field.append(wrapper);
+      parent.append(field);
+    } else {
+      parent.append(wrapper);
+    }
     input.disabled = readOnly;
     return input;
   }
@@ -77,7 +86,13 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
   function select(parent, label, values, active, handle, path) {
     const input = element("select");
     for (const {id, label: title} of values) input.add(new Option(title ?? id, id));
-    input.value = active;
+    const found = values.some(({id}) => id === active);
+    if (!found) {
+      const placeholder = new Option("Choose a supported option", "");
+      placeholder.disabled = true;
+      input.add(placeholder, 0);
+    }
+    input.value = found ? active : "";
     input.onchange = () => handle(input.value);
     return labelled(parent, label, input, path);
   }
@@ -90,6 +105,7 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
     if (max != null) input.max = max;
     input.value = value ?? "";
     input.required = true;
+    input.dataset.ruleNumber = "";
     input.oninput = () => { handle(Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : null); changed(); };
     return labelled(parent, label, input, path);
   }
@@ -107,33 +123,41 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
     node.className = "rule-node";
     node.append(element("legend", title));
     parent.append(node);
-    const operator = ops.get(expr.op);
-    if (!operator) return;
+    const operator = isRecord(expr) ? ops.get(expr.op) : undefined;
     select(node, "Operator", operators.filter(option => option.returns === type)
-      .map(option => ({id: option.op})), expr.op, op => {
+      .map(option => ({id: option.op})), operator?.returns === type ? expr.op : undefined, op => {
       set(defaultOperator(op));
       replaceTree(path);
-    });
+    }, path + ".op");
+    if (!operator || operator.returns !== type) {
+      node.append(element("p", "This expression is missing or unsupported."));
+      if (remove) button(node, "Remove", remove.action, remove.disabled);
+      return;
+    }
     const fieldOptions = fields.map(id => ({id}));
     if (operator.params?.value) {
-      number(node, "Value", expr.value, value => { expr.value = value; });
+      number(node, "Value", expr.value, value => { expr.value = value; }, {path: path + ".value"});
     } else if (operator.params?.field) {
-      select(node, "Field", fieldOptions, expr.field, field => { expr.field = field; changed(); });
-      number(node, "Offset", expr.offset ?? 0, offset => { expr.offset = offset; }, {min: 0, max: limits.max_offset, step: 1});
+      select(node, "Field", fieldOptions, expr.field, field => { expr.field = field; changed(); }, path + ".field");
+      number(node, "Offset", Object.hasOwn(expr, "offset") ? expr.offset : 0, offset => { expr.offset = offset; },
+        {min: 0, max: limits.max_offset, step: 1, path: path + ".offset"});
     } else if (operator.params?.spec) {
-      select(node, "Indicator", indicators, expr.spec.indicator, id => {
+      select(node, "Indicator", indicators, expr.spec?.indicator, id => {
         expr.spec = indicatorSpec(id);
         replaceTree(path);
-      });
-      const spec = indicators.find(indicator => indicator.id === expr.spec.indicator);
-      for (const parameter of spec.parameters) {
+      }, path + ".spec.indicator");
+      const spec = indicators.find(indicator => indicator.id === expr.spec?.indicator);
+      for (const parameter of spec?.parameters ?? []) {
         const label = parameter.label ?? parameter.id[0].toUpperCase() + parameter.id.slice(1);
         number(node, label, expr.spec[parameter.id], value => { expr.spec[parameter.id] = value; },
-          {min: parameter.minimum, max: parameter.maximum, step: parameter.type === "integer" ? 1 : "any"});
+          {min: parameter.minimum, max: parameter.maximum, step: parameter.type === "integer" ? 1 : "any",
+            path: path + ".spec." + parameter.id});
       }
-      select(node, "Source", fieldOptions, expr.source ?? "close", source => { expr.source = source; changed(); });
+      select(node, "Source", fieldOptions, expr.source ?? "close",
+        source => { expr.source = source; changed(); }, path + ".source");
     } else if (operator.variadic) {
-      expr.args.forEach((child, i) => expression(node, child, path + ".args[" + i + "]",
+      const args = Array.isArray(expr.args) ? expr.args : [];
+      args.forEach((child, i) => expression(node, child, path + ".args[" + i + "]",
         "Condition " + (i + 1), operator.variadic,
         value => { expr.args[i] = value; },
         {disabled: expr.args.length <= operator.min_args, action: () => {
@@ -141,9 +165,10 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
           replaceTree(path);
         }}));
       button(node, "Add condition", () => {
+        if (!Array.isArray(expr.args)) expr.args = [];
         expr.args.push(defaultExpr(operator.variadic));
         replaceTree(path + ".args[" + (expr.args.length - 1) + "]");
-      }, expr.args.length >= operator.max_args);
+      }, args.length >= operator.max_args);
     } else if (operator.args.length === 1) {
       expression(node, expr.arg, path + ".arg", "Condition", operator.args[0], value => { expr.arg = value; });
     } else {
@@ -182,7 +207,12 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
       labelled(position, value[0].toUpperCase() + value.slice(1), radio);
     }
     header.append(position);
-    number(header, "Entry amount", current.entry.amount, value => { current.entry.amount = value; }, {min: 0, path: "entry.amount"});
+    function setEntry(key, value) {
+      if (!isRecord(current.entry)) current.entry = {};
+      current.entry[key] = value;
+    }
+    number(header, "Entry amount", current.entry?.amount, value => setEntry("amount", value),
+      {min: 0, path: "entry.amount"});
     const hasExit = element("input");
     hasExit.type = "checkbox";
     hasExit.checked = Boolean(current.exit);
@@ -194,9 +224,12 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
       root.querySelector("[data-exit-toggle]").focus({preventScroll: true});
     };
     labelled(header, "Exit rule", hasExit);
-    expression(body, current.entry.when, "entry.when", "Entry condition", "bool", value => { current.entry.when = value; });
+    expression(body, current.entry?.when, "entry.when", "Entry condition", "bool", value => setEntry("when", value));
     if (current.exit) {
-      expression(body, current.exit.when, "exit.when", "Exit condition", "bool", value => { current.exit.when = value; });
+      expression(body, current.exit.when, "exit.when", "Exit condition", "bool", value => {
+        if (!isRecord(current.exit)) current.exit = {};
+        current.exit.when = value;
+      });
     }
     root.replaceChildren(body);
   }
@@ -224,16 +257,34 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
       error.id = prefix + "-error-" + ++errorId;
       error.className = "field-error";
       error.setAttribute("role", "alert");
-      node.dataset.ruleInvalid = "";
-      node.setAttribute("aria-invalid", "true");
-      node.setAttribute("aria-describedby", [node.getAttribute("aria-describedby"), error.id].filter(Boolean).join(" "));
+      const controls = node.matches(".rule-field") ? node.querySelectorAll("input, select") :
+        node.querySelectorAll(":scope > .rule-field > label > input, :scope > .rule-field > label > select," +
+          " :scope > label > input, :scope > label > select");
+      const target = node.matches(".rule-field") ? controls : [node, ...controls];
+      for (const control of target) {
+        control.dataset.ruleInvalid = "";
+        control.setAttribute("aria-invalid", "true");
+        control.setAttribute("aria-describedby", [control.getAttribute("aria-describedby"), error.id].filter(Boolean).join(" "));
+      }
       node.append(error);
     }
   }
 
+  function numberErrors() {
+    return Array.from(root.querySelectorAll("[data-rule-number]")).flatMap(input => {
+      const path = input.closest(".rule-field[data-path]").dataset.path;
+      const value = input.valueAsNumber;
+      const message = !Number.isFinite(value) ? "Enter a number." :
+        input.step === "1" && !Number.isInteger(value) ? "Enter a whole number." :
+        input.validity.rangeUnderflow ? "Enter a number of at least " + input.min + "." :
+        input.validity.rangeOverflow ? "Enter a number of at most " + input.max + "." : null;
+      return message ? [{path, message}] : [];
+    });
+  }
+
   function load(doc) {
-    baseRevision = doc?.revision ?? null;
-    current = doc ? structuredClone(doc) : {
+    baseRevision = Number.isSafeInteger(doc?.revision) ? doc.revision : null;
+    current = isRecord(doc) ? structuredClone(doc) : {
       schema, name: "CustomRule", revision: 1, position: "accumulate",
       entry: {amount: 100, when: defaultExpr("bool")},
     };
@@ -241,5 +292,8 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
   }
 
   load();
-  return {load, document: () => structuredClone(current), showErrors, clearErrors, onChange: handler => { callback = handler; }};
+  return {
+    load, document: () => structuredClone(current), showErrors, clearErrors, numberErrors,
+    onChange: handler => { callback = handler; },
+  };
 }

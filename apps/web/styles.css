@@ -58,6 +58,8 @@ a{color:var(--accent)}nav a{display:block;border-top:1px solid var(--line);paddi
 
 #document-editor{grid-column:1/-1;min-inline-size:0}
 .rule-document .fields{align-items:start}
+.rule-document .rule-field{min-width:0}
+.rule-json-fallback{max-width:100%;overflow:auto}
 .rule-document .rule-node{min-inline-size:0;margin:.65rem 0;padding:.6rem;border:1px solid var(--line);border-radius:5px}
 .rule-document .rule-node .rule-node{margin-inline-start:.35rem}
 .rule-document .rule-node button{margin:.5rem .35rem 0 0}

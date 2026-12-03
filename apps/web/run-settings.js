@@ -74,8 +74,13 @@ export function renderSettings(section, run, ruleCatalog) {
     addSetting(settings, "Position", options.rule.position ?? "accumulate");
     if (ruleCatalog) {
       createRuleEditor(ruleView, ruleCatalog, {readOnly: true}).load(options.rule);
-      ruleView.hidden = false;
+    } else {
+      const fallback = document.createElement("pre");
+      fallback.className = "rule-json-fallback";
+      fallback.textContent = JSON.stringify(options.rule, null, 2);
+      ruleView.append(fallback);
     }
+    ruleView.hidden = false;
   }
   addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
   addFields(settings, executionFields, spec?.config, options);

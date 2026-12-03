@@ -341,6 +341,7 @@ function updateRunActions() {
   el("edit-copy").disabled = !optionsReady || working || (ruleDocument && !ruleEditor);
   el("repeat-run").disabled = working;
   el("start").disabled = !optionsReady || working || (editingRuleDocument() && !ruleValid);
+  el("download-rule").disabled = !editingRuleDocument() || !ruleValid || working;
   el("validate-dataset").disabled = working || !el("file").files.length;
 }
 
@@ -403,7 +404,7 @@ function draftValues() {
     if (control instanceof HTMLSelectElement) values.push(control.value);
     if (control instanceof HTMLInputElement) {
       if (control.type === "file") values.push(control.files[0]);
-      else values.push(control.type === "checkbox" ? control.checked : control.value);
+      else values.push(["checkbox", "radio"].includes(control.type) ? control.checked : control.value);
     }
   }
   if (editingRuleDocument()) values.push(JSON.stringify(ruleEditor.document()));
@@ -427,7 +428,8 @@ el("edit-copy").onclick = async () => {
       if (source.id !== active) return;
       rememberDataset(dataset);
     }
-    const dirty = draftValues().some((value, index) => value !== cleanDraft[index]);
+    const values = draftValues();
+    const dirty = values.length !== cleanDraft.length || values.some((value, index) => value !== cleanDraft[index]);
     if (dirty && !window.confirm("Replace the current draft with a copy of this run?")) return;
     const windows = source.options.windows;
     el("evaluation").value = windows ? "windows" : "standard";
@@ -608,6 +610,13 @@ function scheduleRuleValidation() {
   status.textContent = "";
   updateRunActions();
   if (!editingRuleDocument()) return;
+  const fieldErrors = ruleEditor.numberErrors();
+  if (fieldErrors.length) {
+    ruleEditor.showErrors(fieldErrors);
+    status.textContent = "Correct the highlighted rule fields.";
+    return;
+  }
+  ruleEditor.clearErrors();
   const controller = new AbortController();
   ruleValidation = controller;
   status.textContent = "Checking rule…";
@@ -667,6 +676,7 @@ async function setup() {
     ruleEditor = createRuleEditor(ruleEditorFields, ruleCatalog);
     ruleEditor.onChange(scheduleRuleValidation);
     el("download-rule").onclick = () => {
+      if (!ruleValid || !editingRuleDocument() || working) return;
       const rule = ruleEditor.document();
       const url = URL.createObjectURL(new Blob([JSON.stringify(rule, null, 2) + "\n"], {type: "application/json"}));
       const link = document.createElement("a");
@@ -778,7 +788,8 @@ el("validate-dataset").onclick = async () => {
 
 async function submitRun(event, project) {
   event.preventDefault();
-  if (working || !optionsReady || (editingRuleDocument() && !ruleValid)) return;
+  const isRuleDocument = editingRuleDocument();
+  if (working || !optionsReady || (isRuleDocument && !ruleValid)) return;
   const previousRun = active;
   const file = el("file").files[0];
   const datasetId = datasetSelect.value;
@@ -788,7 +799,7 @@ async function submitRun(event, project) {
     return;
   }
   const options = {strategy: form.elements.strategy.value, limit_includes_fees: form.elements.limit_includes_fees.checked};
-  if (editingRuleDocument()) {
+  if (isRuleDocument) {
     options.strategy = ruleStrategy;
     options.rule = ruleEditor.document();
   } else if (!el("rule-editor").disabled) {
@@ -824,7 +835,9 @@ async function submitRun(event, project) {
     loadHistory();
     if (previousRun === active) await openRun(run.id);
   } catch (err) {
-    if (!editingRuleDocument() || !showRuleSubmissionErrors(err)) el("error").textContent = err.message;
+    if (!isRuleDocument || !editingRuleDocument() || !showRuleSubmissionErrors(err)) {
+      el("error").textContent = err.message;
+    }
   } finally {
     progress.textContent = "";
     setSubmitting(false);
