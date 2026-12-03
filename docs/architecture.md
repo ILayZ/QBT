@@ -34,6 +34,20 @@ The November 29 comparison covered NautilusTrader, QuantConnect/LEAN, VectorBT, 
 
 Freeze dataset versions, engine identity, strategy schema and parameters, interval, evaluation mode, execution policy and capital/budgets when accepting a run. A batch adds the objective, parameter domain, seed and trial limit. An optimized window adds the train/test boundaries, selected trial and frozen winning parameters for each fold. Store these identifiers and the artifact checksums alongside the published result. Repeating an experiment reuses this specification. Editing a copy resolves a new one. Read old manifests using their original defaults and reject unsupported versions explicitly.
 
+### Dataset I/O compatibility
+
+QBT uses the Arrow/Parquet 59 writer for dataset output. It preserves the
+legacy float column-order metadata understood by Polars 0.42, so datasets can
+move between the old and new binaries without rewriting existing files. Do
+not move to an Arrow writer that emits newer column-order tags until the
+supported legacy readers handle them, or equivalent compatible output has
+passed both cross-version round-trip tests.
+
+For CSV numeric cells, QBT parses integer tokens before decimal tokens, so
+integer `-0` loads as positive zero while explicit `-0.0` keeps its sign.
+Polars inferred a type for the whole column, so integer `-0` in a mixed
+decimal column can change that dataset's bar digest.
+
 ### Delivery and verification
 
 Start the indicator registry, DSL contract, timeframes, ingestion adapter and parameter search in parallel. Coordinate registry signatures between the indicator and DSL owners, the interval descriptor between ingestion and timeframes, and changes to shared CLI flags and manifest schemas before merging. Search can start with built-in strategies and hourly fixtures. The editor and AI builder consume the same validated representation. Start portfolio accounting after the event clock and execution policies settle.
