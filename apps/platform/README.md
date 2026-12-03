@@ -174,6 +174,16 @@ docker compose exec -T worker python apps/platform/manage_objects.py collect --g
 
 Pair PostgreSQL backups with bucket backups or retained object versions. Retain the referenced object generations for at least as long as the database restore window. Exclude current object generations from age-based expiration. When restoring to a separate deployment, use a separate bucket copy. Pause collection during recovery and verify the restored database's referenced objects against their recorded sizes and hashes before resuming it.
 
+## Retention
+
+Back up the database before deleting run history: retention is permanent. Use `manage_retention.py` to preview or delete finished runs older than the selected number of days, optionally scoped to a project. After deletion, run `manage_objects.py collect` to remove unreferenced bucket objects. Scheduling with cron or systemd is up to the operator.
+
+```bash
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --dry-run
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --project PROJECT_UUID
+docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
+```
+
 ## Stop, back up, and restore
 
 `docker compose down` removes the containers and retains the PostgreSQL volume. Run the startup command again to resume. Keep the same Compose project name to reuse the volume.
