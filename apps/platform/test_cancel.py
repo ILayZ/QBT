@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 from psycopg.types.json import Jsonb
-
 from shared import LOCAL_PROJECT_ID, connect
 
 BASE = "http://127.0.0.1:8765"
@@ -34,7 +33,8 @@ def wait_until(predicate):
     raise AssertionError("Timed out waiting for worker")
 
 
-with tempfile.TemporaryDirectory() as tmp, sync_playwright() as playwright:
+
+def run(tmp, playwright):
     binary = Path(tmp) / "qbt-test"
     pidfile = Path(tmp) / "child.pid"
     binary.write_text(f"""#!/usr/bin/env python3
@@ -54,6 +54,14 @@ time.sleep(120)
     http = page.request
     dataset = http.post(f"{BASE}/v1/datasets", headers={"Content-Type": "text/csv", "X-QBT-Request": "1"},
                         data=Path("data/sample_btc_1h.csv").read_bytes()).json()["id"]
+    headers = {"X-QBT-Request": "1"}
+    response = http.post(
+        f"{BASE}/v1/runs", headers=headers, data={"dataset": dataset, "options": {"strategy": "DCA"}},
+    )
+    assert response.status == 202, response.text()
+    completed = response.json()["id"]
+    wait_until(lambda: http.get(f"{BASE}/v1/runs/{completed}").json()["state"] == "succeeded")
+
     queued = enqueue(build, dataset)
     page.goto(BASE + "/?run=" + queued.rsplit("/", 1)[1])
     meter = page.get_by_role("progressbar", name="Run progress")
@@ -84,11 +92,22 @@ time.sleep(120)
         assert http.get(running).json()["state"] == "cancelled"
         assert http.get(running + "/artifacts/report.html").status == 404
         assert worker.poll() is None
-        with connect() as db:
-            completed = db.execute("SELECT id FROM qbt_runs WHERE state = 'succeeded' LIMIT 1").fetchone()["id"]
         assert http.post(f"{BASE}/v1/runs/{completed}/cancel", headers={"X-QBT-Request": "1"}).status == 409
         assert http.get(f"{BASE}/v1/runs/{completed}/artifacts/report.html").ok
     finally:
         worker.terminate()
         worker.wait(timeout=10)
         browser.close()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as playwright:
+        run(tmp, playwright)
+
+
+def test_platform_cancel(platform_services):
+    main()
+
+
+if __name__ == "__main__":
+    main()

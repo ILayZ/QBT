@@ -17,11 +17,9 @@ from uuid import uuid4
 from fastapi import HTTPException, Request
 from psycopg.errors import IntegrityError
 from psycopg.types.json import Jsonb
-
-from api import app, cancel, status
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
-from worker import main as worker_main
 from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
+from worker import main as worker_main
 
 LEASE = 2
 HEARTBEAT = 0.1
@@ -84,10 +82,15 @@ def waiting_on_lock(application_name, count):
 class WorkerRecoveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from api import app
+
         initialize()
         app.state.shared_access = False
 
     def setUp(self):
+        from api import app, cancel, status
+
+        self.app, self.cancel, self.status = app, cancel, status
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
@@ -99,7 +102,10 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.run_id = uuid4()
         dataset = self.run_id.hex
         with connect() as db:
-            db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)", (LOCAL_PROJECT_ID, dataset, b"x\n1\n"))
+            db.execute(
+                "INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)",
+                (LOCAL_PROJECT_ID, dataset, b"x\n1\n"),
+            )
             db.execute("INSERT INTO qbt_runs (id, project_id, dataset, build, options) VALUES (%s, %s, %s, %s, %s)",
                        (self.run_id, LOCAL_PROJECT_ID, dataset, self.build, Jsonb({})))
         self.addCleanup(self.remove_run, dataset)
@@ -128,8 +134,8 @@ class WorkerRecoveryTest(unittest.TestCase):
         worker.wait(timeout=10)
 
     def run_status(self):
-        request = Request({"type": "http", "app": app})
-        return status(self.run_id, LOCAL_PROJECT_ID, request)
+        request = Request({"type": "http", "app": self.app})
+        return self.status(self.run_id, LOCAL_PROJECT_ID, request)
 
     def run_state(self):
         with connect() as db:
@@ -318,7 +324,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         with patch.dict(os.environ, PGAPPNAME=self.run_id.hex), ThreadPoolExecutor(max_workers=2) as workers:
             with connect() as locker:
                 self.lock_run(locker)
-                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
+                cancel_run = workers.submit(self.cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
@@ -337,7 +343,7 @@ class WorkerRecoveryTest(unittest.TestCase):
                 self.lock_run(locker)
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
-                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
+                cancel_run = workers.submit(self.cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
             self.assertTrue(publish.result())
             with self.assertRaises(HTTPException) as raised:
@@ -404,7 +410,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
         run = claim(self.build, 20)
         self.assertIsNotNone(run)
-        cancel(self.run_id, LOCAL_PROJECT_ID)
+        self.cancel(self.run_id, LOCAL_PROJECT_ID)
         with self.assertLogs("worker", level="WARNING") as logs:
             process(run, settings)
         self.assertIn(f"Lost lease for run {self.run_id}", logs.output[0])

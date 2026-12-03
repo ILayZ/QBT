@@ -16,11 +16,11 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from market_data import (
-    BinanceSpotKlines,
     HOUR_MS,
-    ImportFailed,
     MAX_PAGES,
     MAX_RETRY_AFTER_SECONDS,
+    BinanceSpotKlines,
+    ImportFailed,
     iso_timestamp,
     last_closed_hour_ms,
     retry_after,
@@ -67,7 +67,7 @@ def verify_adapter():
     candles = BinanceSpotKlines(transport, sleeps.append).fetch("BTCUSDT", "1h", START, END)
     assert [candle.open_time_ms for candle in candles] == [START + i * HOUR_MS for i in range(5)]
     assert len(transport.urls) == 3 and sleeps == []
-    for url, cursor in zip(transport.urls, (START, START + 3 * HOUR_MS, START + 5 * HOUR_MS)):
+    for url, cursor in zip(transport.urls, (START, START + 3 * HOUR_MS, START + 5 * HOUR_MS), strict=True):
         assert url.split("?", 1)[0] == BinanceSpotKlines.base_url
         assert parse_qs(urlsplit(url).query) == {
             "symbol": ["BTCUSDT"], "interval": ["1h"], "startTime": [str(cursor)],
@@ -194,7 +194,6 @@ def isolated_database():
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
-
     from shared import initialize
 
     dsn = os.environ["DATABASE_URL"]
@@ -278,7 +277,9 @@ def verify_storage(content):
 def verify_cli_validation():
     from manage_market_data import main as import_main
 
-    def cli_args(*, start=iso_timestamp(START), end=iso_timestamp(END),
+    start_time, end_time = iso_timestamp(START), iso_timestamp(END)
+
+    def cli_args(*, start=start_time, end=end_time,
                  dataset_symbol="BTC", quote_currency="USDT"):
         return [
             "import", "--project", PROJECT, "--symbol", "BTCUSDT", "--interval", "1h",
@@ -338,6 +339,15 @@ def verify_cli_validation():
         assert_cli_exit(cli_args(), 1, "Dataset exceeds 8 MiB")
 
     print("Verified CLI time-range, label, project preflight and size-cap validation")
+
+
+def test_market_data_adapter_and_cli():
+    verify_adapter()
+    verify_cli_validation()
+
+
+def test_market_data_storage():
+    verify_storage(verify_adapter())
 
 
 if __name__ == "__main__":

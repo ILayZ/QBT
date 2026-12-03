@@ -250,3 +250,28 @@ Portfolio and walk-forward summaries include `sharpe_ratio`, `sortino_ratio`,
 `calmar_ratio`, `win_rate`, and `profit_factor`. Win rate is a fraction. Undefined
 ratios are `null`. The profit factor is `"infinite"` when there are realized gains
 and zero realized losses. See the [performance ratio definitions](../../README.md#performance-ratios).
+
+## Platform tests
+
+From the repository root, install the platform and test dependencies:
+
+```bash
+python -m pip install --require-hashes -r apps/platform/requirements.lock
+python -m pip install -r apps/platform/requirements-dev.txt
+ruff check apps sdk scripts
+```
+
+Use a disposable PostgreSQL instance and a built release CLI (or set `QBT_BINARY`
+to its path). Generate the comparison fixtures before running the live suite:
+
+```bash
+bash scripts/e2e_verify.sh
+DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt python -m pytest apps/platform -m 'not compose and not s3'
+```
+
+Select dependencies with the `db`, `browser`, `s3` and `compose` markers. For
+example, `-m 'not db and not browser and not s3 and not compose'` selects cases
+that need no external test service. Browser tests use Chromium. The S3 and
+Compose scenarios need independently running services; CI configures those
+separately. Pytest starts a local API and worker for live tests unless
+`QBT_TEST_REUSE_SERVICES=1` is set. The test scripts can still run directly.

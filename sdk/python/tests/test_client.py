@@ -3,7 +3,6 @@ import json
 from uuid import UUID
 
 import httpx
-
 from qbt_client import Client, QBTError, RunFailed, Timeout, UnsupportedServer
 
 
@@ -54,7 +53,7 @@ def test_retry():
 def test_failures():
     requests = []
     for status in (409, 422):
-        def respond(request):
+        def respond(request, status=status):
             requests.append(request)
             return httpx.Response(status, json={"detail": "rejected"})
 
@@ -65,7 +64,7 @@ def test_failures():
 
     for state in ("failed", "cancelled"):
         run = {"state": state, "error": "engine stopped", "error_class": "engine_error"}
-        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=run))
+        transport = httpx.MockTransport(lambda _, run=run: httpx.Response(200, json=run))
         with Client(transport=transport) as client:
             error = raises(RunFailed, lambda: client.wait("run"))
         assert error.error_class == "engine_error" and error.run == run

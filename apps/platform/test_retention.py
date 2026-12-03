@@ -3,9 +3,8 @@
 import unittest
 from uuid import uuid4
 
-from psycopg.types.json import Jsonb
-
 from manage_retention import retain
+from psycopg.types.json import Jsonb
 from shared import connect, initialize
 from worker import WORKER_ID, reconcile
 

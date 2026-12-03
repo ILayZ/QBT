@@ -16,7 +16,8 @@ EXPECTED_ARTIFACTS = {"report.html", "orders.csv", "summary.json", "equity.json"
 
 
 def request(path, data=None, content_type="application/json"):
-    with urlopen(Request(BASE + path, data=data, headers={"Content-Type": content_type, "X-QBT-Request": "1"}), timeout=10) as response:
+    request = Request(BASE + path, data=data, headers={"Content-Type": content_type, "X-QBT-Request": "1"})
+    with urlopen(request, timeout=10) as response:
         return response.read()
 
 
@@ -99,8 +100,9 @@ from shared import initialize
 initialize()
 initialize()
 """, restored)
-        expected = {"dataset": dataset, "project": LOCAL_PROJECT, "format": "csv", "symbol": None, "quote_currency": None,
-                    "validation": None, "source": None, "input_sha256": dataset, "state": "succeeded",
+        expected = {"dataset": dataset, "project": LOCAL_PROJECT, "format": "csv", "symbol": None,
+                    "quote_currency": None, "validation": None, "source": None, "input_sha256": dataset,
+                    "state": "succeeded",
                     "build": "archived-build", "options": {"strategy": "DCA"}, "resolved_spec": None,
                     "artifacts": {name: hashlib.sha256(content).hexdigest() for name, content in artifacts.items()}}
         assert database_result(restored, run_id) == expected
@@ -180,7 +182,12 @@ def main():
             for record_id, snapshot in records.items():
                 assert database_result(db, record_id) == snapshot, (db, record_id)
     verify_historical_upgrade()
-    print(f"Verified restored dataset and artifacts for portfolio {run_id}, windows {window_id}, and a pre-catalog archive.")
+    print(f"Verified restored dataset and artifacts for portfolio {run_id}, windows {window_id}, "
+          "and a pre-catalog archive.")
+
+
+def test_platform_compose():
+    main()
 
 
 if __name__ == "__main__":

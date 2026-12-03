@@ -8,9 +8,8 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
-from psycopg.types.json import Jsonb
-
 import object_storage as storage
+from psycopg.types.json import Jsonb
 from shared import BINARY, connect
 
 OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
@@ -64,7 +63,9 @@ def dataset_metadata(row):
     return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
 
 
-def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas, *, source=None, cli_slot=nullcontext):
+def store_dataset(
+    project_id, content, file_format, symbol, quote_currency, quotas, *, source=None, cli_slot=nullcontext,
+):
     dataset_id = hashlib.sha256(content).hexdigest()
     with connect() as db:
         row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
@@ -91,10 +92,14 @@ def store_dataset(project_id, content, file_format, symbol, quote_currency, quot
                 """, (project_id,)).fetchone()
                 dataset_limit = quotas["datasets"]
                 if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
-                    raise DatasetError(409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded")
+                    raise DatasetError(
+                        409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded",
+                    )
                 byte_limit = quotas["dataset_bytes"]
                 if byte_limit is not None and stored["dataset_bytes"] + len(content) > byte_limit:
-                    raise DatasetError(413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded")
+                    raise DatasetError(
+                        413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded",
+                    )
         ref = (None, None, None)
         if store is not None:
             key = storage.dataset_key(db, project_id, dataset_id)

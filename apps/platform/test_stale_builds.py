@@ -4,7 +4,6 @@ import unittest
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
-
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from worker import WORKER_ID, reconcile
 
@@ -49,13 +48,18 @@ class StaleBuildTest(unittest.TestCase):
         worker_id = uuid4()
         self.worker_ids.append(worker_id)
         with connect() as db:
-            db.execute("INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp() - %s * interval '1 second')",
-                       (worker_id, build, age))
+            db.execute(
+                "INSERT INTO qbt_workers (id, build, last_seen) "
+                "VALUES (%s, %s, clock_timestamp() - %s * interval '1 second')",
+                (worker_id, build, age),
+            )
 
     def state(self, run_id):
         with connect() as db:
-            return db.execute("SELECT state, error, error_class, finished_at, attempt, expires_at, run_progress FROM qbt_runs WHERE id = %s",
-                              (run_id,)).fetchone()
+            return db.execute(
+                "SELECT state, error, error_class, finished_at, attempt, expires_at, run_progress "
+                "FROM qbt_runs WHERE id = %s", (run_id,),
+            ).fetchone()
 
     def test_old_run_for_undeployed_build_fails(self):
         self.register(self.dead, OLD)

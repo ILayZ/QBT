@@ -8,10 +8,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+from migrations import MIGRATIONS
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
-
-from migrations import MIGRATIONS
 from shared import LOCAL_PROJECT_ID, connect, initialize
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -145,6 +144,10 @@ def main():
         assert not errors, errors
         assert snapshot() == fresh
     print("Concurrent initialize() calls succeed")
+
+
+def test_platform_migrations():
+    main()
 
 
 if __name__ == "__main__":

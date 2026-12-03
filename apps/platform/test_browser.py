@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
+from shared import LOCAL_PROJECT_ID, connect
 
 
 def verify_strategy_fields(page):
@@ -213,10 +214,25 @@ def verify_rule_workflow(page):
     assert repeated["resolved_spec"] == original["resolved_spec"]
 
 
-with sync_playwright() as playwright:
+
+def run(playwright):
+    legacy = b"old,bad,dataset\n1,2,3\n"
+    legacy_id = hashlib.sha256(legacy).hexdigest()
+    with connect() as db:
+        db.execute(
+            "INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (LOCAL_PROJECT_ID, legacy_id, legacy),
+        )
+
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     browser = playwright.chromium.launch(executable_path=chrome)
     page = browser.new_page(viewport={"width": 390, "height": 844}, locale="en-US")
+    fixture = Path(__file__).with_name("fixtures") / "hourly.parquet"
+    uploaded = page.request.post(
+        "http://127.0.0.1:8765/v1/datasets", data=fixture.read_bytes(),
+        headers={"Content-Type": "application/vnd.apache.parquet", "X-QBT-Request": "1"},
+    )
+    assert uploaded.status == 201, uploaded.text()
     page.goto("http://127.0.0.1:8765")
     verify_strategy_fields(page)
     page.get_by_label("Market data").set_input_files("data/sample_btc_1h.csv")
@@ -299,7 +315,6 @@ with sync_playwright() as playwright:
     assert page.url == successful_url
     expect(comparison.get_by_role("table", name="Portfolio results")).to_be_visible()
 
-    legacy_id = hashlib.sha256(b"old,bad,dataset\n1,2,3\n").hexdigest()
     page.get_by_label("Saved dataset").select_option(legacy_id)
     page.get_by_role("button", name="Start backtest").click()
     expect(page.get_by_role("status")).to_have_text("failed", timeout=90000)
@@ -364,7 +379,9 @@ with sync_playwright() as playwright:
     expect(error).to_be_empty()
     expect(fee).not_to_have_attribute("aria-invalid", "true")
     settings.click()
-    with page.expect_response(lambda response: response.url.endswith("/v1/runs") and response.status == 202) as received:
+    with page.expect_response(
+        lambda response: response.url.endswith("/v1/runs") and response.status == 202,
+    ) as received:
         page.get_by_role("button", name="Start backtest").click()
     submitted = received.value.request.post_data_json
     assert submitted["dataset"] == option.get_attribute("value")
@@ -543,3 +560,16 @@ with sync_playwright() as playwright:
     page.unroute_all()
     verify_rule_workflow(page)
     browser.close()
+
+
+def main():
+    with sync_playwright() as playwright:
+        run(playwright)
+
+
+def test_platform_browser(platform_services):
+    main()
+
+
+if __name__ == "__main__":
+    main()
