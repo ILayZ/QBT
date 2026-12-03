@@ -252,7 +252,11 @@ qbt portfolio --manifest portfolio-run.json --input BTC=btc.csv --input ETH=eth.
   --output replay.html --ledger replay-orders.csv
 ```
 
-The spec sets execution priority through its leg order, independent of the order of the input flags. By default, each leg must have the same timestamp grid; set `"missing_bars": "skip"` to carry its last close through gaps and trade on its next available bar. The HTML report has a combined equity curve and a Legs table, and the ledger starts with the symbol column. The manifest embeds the spec, quote currencies and per-leg hashes of the parsed bars. Replay uses the same QBT build and verifies every input before writing outputs. Portfolio mode does not support external cash flows.
+The spec sets execution priority through its leg order, independent of the order of the input flags. By default, each leg must have the same timestamp grid; set `"missing_bars": "skip"` to carry its last close through gaps and trade on its next available bar. The HTML report has a combined equity curve and a Legs table, and the ledger starts with the symbol column. Portfolio mode does not support external cash flows.
+
+The manifest embeds the spec, quote currencies and per-leg hashes of the parsed bars. Replay checks the QBT executable and bar hashes and validates the embedded spec. The manifest is trusted configuration, not signed or protected against spec edits.
+
+Portfolio files are staged beside their destinations and published only after simulation and report generation succeed. Each published file is complete, but publishing several paths is not atomic as a group: if a final rename or manifest link fails, earlier files can already have been published. A saved manifest never overwrites an existing file.
 
 ### External cash flows
 

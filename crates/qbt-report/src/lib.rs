@@ -303,7 +303,11 @@ impl ReportData {
                     "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2} {}</td><td>{}</td><td>{}</td></tr>",
                     escape_html(&leg.symbol),
                     escape_html(&leg.strategy),
-                    leg.final_quantity,
+                    if leg.final_quantity != 0.0 && leg.final_quantity.abs() < 1e-8 {
+                        format!("{:.8e}", leg.final_quantity)
+                    } else {
+                        format!("{:.8}", leg.final_quantity)
+                    },
                     leg.final_value,
                     escape_html(unit),
                     leg.executed_orders,

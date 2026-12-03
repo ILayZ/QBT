@@ -157,6 +157,10 @@ fn portfolio_manifest_replays_all_artifacts_and_names_the_modified_leg() -> Resu
     let html = dir.read("portfolio.html")?;
     assert!(html.contains("<h2>Legs</h2>"));
     assert!(html.contains("<td>ETH</td><td>MomentumSMA</td>"));
+    let final_quantity = summary["legs"][0]["final_quantity"].as_f64().unwrap();
+    assert!(html.contains(&format!(
+        "<td>BTC</td><td>DCA</td><td>{final_quantity:.8}</td>"
+    )));
 
     dir.fails(
         &[
@@ -285,6 +289,18 @@ fn one_leg_matches_legacy_ledger_and_equity() -> Result<()> {
 #[test]
 fn validates_inputs_quote_currency_and_path_aliases() -> Result<()> {
     let dir = Fixture::new()?;
+    for malformed in ["btc.csv", "=btc.csv", "BTC="] {
+        dir.fails(
+            &[
+                "portfolio",
+                "--spec",
+                "portfolio.json",
+                "--input",
+                malformed,
+            ],
+            "Expected --input SYMBOL=PATH",
+        )?;
+    }
     dir.fails(
         &[
             "portfolio",
@@ -391,9 +407,133 @@ fn skip_mode_loads_missing_bars_and_preserves_union_clock() -> Result<()> {
         "ETH=eth.csv",
         "--equity",
         "equity.json",
+        "--save-manifest",
+        "skip-manifest.json",
     ])?;
     let equity = dir.json("equity.json")?;
     assert_eq!(equity["timestamps"].as_array().unwrap().len(), 300);
     assert_eq!(equity["equity"].as_array().unwrap().len(), 300);
+
+    dir.write(
+        "eth.csv",
+        &with_gap.replacen(",100,400,1,", ",100,99,1,", 1),
+    )?;
+    dir.fails(
+        &[
+            "portfolio",
+            "--manifest",
+            "skip-manifest.json",
+            "--input",
+            "BTC=btc.csv",
+            "--input",
+            "ETH=eth.csv",
+        ],
+        "low and high must bound open and close",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn portfolio_redirects_single_run_manifest_to_replay() -> Result<()> {
+    let dir = Fixture::new()?;
+    dir.success(&[
+        "run",
+        "--strategy",
+        "DCA",
+        "--input",
+        "btc.csv",
+        "--save-manifest",
+        "single.json",
+    ])?;
+    dir.fails(
+        &[
+            "portfolio",
+            "--manifest",
+            "single.json",
+            "--input",
+            "BTC=btc.csv",
+        ],
+        "Use qbt replay --manifest",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn portfolio_reports_unknown_quote_currency_as_null() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut spec = dir.json("portfolio.json")?;
+    for leg in spec["legs"].as_array_mut().unwrap() {
+        leg.as_object_mut().unwrap().remove("quote_currency");
+    }
+    dir.write("portfolio.json", &spec.to_string())?;
+    dir.run_example()?;
+    assert_eq!(
+        dir.json("summary.json")?.get("quote_currency"),
+        Some(&Value::Null)
+    );
+    Ok(())
+}
+
+#[test]
+fn existing_manifest_is_not_replaced() -> Result<()> {
+    let dir = Fixture::new()?;
+    dir.write("existing.json", "original manifest")?;
+    dir.fails(
+        &[
+            "portfolio",
+            "--spec",
+            "portfolio.json",
+            "--input",
+            "BTC=btc.csv",
+            "--input",
+            "ETH=eth.csv",
+            "--output",
+            "new.html",
+            "--save-manifest",
+            "existing.json",
+        ],
+        "Choose a new manifest path",
+    )?;
+    assert_eq!(dir.read("existing.json")?, "original manifest");
+    assert!(!dir.0.join("new.html").exists());
+    Ok(())
+}
+
+#[test]
+fn failed_output_staging_preserves_existing_artifacts_and_cleans_up() -> Result<()> {
+    let dir = Fixture::new()?;
+    dir.write("orders.csv", "original ledger")?;
+    fs::create_dir(dir.0.join("bad-equity"))?;
+    dir.fails(
+        &[
+            "portfolio",
+            "--spec",
+            "portfolio.json",
+            "--input",
+            "BTC=btc.csv",
+            "--input",
+            "ETH=eth.csv",
+            "--output",
+            "new.html",
+            "--ledger",
+            "orders.csv",
+            "--summary",
+            "new.json",
+            "--equity",
+            "bad-equity",
+        ],
+        "Expected an output file",
+    )?;
+    assert_eq!(dir.read("orders.csv")?, "original ledger");
+    assert!(!dir.0.join("new.html").exists());
+    assert!(!dir.0.join("new.json").exists());
+    for entry in fs::read_dir(&dir.0)? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".qbt-portfolio-")
+        );
+    }
     Ok(())
 }

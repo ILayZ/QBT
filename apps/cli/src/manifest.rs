@@ -38,6 +38,12 @@ enum PortfolioKind {
     Portfolio,
 }
 
+#[derive(Deserialize)]
+struct ManifestDiscriminator {
+    kind: Option<String>,
+    bars_xxh3_128: Option<serde::de::IgnoredAny>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PortfolioManifestLeg {
@@ -89,12 +95,8 @@ impl RunManifest {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct ManifestKind {
-            kind: Option<String>,
-        }
         let manifest = fs::read(path)?;
-        let discriminator: ManifestKind = serde_json::from_slice(&manifest)?;
+        let discriminator: ManifestDiscriminator = serde_json::from_slice(&manifest)?;
         ensure!(
             discriminator.kind.as_deref() != Some("portfolio"),
             "Use qbt portfolio --manifest"
@@ -160,7 +162,13 @@ impl PortfolioManifest {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_reader(File::open(path)?)?)
+        let manifest = fs::read(path)?;
+        let discriminator: ManifestDiscriminator = serde_json::from_slice(&manifest)?;
+        ensure!(
+            discriminator.kind.is_some() || discriminator.bars_xxh3_128.is_none(),
+            "Use qbt replay --manifest"
+        );
+        Ok(serde_json::from_slice(&manifest)?)
     }
 
     pub fn verify(&self, series: &[PriceSeries]) -> Result<()> {
