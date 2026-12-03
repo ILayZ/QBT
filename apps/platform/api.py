@@ -9,12 +9,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-import object_storage as storage
-from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from projects import AccountID, ProjectID, router
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 from pydantic import (
@@ -28,6 +25,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from starlette.concurrency import run_in_threadpool
+
+import object_storage as storage
+from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
+from projects import AccountID, ProjectID, router
 from shared import (
     ARTIFACTS,
     BINARY,
@@ -40,7 +42,6 @@ from shared import (
     option_flags,
     project_quotas,
 )
-from starlette.concurrency import run_in_threadpool
 
 MAX_BYTES = MAX_DATASET_BYTES
 DATASET_FORMATS = {

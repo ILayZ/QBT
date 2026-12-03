@@ -3,10 +3,14 @@
 import unittest
 from uuid import uuid4
 
-from manage_retention import retain
+import pytest
 from psycopg.types.json import Jsonb
+
+from manage_retention import retain
 from shared import connect, initialize
 from worker import WORKER_ID, reconcile
+
+pytestmark = pytest.mark.db
 
 OLDER_THAN_DAYS = 30
 

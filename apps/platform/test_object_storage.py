@@ -15,17 +15,19 @@ from urllib.request import urlopen
 from uuid import uuid4
 
 import boto3
-import object_storage as storage
 import psycopg
+import pytest
 from botocore.auth import get_current_datetime
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from fastapi.testclient import TestClient
-from manage_objects import collect, migrate
-from projects import token_digest
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import RaiseException
 from psycopg.types.json import Jsonb
+
+import object_storage as storage
+from manage_objects import collect, migrate
+from projects import token_digest
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
 from worker import Settings, claim, finish, process
 
@@ -71,8 +73,10 @@ class MemoryStore:
         self.timestamps.pop(key)
 
 
+@pytest.mark.db
 class StorageDatabaseTest(unittest.TestCase):
     def setUp(self):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
         from api import BUILD, app
 
         self.api_build, self.app = BUILD, app
@@ -391,6 +395,7 @@ class S3AdapterTest(unittest.TestCase):
                 store.read(ref)
             provider.assert_no_pending_responses()
 
+    @pytest.mark.s3
     @unittest.skipUnless(os.getenv("QBT_TEST_OBJECT_ENDPOINT"), "requires an S3 test endpoint")
     def test_private_provider_preserves_immutable_objects_and_expires_links(self):
         endpoint = os.environ["QBT_TEST_OBJECT_ENDPOINT"]

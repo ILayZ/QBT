@@ -3,6 +3,7 @@ import json
 from uuid import UUID
 
 import httpx
+
 from qbt_client import Client, QBTError, RunFailed, Timeout, UnsupportedServer
 
 

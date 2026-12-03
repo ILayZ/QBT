@@ -17,9 +17,13 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
 from shared import connect, initialize, project_quotas
+
+pytestmark = pytest.mark.db
 
 PLATFORM = Path(__file__).resolve().parent
 LOCAL_PROJECT_ID = "00000000-0000-0000-0000-000000000001"

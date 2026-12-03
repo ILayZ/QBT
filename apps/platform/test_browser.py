@@ -6,8 +6,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from playwright.sync_api import expect, sync_playwright
+
 from shared import LOCAL_PROJECT_ID, connect
+
+pytestmark = [pytest.mark.db, pytest.mark.browser]
 
 
 def verify_strategy_fields(page):
@@ -212,7 +216,6 @@ def verify_rule_workflow(page):
     page.goto(base + "/?run=" + original["id"])
     repeated = run("Repeat exactly")
     assert repeated["resolved_spec"] == original["resolved_spec"]
-
 
 
 def run(playwright):

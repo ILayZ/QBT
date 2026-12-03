@@ -15,6 +15,8 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+import pytest
+
 from market_data import (
     HOUR_MS,
     MAX_PAGES,
@@ -194,6 +196,7 @@ def isolated_database():
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
+
     from shared import initialize
 
     dsn = os.environ["DATABASE_URL"]
@@ -346,6 +349,7 @@ def test_market_data_adapter_and_cli():
     verify_cli_validation()
 
 
+@pytest.mark.db
 def test_market_data_storage():
     verify_storage(verify_adapter())
 

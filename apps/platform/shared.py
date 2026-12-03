@@ -5,8 +5,9 @@ from pathlib import Path
 from uuid import UUID
 
 import psycopg
-from migrations import apply_migrations
 from psycopg.rows import dict_row
+
+from migrations import apply_migrations
 
 BINARY = Path(os.environ.get("QBT_BINARY", "target/release/qbt")).resolve()
 LOCAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")

@@ -8,9 +8,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
+
 from shared import connect, initialize
+
+pytestmark = pytest.mark.db
 
 FIXTURE = Path(__file__).with_name("fixtures") / "hourly.csv"
 WRITE_HEADERS = {"X-QBT-Request": "1"}
@@ -18,6 +22,7 @@ WRITE_HEADERS = {"X-QBT-Request": "1"}
 
 class CliConcurrencyTest(unittest.TestCase):
     def setUp(self):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
         import api
 
         self.api = api

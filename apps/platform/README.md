@@ -269,9 +269,13 @@ bash scripts/e2e_verify.sh
 DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt python -m pytest apps/platform -m 'not compose and not s3'
 ```
 
-Select dependencies with the `db`, `browser`, `s3` and `compose` markers. For
+Select dependencies with the `db`, `browser`, `s3` and `compose` markers. Test
+modules declare them with `pytestmark` or a decorator; only `test_compose.py` is
+marked in `conftest.py` because it also runs on hosts without pytest. For
 example, `-m 'not db and not browser and not s3 and not compose'` selects cases
 that need no external test service. Browser tests use Chromium. The S3 and
 Compose scenarios need independently running services; CI configures those
 separately. Pytest starts a local API and worker for live tests unless
-`QBT_TEST_REUSE_SERVICES=1` is set. The test scripts can still run directly.
+`QBT_TEST_REUSE_SERVICES=1` is set. With `QBT_TEST_FORBID_SKIPS=1`, any skipped
+test fails the run. Behind an HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` so
+the readiness checks reach the local API. The test scripts can still run directly.

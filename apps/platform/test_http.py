@@ -16,8 +16,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+import pytest
+
 from shared import LOCAL_PROJECT_ID, connect
 
+pytestmark = pytest.mark.db
 FIXTURES = Path(__file__).with_name("fixtures")
 PARQUET = "application/vnd.apache.parquet"
 
@@ -128,8 +131,9 @@ def verify_idempotency():
 
 
 def verify_frozen_defaults(dataset):
-    from api import BUILD, Options, Submission, app, submit
     from pydantic import create_model
+
+    from api import BUILD, Options, Submission, app, submit
     from shared import project_quotas
 
     app.state.build = BUILD
@@ -503,7 +507,6 @@ def main():
     verify_strategy_params(sample["id"])
     verify_frozen_defaults(sample["id"])
     verify_windows(sample["id"])
-
 
 
 def test_platform_http(platform_services):

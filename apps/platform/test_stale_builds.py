@@ -3,9 +3,13 @@
 import unittest
 from uuid import uuid4
 
+import pytest
 from psycopg.types.json import Jsonb
+
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from worker import WORKER_ID, reconcile
+
+pytestmark = pytest.mark.db
 
 LEASE = 20
 OLD = 3 * LEASE + 60

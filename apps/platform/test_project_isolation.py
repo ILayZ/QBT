@@ -20,11 +20,15 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Jsonb
+
 from shared import ARTIFACTS, BINARY, LOCAL_PROJECT_ID, connect
+
+pytestmark = [pytest.mark.db, pytest.mark.browser]
 
 PLATFORM = Path(__file__).resolve().parent
 WINDOWS = {"train_months": 1, "test_months": 2, "step_months": 1}
@@ -44,6 +48,7 @@ def isolated_database():
 
 
 def seed_legacy():
+    # api runs the CLI on import; deferring it keeps collection free of a built binary.
     from api import BUILD, Options, app, freeze_run
     from datasets import inspect_dataset
 

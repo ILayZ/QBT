@@ -9,10 +9,13 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from playwright.sync_api import expect, sync_playwright
 from psycopg.types.json import Jsonb
+
 from shared import LOCAL_PROJECT_ID, connect
 
+pytestmark = [pytest.mark.db, pytest.mark.browser]
 BASE = "http://127.0.0.1:8765"
 
 
@@ -31,7 +34,6 @@ def wait_until(predicate):
             return
         time.sleep(0.1)
     raise AssertionError("Timed out waiting for worker")
-
 
 
 def run(tmp, playwright):

@@ -30,7 +30,7 @@ jobs:
           python-version: '3.12'
       - name: Check Python
         run: |
-          python -m pip install 'ruff>=0.6,<1'
+          python -m pip install "$(grep '^ruff==' apps/platform/requirements-dev.txt)"
           ruff check apps sdk scripts
 
   supply-chain:
@@ -162,7 +162,7 @@ jobs:
           python apps/platform/worker.py &
           worker_pid=$!
           trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true' EXIT
-          QBT_TEST_REUSE_SERVICES=1 python -m pytest apps/platform -m "not compose and not s3"
+          QBT_TEST_REUSE_SERVICES=1 QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m "not compose and not s3"
           python -m pip install -e sdk/python
           python sdk/python/tests/test_client.py
           python sdk/python/tests/test_live.py
@@ -194,7 +194,7 @@ jobs:
           curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
             "$QBT_TEST_OBJECT_ENDPOINT/health" || { cat "$storage_dir/rustfs.log"; exit 1; }
           python -c 'import boto3, os; boto3.client("s3", endpoint_url=os.environ["QBT_TEST_OBJECT_ENDPOINT"]).create_bucket(Bucket=os.environ["QBT_TEST_OBJECT_BUCKET"])'
-          python -m pytest apps/platform -m s3
+          QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m s3
 
       - name: Save sample comparison report and order journal
         uses: actions/upload-artifact@v4

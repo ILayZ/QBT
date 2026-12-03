@@ -1,4 +1,4 @@
-"""Platform dependency markers and lifecycle of the live API/worker stack."""
+"""Platform test hooks and lifecycle of the live API/worker stack."""
 
 import os
 import subprocess
@@ -9,28 +9,19 @@ from urllib.request import urlopen
 
 import pytest
 
-DB_MODULES = {
-    "test_browser.py", "test_cancel.py", "test_cli_concurrency.py", "test_http.py",
-    "test_migrations.py", "test_project_isolation.py", "test_quotas.py",
-    "test_retention.py", "test_stale_builds.py",
-}
-BROWSER_MODULES = {"test_browser.py", "test_cancel.py", "test_project_isolation.py"}
-
 
 def pytest_collection_modifyitems(items):
     for item in items:
-        module = item.path.name
-        cls = getattr(item, "cls", None)
-        if (module in DB_MODULES
-                or item.name == "test_market_data_storage"
-                or cls and cls.__name__ in {"StorageDatabaseTest", "WorkerRecoveryTest"}):
-            item.add_marker(pytest.mark.db)
-        if module in BROWSER_MODULES:
-            item.add_marker(pytest.mark.browser)
-        if item.name == "test_private_provider_preserves_immutable_objects_and_expires_links":
-            item.add_marker(pytest.mark.s3)
-        if module == "test_compose.py":
+        # test_compose.py also runs on the bare CI host, where pytest is not installed.
+        if item.path.name == "test_compose.py":
             item.add_marker(pytest.mark.compose)
+
+
+def pytest_sessionfinish(session):
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if os.environ.get("QBT_TEST_FORBID_SKIPS") == "1" and reporter and reporter.stats.get("skipped"):
+        reporter.write_line("QBT_TEST_FORBID_SKIPS=1: skipped tests fail this run", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def wait_until_ready(processes=(), api_log=None):

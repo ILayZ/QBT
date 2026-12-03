@@ -12,9 +12,10 @@ from pathlib import Path
 from threading import Timer
 from uuid import uuid4
 
-import object_storage as storage
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
+
+import object_storage as storage
 from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
 
 MAX_ATTEMPTS = 3

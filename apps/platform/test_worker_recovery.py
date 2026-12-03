@@ -14,9 +14,11 @@ from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from fastapi import HTTPException, Request
 from psycopg.errors import IntegrityError
 from psycopg.types.json import Jsonb
+
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
 from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
 from worker import main as worker_main
@@ -79,9 +81,11 @@ def waiting_on_lock(application_name, count):
     return waiting == count
 
 
+@pytest.mark.db
 class WorkerRecoveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
         from api import app
 
         initialize()

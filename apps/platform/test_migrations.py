@@ -8,10 +8,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
-from migrations import MIGRATIONS
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+from migrations import MIGRATIONS
 from shared import LOCAL_PROJECT_ID, connect, initialize
+
+pytestmark = pytest.mark.db
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 

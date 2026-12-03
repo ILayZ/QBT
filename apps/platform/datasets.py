@@ -8,8 +8,9 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
-import object_storage as storage
 from psycopg.types.json import Jsonb
+
+import object_storage as storage
 from shared import BINARY, connect
 
 OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
