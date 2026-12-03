@@ -126,6 +126,22 @@ def test_shared(tmp_path):
     assert len(requests) == 7
 
 
+def test_local_writes_send_write_header():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(202, json={"id": "run", "state": "queued", "resolved_spec": None})
+
+    with Client(transport=httpx.MockTransport(respond), retries=0) as client:
+        client.submit_run("dataset")
+        client.cancel("run")
+        client.repeat("run")
+        client.get_run("run")
+    assert ["X-QBT-Request" in request.headers for request in requests] == [True, True, True, False]
+    assert all("Authorization" not in request.headers for request in requests)
+
+
 def test_upload_dataset_validation(tmp_path):
     requests = []
 
@@ -227,6 +243,7 @@ if __name__ == "__main__":
     test_versions()
     test_fastapi_422_detail()
     test_retry_after()
+    test_local_writes_send_write_header()
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
         test_shared(tmp)
