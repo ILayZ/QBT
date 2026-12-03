@@ -1,6 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+};
+use arrow_cast::cast;
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
-use polars::prelude::*;
+use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -245,147 +253,270 @@ impl PriceSeries {
             .collect()
     }
 
-    pub fn to_dataframe(&self) -> Result<DataFrame> {
-        let timestamps: Vec<i64> = self
-            .bars
-            .iter()
-            .map(|b| b.timestamp.timestamp_millis())
-            .collect();
-        let opens: Vec<f64> = self.bars.iter().map(|b| b.open).collect();
-        let highs: Vec<f64> = self.bars.iter().map(|b| b.high).collect();
-        let lows: Vec<f64> = self.bars.iter().map(|b| b.low).collect();
-        let closes: Vec<f64> = self.bars.iter().map(|b| b.close).collect();
-        let volumes: Vec<f64> = self.bars.iter().map(|b| b.volume).collect();
-
-        Ok(DataFrame::new(vec![
-            Series::new("timestamp", timestamps)
-                .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))?,
-            Series::new("open", opens),
-            Series::new("high", highs),
-            Series::new("low", lows),
-            Series::new("close", closes),
-            Series::new("volume", volumes),
-        ])?)
+    pub fn to_dataframe(&self) -> Result<RecordBatch> {
+        let field = |name| Field::new(name, DataType::Float64, false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            field("open"),
+            field("high"),
+            field("low"),
+            field("close"),
+            field("volume"),
+        ]));
+        let timestamps = TimestampMillisecondArray::from_iter_values(
+            self.bars.iter().map(|bar| bar.timestamp.timestamp_millis()),
+        );
+        let values = |select: fn(&Bar) -> f64| -> ArrayRef {
+            Arc::new(Float64Array::from_iter_values(self.bars.iter().map(select)))
+        };
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(timestamps),
+                values(|bar| bar.open),
+                values(|bar| bar.high),
+                values(|bar| bar.low),
+                values(|bar| bar.close),
+                values(|bar| bar.volume),
+            ],
+        )?)
     }
 
-    pub fn from_dataframe(df: DataFrame, symbol: String) -> Result<Self> {
-        let timestamp_col = df.column("timestamp").context("Missing timestamp column")?;
-        let open_col = numeric_column(&df, "open")?;
-        let high_col = numeric_column(&df, "high")?;
-        let low_col = numeric_column(&df, "low")?;
-        let close_col = numeric_column(&df, "close")?;
-        let volume_col = numeric_column(&df, "volume")?;
-
-        let mut bars = Vec::with_capacity(df.height());
-        for i in 0..df.height() {
-            let get = |column: &Float64Chunked| {
-                column
-                    .get(i)
-                    .with_context(|| format!("Bar {}: missing {}", i + 1, column.name()))
-            };
-            bars.push(Bar {
-                timestamp: read_timestamp(timestamp_col, i)
-                    .with_context(|| format!("Bar {}: invalid timestamp", i + 1))?,
-                open: get(&open_col)?,
-                high: get(&high_col)?,
-                low: get(&low_col)?,
-                close: get(&close_col)?,
-                volume: get(&volume_col)?,
-            });
-        }
-
+    pub fn from_dataframe(batch: RecordBatch, symbol: String) -> Result<Self> {
+        let mut bars = Vec::with_capacity(batch.num_rows());
+        append_batch(&batch, &mut bars)?;
         Ok(Self { symbol, bars })
     }
 
-    /// Load from CSV file
+    /// Load from CSV file.
     pub fn from_csv(path: &Path, symbol: String) -> Result<Self> {
-        // Preserve timestamp precision and identify the offending bar on parse errors.
-        let timestamp = Schema::from_iter([Field::new("timestamp", DataType::String)]);
-        let df = CsvReadOptions::default()
-            .with_schema_overwrite(Some(Arc::new(timestamp)))
-            .try_into_reader_with_file_path(Some(path.to_path_buf()))?
-            .finish()?;
-        Self::from_dataframe(df, symbol)
+        let mut csv = csv::Reader::from_path(path)?;
+        let headers = csv.headers()?;
+        let column = |name| {
+            headers
+                .iter()
+                .position(|header| header == name)
+                .with_context(|| format!("Missing {name} column"))
+        };
+        let timestamp_col = column("timestamp")?;
+        let [open_col, high_col, low_col, close_col, volume_col] = [
+            column("open")?,
+            column("high")?,
+            column("low")?,
+            column("close")?,
+            column("volume")?,
+        ];
+        let mut bars = Vec::new();
+        let mut row = csv::StringRecord::new();
+        while csv.read_record(&mut row)? {
+            let position = bars.len() + 1;
+            let number = |column, name| {
+                let text = row
+                    .get(column)
+                    .filter(|text| !text.is_empty())
+                    .with_context(|| format!("Bar {position}: missing {name}"))?;
+                numeric_string(text, position, name)
+            };
+            let timestamp = row
+                .get(timestamp_col)
+                .filter(|text| !text.is_empty())
+                .context("missing value")
+                .and_then(parse_timestamp_text)
+                .with_context(|| format!("Bar {position}: invalid timestamp"))?;
+            bars.push(Bar {
+                timestamp,
+                open: number(open_col, "open")?,
+                high: number(high_col, "high")?,
+                low: number(low_col, "low")?,
+                close: number(close_col, "close")?,
+                volume: number(volume_col, "volume")?,
+            });
+        }
+        Ok(Self { symbol, bars })
     }
 
-    /// Load from Parquet file
+    /// Load from Parquet file.
     pub fn from_parquet(path: &Path, symbol: String) -> Result<Self> {
-        let df = ParquetReader::new(std::fs::File::open(path)?).finish()?;
-        Self::from_dataframe(df, symbol)
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path)?)?;
+        for name in ["timestamp", "open", "high", "low", "close", "volume"] {
+            reader
+                .schema()
+                .field_with_name(name)
+                .with_context(|| format!("Missing {name} column"))?;
+        }
+        let count = usize::try_from(reader.metadata().file_metadata().num_rows())?;
+        let mut bars = Vec::new();
+        for batch in reader.build()? {
+            append_batch(&batch?, &mut bars)?;
+        }
+        ensure!(bars.len() == count, "Parquet row count does not match");
+        Ok(Self { symbol, bars })
     }
 
-    /// Save to Parquet
+    /// Save to Parquet, preserving the original millisecond timestamp schema.
     pub fn to_parquet(&self, path: &Path) -> Result<()> {
-        let mut df = self.to_dataframe()?;
-        let mut file = std::fs::File::create(path)?;
-        ParquetWriter::new(&mut file).finish(&mut df)?;
+        let batch = self.to_dataframe()?;
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path)?,
+            batch.schema(),
+            Some(properties),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
         Ok(())
     }
 }
 
-fn numeric_column(df: &DataFrame, name: &str) -> Result<Float64Chunked> {
-    let column = df
-        .column(name)
-        .with_context(|| format!("Missing {name} column"))?;
-    if let Ok(strings) = column.str() {
-        let parsed = strings
-            .into_iter()
-            .enumerate()
-            .map(|(i, value)| {
-                value
-                    .map(|value| {
-                        value
-                            .trim()
-                            .parse::<f64>()
-                            .with_context(|| format!("Bar {}: {name} must be numeric", i + 1))
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(Float64Chunked::from_iter_options(name, parsed.into_iter()));
+fn append_batch(batch: &RecordBatch, bars: &mut Vec<Bar>) -> Result<()> {
+    let get = |name: &str| {
+        batch
+            .column_by_name(name)
+            .with_context(|| format!("Missing {name} column"))
+    };
+    let raw = get("timestamp")?;
+    let timestamp = if let DataType::Dictionary(_, values) = raw.data_type() {
+        cast(raw, values)?
+    } else {
+        Arc::clone(raw)
+    };
+    let timestamp = &timestamp;
+    let timestamp_text = match timestamp.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            Some(cast(timestamp, &DataType::Utf8)?)
+        }
+        _ => None,
+    };
+    let timestamp = timestamp_text.as_ref().unwrap_or(timestamp);
+    let offset = bars.len();
+    let names = ["open", "high", "low", "close", "volume"];
+    let columns = names
+        .iter()
+        .map(|&name| numeric_column(get(name)?, name, offset))
+        .collect::<Result<Vec<_>>>()?;
+    let numbers = columns
+        .iter()
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .context("expected float array")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    bars.reserve(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        let position = offset + i + 1;
+        let number = |column: usize| -> Result<f64> {
+            let array = numbers[column];
+            ensure!(
+                !array.is_null(i),
+                "Bar {position}: missing {}",
+                names[column]
+            );
+            Ok(array.value(i))
+        };
+        bars.push(Bar {
+            timestamp: read_timestamp(timestamp.as_ref(), i)
+                .with_context(|| format!("Bar {position}: invalid timestamp"))?,
+            open: number(0)?,
+            high: number(1)?,
+            low: number(2)?,
+            close: number(3)?,
+            volume: number(4)?,
+        });
     }
-    ensure!(
-        column.dtype().is_numeric() || column.dtype().is_decimal(),
-        "{name} must be numeric"
-    );
-    Ok(column.cast(&DataType::Float64)?.f64()?.clone())
+    Ok(())
 }
 
-fn read_timestamp(column: &Series, index: usize) -> Result<DateTime<Utc>> {
-    match column.dtype() {
-        DataType::Datetime(unit, _) => {
-            let value = column.datetime()?.get(index).context("missing value")?;
-            match unit {
-                TimeUnit::Milliseconds => DateTime::from_timestamp_millis(value),
-                TimeUnit::Microseconds => DateTime::from_timestamp_micros(value),
-                TimeUnit::Nanoseconds => Some(DateTime::from_timestamp_nanos(value)),
-            }
-            .context("timestamp is out of range")
+fn numeric_string(value: &str, position: usize, name: &str) -> Result<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .with_context(|| format!("Bar {position}: {name} must be numeric"))
+}
+
+fn numeric_column(column: &ArrayRef, name: &str, offset: usize) -> Result<ArrayRef> {
+    match column.data_type() {
+        DataType::Dictionary(_, values) => numeric_column(&cast(column, values)?, name, offset),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let data = cast(column, &DataType::Utf8)?;
+            let strings = data
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("expected string array")?;
+            let values = strings
+                .iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    value
+                        .map(|s| numeric_string(s, offset + i + 1, name))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(Float64Array::from(values)))
         }
-        DataType::String => {
-            let value = column.str()?.get(index).context("missing value")?.trim();
-            if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
-                return Ok(timestamp.with_timezone(&Utc));
+        dtype if dtype.is_numeric() => Ok(cast(column, &DataType::Float64)?),
+        _ => bail!("{name} must be numeric"),
+    }
+}
+
+fn read_timestamp(column: &dyn Array, index: usize) -> Result<DateTime<Utc>> {
+    ensure!(!column.is_null(index), "missing value");
+    macro_rules! typed {
+        ($type:ty) => {{
+            column
+                .as_any()
+                .downcast_ref::<$type>()
+                .context("unexpected timestamp array")?
+                .value(index)
+        }};
+    }
+    match column.data_type() {
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => DateTime::from_timestamp(typed!(TimestampSecondArray), 0),
+            TimeUnit::Millisecond => {
+                DateTime::from_timestamp_millis(typed!(TimestampMillisecondArray))
             }
-            // Older CSVs can omit the UTC offset or use a space separator.
-            let value = value.replace(' ', "T");
-            for format in [
-                "%Y-%m-%dT%H:%M:%S%.f",
-                "%Y-%m-%dT%H:%M",
-                "%Y-%m-%dT%H%M%S%.f",
-                "%Y-%m-%dT%H%M",
-            ] {
-                if let Ok(timestamp) = DateTime::parse_from_str(&value, &format!("{format}%#z")) {
-                    return Ok(timestamp.with_timezone(&Utc));
-                }
-                if let Ok(timestamp) = NaiveDateTime::parse_from_str(&value, format) {
-                    return Ok(timestamp.and_utc());
-                }
+            TimeUnit::Microsecond => {
+                DateTime::from_timestamp_micros(typed!(TimestampMicrosecondArray))
             }
-            bail!("expected an ISO 8601 datetime, found {value:?}")
+            TimeUnit::Nanosecond => Some(DateTime::from_timestamp_nanos(typed!(
+                TimestampNanosecondArray
+            ))),
         }
+        .context("timestamp is out of range"),
+        DataType::Utf8 => parse_timestamp_text(typed!(StringArray)),
         _ => bail!("expected a datetime column or ISO 8601 datetime strings"),
     }
+}
+
+fn parse_timestamp_text(value: &str) -> Result<DateTime<Utc>> {
+    let value = value.trim();
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Ok(timestamp.with_timezone(&Utc));
+    }
+    // Older CSVs can omit the UTC offset or use a space separator.
+    let value = value.replace(' ', "T");
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H%M%S%.f",
+        "%Y-%m-%dT%H%M",
+    ] {
+        if let Ok(timestamp) = DateTime::parse_from_str(&value, &format!("{format}%#z")) {
+            return Ok(timestamp.with_timezone(&Utc));
+        }
+        if let Ok(timestamp) = NaiveDateTime::parse_from_str(&value, format) {
+            return Ok(timestamp.and_utc());
+        }
+    }
+    bail!("expected an ISO 8601 datetime, found {value:?}")
 }
 
 /// Multi-symbol data container
