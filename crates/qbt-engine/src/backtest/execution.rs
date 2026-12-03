@@ -1,7 +1,7 @@
 use super::{BuyBudget, OrderEvent, Portfolio, Trade};
 use crate::data::Bar;
 use crate::strategy::{PositionPolicy, Signal};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,7 @@ impl ExecutionPolicy {
                 participation,
                 remainder,
                 pending: None,
+                opening: None,
             }),
         }
     }
@@ -91,7 +92,40 @@ pub(crate) struct OpenOutcome {
     pub below_minimum_buys: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Carried,
+    Fresh,
+    Done,
+}
+
+struct Opening {
+    capacity: f64,
+    outcome: OpenOutcome,
+    stage: Stage,
+}
+
 pub(crate) trait ExecutionModel {
+    /// Start an open and execute only the orders before its first buy.
+    fn open_sells(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Execute the rest of the open started by `open_sells`.
+    fn finish_open(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<OpenOutcome>;
+
     /// Called once per tradable open, including Hold signals.
     fn on_open(
         &mut self,
@@ -100,7 +134,10 @@ pub(crate) trait ExecutionModel {
         portfolio: &mut Portfolio,
         trades: &mut Vec<Trade>,
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
-    ) -> Result<OpenOutcome>;
+    ) -> Result<OpenOutcome> {
+        self.open_sells(signal, ctx, portfolio, trades, record)?;
+        self.finish_open(signal, ctx, portfolio, trades, record)
+    }
 
     /// Remaining DipDCA reserve, zero when no allocation is configured.
     fn reserve(&self) -> f64;
@@ -113,6 +150,7 @@ struct NextOpenExecution {
     reserve: f64,
     allocation: Option<f64>,
     day: chrono::NaiveDate,
+    opening: Option<Opening>,
 }
 
 struct BuyQuote {
@@ -152,6 +190,7 @@ impl NextOpenExecution {
             reserve: allocation.unwrap_or_default().min(initial_cash),
             allocation,
             day: first_day,
+            opening: None,
         }
     }
 
@@ -345,6 +384,31 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
         }
     }
 
+    fn resume(
+        ctx: &'a OpenContext<'b>,
+        portfolio: &'a mut Portfolio,
+        trades: &'a mut Vec<Trade>,
+        record: &'a mut dyn FnMut(OrderEvent) -> Result<()>,
+        opening: Option<Opening>,
+    ) -> Result<(Self, Stage)> {
+        let Opening {
+            capacity,
+            outcome,
+            stage,
+        } = opening.context("finish_open requires open_sells first")?;
+        let mut open = Self::new(ctx, portfolio, trades, record, capacity);
+        open.outcome = outcome;
+        Ok((open, stage))
+    }
+
+    fn suspend(self, stage: Stage) -> Opening {
+        Opening {
+            capacity: self.capacity,
+            outcome: self.outcome,
+            stage,
+        }
+    }
+
     fn event(
         &mut self,
         order: Order,
@@ -484,8 +548,37 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
     }
 }
 
+impl NextOpenExecution {
+    fn fresh(&mut self, signal: Signal, open: &mut TradingOpen<'_, '_>) -> Result<()> {
+        if let Some(order) = self.fresh_order(signal, open.ctx, open.portfolio) {
+            open.execute(self, order)?;
+        }
+        Ok(())
+    }
+}
+
 impl ExecutionModel for NextOpenExecution {
-    fn on_open(
+    fn open_sells(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+        let mut open = TradingOpen::new(ctx, portfolio, trades, record, f64::INFINITY);
+        let stage = if matches!(signal, Signal::Sell { .. }) {
+            self.fresh(signal, &mut open)?;
+            Stage::Done
+        } else {
+            Stage::Fresh
+        };
+        self.opening = Some(open.suspend(stage));
+        Ok(())
+    }
+
+    fn finish_open(
         &mut self,
         signal: Signal,
         ctx: &OpenContext<'_>,
@@ -493,10 +586,10 @@ impl ExecutionModel for NextOpenExecution {
         trades: &mut Vec<Trade>,
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<OpenOutcome> {
-        self.begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
-        let mut open = TradingOpen::new(ctx, portfolio, trades, record, f64::INFINITY);
-        if let Some(order) = self.fresh_order(signal, ctx, open.portfolio) {
-            open.execute(self, order)?;
+        let (mut open, stage) =
+            TradingOpen::resume(ctx, portfolio, trades, record, self.opening.take())?;
+        if stage == Stage::Fresh {
+            self.fresh(signal, &mut open)?;
         }
         Ok(open.outcome)
     }
@@ -517,55 +610,53 @@ struct VolumeCappedExecution {
     participation: f64,
     remainder: Remainder,
     pending: Option<Pending>,
+    opening: Option<Opening>,
 }
 
-impl ExecutionModel for VolumeCappedExecution {
-    fn on_open(
+impl VolumeCappedExecution {
+    /// Execute the carried order and report whether the fresh signal still runs.
+    fn carried(
         &mut self,
         signal: Signal,
         ctx: &OpenContext<'_>,
-        portfolio: &mut Portfolio,
-        trades: &mut Vec<Trade>,
-        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
-    ) -> Result<OpenOutcome> {
-        self.next_open
-            .begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
-        let mut open = TradingOpen::new(
-            ctx,
-            portfolio,
-            trades,
-            record,
-            self.participation * ctx.signal_bar.volume,
+        open: &mut TradingOpen<'_, '_>,
+    ) -> Result<Stage> {
+        let Some(mut pending) = self.pending.take() else {
+            return Ok(Stage::Fresh);
+        };
+        open.signal_time = pending.signal_time;
+        let same_side = matches!(
+            (pending.order, signal),
+            (Order::Buy(_), Signal::Buy { .. } | Signal::BuyReserve)
+                | (Order::SellQuantity(_), Signal::Sell { .. })
         );
-        if let Some(mut pending) = self.pending.take() {
-            open.signal_time = pending.signal_time;
-            let same_side = matches!(
-                (pending.order, signal),
-                (Order::Buy(_), Signal::Buy { .. } | Signal::BuyReserve)
-                    | (Order::SellQuantity(_), Signal::Sell { .. })
-            );
-            let remaining = match open.execute(&mut self.next_open, pending.order)? {
-                Attempt::Complete => None,
-                Attempt::Remaining(order) => Some(order),
-                Attempt::Rejected => Some(pending.order),
-            };
-            if let Some(remaining) = remaining {
-                pending.attempts_left -= 1;
-                let price = remaining.price(&self.next_open, ctx.exec_bar.open);
-                if pending.attempts_left == 0 {
-                    open.event(remaining, "expired", price, 0.0, 0.0)?;
-                } else if signal.is_action() && !same_side {
-                    open.event(remaining, "cancelled", price, 0.0, 0.0)?;
-                } else {
-                    pending.order = remaining;
-                    self.pending = Some(pending);
-                }
-            }
-            if same_side {
-                return Ok(open.outcome);
+        let remaining = match open.execute(&mut self.next_open, pending.order)? {
+            Attempt::Complete => None,
+            Attempt::Remaining(order) => Some(order),
+            Attempt::Rejected => Some(pending.order),
+        };
+        if let Some(remaining) = remaining {
+            pending.attempts_left -= 1;
+            let price = remaining.price(&self.next_open, ctx.exec_bar.open);
+            if pending.attempts_left == 0 {
+                open.event(remaining, "expired", price, 0.0, 0.0)?;
+            } else if signal.is_action() && !same_side {
+                open.event(remaining, "cancelled", price, 0.0, 0.0)?;
+            } else {
+                pending.order = remaining;
+                self.pending = Some(pending);
             }
         }
         open.signal_time = ctx.signal_bar.timestamp;
+        Ok(if same_side { Stage::Done } else { Stage::Fresh })
+    }
+
+    fn fresh(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        open: &mut TradingOpen<'_, '_>,
+    ) -> Result<()> {
         if let Some(order) = self.next_open.fresh_order(signal, ctx, open.portfolio)
             && let Attempt::Remaining(remaining) = open.execute(&mut self.next_open, order)?
         {
@@ -585,6 +676,64 @@ impl ExecutionModel for VolumeCappedExecution {
                     })
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionModel for VolumeCappedExecution {
+    fn open_sells(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.next_open
+            .begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+        let mut open = TradingOpen::new(
+            ctx,
+            portfolio,
+            trades,
+            record,
+            self.participation * ctx.signal_bar.volume,
+        );
+        let carried_buy = matches!(
+            self.pending,
+            Some(Pending {
+                order: Order::Buy(_),
+                ..
+            })
+        );
+        let mut stage = if carried_buy {
+            Stage::Carried
+        } else {
+            self.carried(signal, ctx, &mut open)?
+        };
+        if stage == Stage::Fresh && matches!(signal, Signal::Sell { .. }) {
+            self.fresh(signal, ctx, &mut open)?;
+            stage = Stage::Done;
+        }
+        self.opening = Some(open.suspend(stage));
+        Ok(())
+    }
+
+    fn finish_open(
+        &mut self,
+        signal: Signal,
+        ctx: &OpenContext<'_>,
+        portfolio: &mut Portfolio,
+        trades: &mut Vec<Trade>,
+        record: &mut dyn FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<OpenOutcome> {
+        let (mut open, mut stage) =
+            TradingOpen::resume(ctx, portfolio, trades, record, self.opening.take())?;
+        if stage == Stage::Carried {
+            stage = self.carried(signal, ctx, &mut open)?;
+        }
+        if stage == Stage::Fresh {
+            self.fresh(signal, ctx, &mut open)?;
         }
         Ok(open.outcome)
     }

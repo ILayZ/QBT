@@ -165,11 +165,11 @@ pub fn run_portfolio(
     for (step, &time) in clock.iter().enumerate() {
         let present: Vec<bool> = states.iter().map(|state| state.has_bar_at(time)).collect();
 
-        // Sells run first so their proceeds fund buys at the same open.
-        for sells in [true, false] {
+        // Every leg's leading sells run first so their proceeds fund buys at the same open.
+        for finish in [false, true] {
             for (state, &here) in states.iter_mut().zip(&present) {
-                if here && state.is_sell_pending() == sells {
-                    state.execute_open(&mut cash, &spec.budget, &mut record)?;
+                if here {
+                    state.open(finish, &mut cash, &spec.budget, &mut record)?;
                 }
             }
         }
@@ -334,18 +334,15 @@ impl<'a> LegState<'a> {
             .is_some_and(|bar| bar.timestamp == time)
     }
 
-    fn is_sell_pending(&self) -> bool {
-        matches!(self.pending, Some(Signal::Sell { .. }))
-    }
-
-    /// Execute the signal from this leg's previous bar at its current bar's open.
-    fn execute_open(
+    /// Run one phase of this leg's open: its leading sells, or the rest when `finish` is set.
+    fn open(
         &mut self,
+        finish: bool,
         cash: &mut f64,
         budget: &BuyBudget,
         record: &mut dyn FnMut(&str, &str, OrderEvent) -> Result<()>,
     ) -> Result<()> {
-        let Some(signal) = self.pending.take() else {
+        let Some(signal) = self.pending else {
             return Ok(());
         };
         let series = self.series;
@@ -361,15 +358,29 @@ impl<'a> LegState<'a> {
         let name = strategy.name();
         let mut executed = 0;
         self.portfolio.cash = *cash;
-        let outcome = self.model.on_open(
+        let mut sink = |event: OrderEvent| {
+            executed += usize::from(matches!(event.status, "filled" | "partial"));
+            record(symbol, name, event)
+        };
+        if !finish {
+            self.model.open_sells(
+                signal,
+                &ctx,
+                &mut self.portfolio,
+                &mut self.trades,
+                &mut sink,
+            )?;
+            *cash = self.portfolio.cash;
+            self.executed_orders += executed;
+            return Ok(());
+        }
+        self.pending = None;
+        let outcome = self.model.finish_open(
             signal,
             &ctx,
             &mut self.portfolio,
             &mut self.trades,
-            &mut |event: OrderEvent| {
-                executed += usize::from(matches!(event.status, "filled" | "partial"));
-                record(symbol, name, event)
-            },
+            &mut sink,
         )?;
         *cash = self.portfolio.cash;
         self.executed_orders += executed;
@@ -388,7 +399,7 @@ impl<'a> LegState<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest::Backtester;
+    use crate::backtest::{Backtester, ExecutionPolicy, Remainder};
     use crate::data::Bar;
     use crate::strategy::{BarRule, Regime};
     use chrono::TimeZone;
@@ -715,6 +726,71 @@ mod tests {
             [("A", "sell", "filled", 150.0), ("B", "buy", "filled", 30.0)]
         );
         near(out.result.equity_curve[4], 150.0);
+        reconcile(&series_list, &out, &ledger);
+        Ok(())
+    }
+
+    #[test]
+    fn carried_sells_run_before_buys_at_the_same_open() -> Result<()> {
+        let buyer = series(
+            "A",
+            &[
+                (0, 100.0, 100.0),
+                (1, 100.0, 100.0),
+                (2, 100.0, 100.0),
+                (3, 100.0, 110.0),
+                (4, 100.0, 100.0),
+            ],
+        );
+        let mut seller = series(
+            "B",
+            &[
+                (0, 100.0, 100.0),
+                (1, 100.0, 110.0),
+                (2, 100.0, 90.0),
+                (3, 100.0, 90.0),
+                (4, 100.0, 100.0),
+            ],
+        );
+        // B's sell signal at hour 2 can only fill 5 of 9 units at hour 3; 4 carry to hour 4.
+        seller.bars[2].volume = 10.0;
+        let mut portfolio_spec = spec(
+            vec![
+                ("A", bar_rule("BuyRule", "close_above_open", 1000.0)),
+                (
+                    "B",
+                    Strategy::MomentumSMA {
+                        lookback: 2,
+                        buy_threshold: 0.01,
+                        sell_threshold: 0.01,
+                    },
+                ),
+            ],
+            1200.0,
+            0.0,
+            MissingBars::Error,
+        );
+        portfolio_spec.config.execution = ExecutionPolicy::VolumeCapped {
+            version: 1,
+            participation: 0.5,
+            remainder: Remainder::Carry { max_bars: 5 },
+        };
+        portfolio_spec.budget.entry_amount = Some(900.0);
+        let series_list = [buyer, seller];
+        let (out, ledger) = run(&portfolio_spec, &series_list)?;
+        let rows: Vec<_> = ledger
+            .iter()
+            .map(|(symbol, _, e)| (e.execution_time, symbol.as_str(), e.side, e.status, e.cash))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (hour(2), "B", "buy", "filled", 300.0),
+                (hour(3), "B", "sell", "partial", 800.0),
+                (hour(4), "B", "sell", "filled", 1200.0),
+                (hour(4), "A", "buy", "filled", 200.0),
+            ]
+        );
         reconcile(&series_list, &out, &ledger);
         Ok(())
     }
