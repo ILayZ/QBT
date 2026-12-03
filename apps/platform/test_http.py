@@ -247,6 +247,22 @@ def upload(content, content_type="text/csv", *, query="", expected=201):
     return json.loads(request("/v1/datasets" + query, content, content_type, expected_status=expected))
 
 
+def verify_four_hour_dataset():
+    rows = ["timestamp,open,high,low,close,volume"]
+    for index in range(12):
+        rows.append(f"2024-01-{1 + index // 6:02d}T{index % 6 * 4:02d}:00:00Z,40,40,40,40,1")
+    dataset = upload(("\n".join(rows) + "\n").encode())
+    assert dataset["timeframe"] == "4h" and dataset["row_count"] == 12
+    options = {"strategy": "DCA"}
+    result = run(dataset["id"], "succeeded", options)
+    manifest = json.loads(request(result["artifacts"]["manifest.json"]))
+    assert manifest["spec"]["config"]["timeframe"] == "4h"
+    windows = {"train_months": 1, "test_months": 1, "step_months": 1}
+    payload = json.dumps({"dataset": dataset["id"], "options": options, "windows": windows}).encode()
+    error = json.loads(request("/v1/runs", payload, expected_status=422))
+    assert "requires at least 360 4h bars" in error["detail"]
+
+
 def check_invalid_datasets():
     header = b"timestamp,open,high,low,close,volume\n"
     first = b"2024-01-01T00:00:00Z,40,40,40,40,1\n"
@@ -341,6 +357,7 @@ if __name__ == "__main__":
                 raise
             time.sleep(0.5)
     verify_strategy_schema()
+    verify_four_hour_dataset()
     options = {"strategy": "all", "capital": 1800, "daily_limit": 10, "order_amount": 10, "min_notional": 1}
     content = Path("data/sample_btc_1h.csv").read_bytes()
     sample = upload(content, query="?symbol=BTC&quote_currency=USD")
