@@ -1,7 +1,7 @@
 use crate::backtest::{
     BacktestConfig, BacktestResult, Backtester, BuyBudget, OrderEvent, StrategyRun,
 };
-use crate::data::PriceSeries;
+use crate::data::{PriceSeries, Timeframe};
 use crate::strategy::{Strategy, dsl};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -47,18 +47,7 @@ impl RunSpec {
         );
         ensure!(!self.strategies.is_empty(), "Select at least one strategy");
         for strategy in &self.strategies {
-            if let Strategy::BarRuleV1(rule) = strategy {
-                rule.validate()?;
-            }
-            if let Strategy::Rule(document) = strategy {
-                document.validate().map_err(dsl::format_errors)?;
-            }
-            if let Strategy::Custom { name, .. } = strategy {
-                bail!(
-                    "Unsupported Custom strategy {name:?}. Use a built-in strategy listed by `qbt strategies`."
-                );
-            }
-            strategy.validate_timeframe(self.config.timeframe)?;
+            validate_strategy(strategy, self.config.timeframe)?;
         }
         Ok(())
     }
@@ -153,6 +142,22 @@ impl RunSpec {
         }
         Ok(results)
     }
+}
+
+/// Check one strategy's own settings at the given bar timeframe.
+pub(crate) fn validate_strategy(strategy: &Strategy, timeframe: Timeframe) -> Result<()> {
+    if let Strategy::BarRuleV1(rule) = strategy {
+        rule.validate()?;
+    }
+    if let Strategy::Rule(document) = strategy {
+        document.validate().map_err(dsl::format_errors)?;
+    }
+    if let Strategy::Custom { name, .. } = strategy {
+        bail!(
+            "Unsupported Custom strategy {name:?}. Use a built-in strategy listed by `qbt strategies`."
+        );
+    }
+    strategy.validate_timeframe(timeframe)
 }
 
 #[cfg(test)]
