@@ -187,10 +187,18 @@ def artifact_keys(db, project_id, run_id, attempt, names):
     return {name: f"{prefix}/{name}" for name in names}
 
 
+def object_lock_id(key):
+    # Bigint key locks are separate from two-int idempotency and quota locks.
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big", signed=True)
+
+
+def object_session_lock(db, key):
+    """Fence the key until the caller closes its dedicated connection."""
+    db.execute("SELECT pg_advisory_lock(%s)", (object_lock_id(key),))
+
+
 def object_lock(db, key, *, try_lock=False):
-    # PostgreSQL's bigint advisory locks are separate from the two-int locks
-    # used by run idempotency. A collision only causes conservative blocking.
-    lock_id = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big", signed=True)
+    lock_id = object_lock_id(key)
     if try_lock:
         return db.execute("SELECT pg_try_advisory_xact_lock(%s) AS locked", (lock_id,)).fetchone()["locked"]
     db.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
@@ -202,7 +210,7 @@ def verify(content, reference):
 
 
 def stage(db, store, key, content, media_type, *, attachment=None):
-    """Hold the key lock until the transaction that can publish it ends."""
+    """Stage and verify bytes under a transaction-scoped key lock."""
     if db.autocommit:
         raise RuntimeError("Object upload requires a publication transaction")
     object_lock(db, key)
