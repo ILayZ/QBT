@@ -170,7 +170,7 @@ Existing rows stay readable after enabling the bucket. Run the migration in batc
 docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
 ```
 
-Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and checks live references again while holding the same per-key database lock used for publication. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
+Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and rechecks live references under the per-key database lock. For dataset uploads, that lock stays on the same connection across staging and publication; the project quota lock is acquired only after object storage I/O finishes. Closing the connection releases the key lock on success or failure. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24

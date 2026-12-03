@@ -64,6 +64,13 @@ def dataset_metadata(row):
     return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
 
 
+def stage_dataset(db, store, project_id, dataset_id, content, file_format):
+    with db.transaction():
+        key = storage.dataset_key(db, project_id, dataset_id)
+        storage.object_session_lock(db, key)
+        return storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
+
+
 def store_dataset(
     project_id, content, file_format, symbol, quote_currency, quotas, *, source=None, cli_slot=nullcontext,
 ):
@@ -81,54 +88,54 @@ def store_dataset(
     store = storage.configured_store() if row is None else None
     content_size = len(content)
     ref = (None, None, None)
-    if store is not None:
-        with connect() as db, db.transaction():
-            key = storage.dataset_key(db, project_id, dataset_id)
-            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
-        content = None
+    # Closing the connection releases the key fence after commit or rollback.
+    with connect() as db:
+        if store is not None:
+            ref = stage_dataset(db, store, project_id, dataset_id, content, file_format)
+            content = None
 
-    with connect() as db, db.transaction():
-        if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
-                       (str(project_id), "project-quota"))
-            exists = db.execute("SELECT 1 FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                                (project_id, dataset_id)).fetchone()
-            if exists is None:
-                stored = db.execute("""
-                    SELECT count(*) AS dataset_count,
-                           COALESCE(sum(COALESCE(object_size, octet_length(csv))), 0) AS dataset_bytes
-                    FROM qbt_datasets WHERE project_id = %s
-                """, (project_id,)).fetchone()
-                dataset_limit = quotas["datasets"]
-                if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
-                    raise DatasetError(
-                        409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded",
-                    )
-                byte_limit = quotas["dataset_bytes"]
-                if byte_limit is not None and stored["dataset_bytes"] + content_size > byte_limit:
-                    raise DatasetError(
-                        413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded",
-                    )
-        # Backfill metadata even if a concurrent upload recorded the hash.
-        # Keep the winning immutable bytes and let collection remove a losing upload.
-        row = db.execute(f"""
-            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation, source,
-                                      {storage.REFERENCE_FIELDS})
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (project_id, id) DO UPDATE SET
-                format = EXCLUDED.format,
-                symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
-                quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
-                validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation),
-                source = COALESCE(qbt_datasets.source, EXCLUDED.source)
-            WHERE (qbt_datasets.validation IS NULL OR qbt_datasets.format = EXCLUDED.format)
-                AND (qbt_datasets.symbol IS NULL OR EXCLUDED.symbol IS NULL
-                     OR qbt_datasets.symbol = EXCLUDED.symbol)
-                AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
-                     OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
-            RETURNING {DATASET_FIELDS}
-        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
-              Jsonb(source) if source is not None else None, *ref)).fetchone()
-        if row is None:
-            raise DatasetError(409, "Conflicting metadata for this dataset")
+        with db.transaction():
+            if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
+                db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                           (str(project_id), "project-quota"))
+                exists = db.execute("SELECT 1 FROM qbt_datasets WHERE project_id = %s AND id = %s",
+                                    (project_id, dataset_id)).fetchone()
+                if exists is None:
+                    stored = db.execute("""
+                        SELECT count(*) AS dataset_count,
+                               COALESCE(sum(COALESCE(object_size, octet_length(csv))), 0) AS dataset_bytes
+                        FROM qbt_datasets WHERE project_id = %s
+                    """, (project_id,)).fetchone()
+                    dataset_limit = quotas["datasets"]
+                    if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
+                        raise DatasetError(
+                            409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded",
+                        )
+                    byte_limit = quotas["dataset_bytes"]
+                    if byte_limit is not None and stored["dataset_bytes"] + content_size > byte_limit:
+                        raise DatasetError(
+                            413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded",
+                        )
+            # Backfill metadata even if a concurrent upload recorded the hash.
+            # Keep the winning immutable bytes and let collection remove a losing upload.
+            row = db.execute(f"""
+                INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation, source,
+                                          {storage.REFERENCE_FIELDS})
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (project_id, id) DO UPDATE SET
+                    format = EXCLUDED.format,
+                    symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
+                    quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
+                    validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation),
+                    source = COALESCE(qbt_datasets.source, EXCLUDED.source)
+                WHERE (qbt_datasets.validation IS NULL OR qbt_datasets.format = EXCLUDED.format)
+                    AND (qbt_datasets.symbol IS NULL OR EXCLUDED.symbol IS NULL
+                         OR qbt_datasets.symbol = EXCLUDED.symbol)
+                    AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
+                         OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
+                RETURNING {DATASET_FIELDS}
+            """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
+                  Jsonb(source) if source is not None else None, *ref)).fetchone()
+            if row is None:
+                raise DatasetError(409, "Conflicting metadata for this dataset")
     return dataset_metadata(row)
