@@ -1,0 +1,323 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.release.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release coordinates
+        id: release
+        env:
+          OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version=v0.0.0-rc.1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == refs/tags/* ]] || exit 1
+            version="${GITHUB_REF#refs/tags/}"
+          fi
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$version" =~ $semver || ${#version} -gt 128 ]]; then
+            echo "Tag $version is not a SemVer version usable as an OCI tag" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            crate=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+            tag_core="${version#v}"
+            if [[ "${tag_core%%-*}" != "${crate%%-*}" ]]; then
+              echo "Tag $version does not match workspace version $crate in Cargo.toml" >&2
+              exit 1
+            fi
+            git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || {
+              echo "Tag $version must point to a commit on $DEFAULT_BRANCH" >&2
+              exit 1
+            }
+          fi
+          {
+            echo "version=$version"
+            echo "image=ghcr.io/${OWNER,,}/qbt-platform"
+          } >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older runner keeps the binary's glibc requirement at 2.35.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            extension: .exe
+    runs-on: ${{ matrix.os }}
+    # No dependency cache: release builds must not consume caches other workflows can write.
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      EXTENSION: ${{ matrix.extension }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the event source commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Build locked CLI and record checksums
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          cargo build --locked --release --package qbt-cli --target "$TARGET"
+          mkdir -p assets
+          binary="qbt-${VERSION}-${TARGET}${EXTENSION}"
+          cp "target/$TARGET/release/qbt${EXTENSION}" "assets/$binary"
+          python scripts/release_checksums.py "assets/$binary" > "assets/checksums-$TARGET.txt"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-binary-${{ matrix.target }}
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  platform:
+    name: Build platform image and SBOMs
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the event source commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Generate workspace CycloneDX SBOMs
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo cyclonedx --target all --format json --spec-version 1.5 --override-filename release-workspace
+          git diff --exit-code -- Cargo.lock
+          mkdir -p assets
+          for package in apps/cli crates/qbt-engine crates/qbt-report; do
+            name=$(basename "$package")
+            [[ "$name" != cli ]] || name=qbt-cli
+            cp "$package/release-workspace.json" "assets/$name.cdx.json"
+          done
+
+      - name: Build local image and record its CLI fingerprint
+        run: |
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE:$VERSION" .
+          docker run --rm --network none --volume "$PWD:/src:ro" --entrypoint python "$IMAGE:$VERSION" \
+            /src/scripts/release_checksums.py /usr/local/bin/qbt --name /usr/local/bin/qbt \
+            > assets/platform-checksums.txt
+
+      - name: Generate platform SPDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}
+          format: spdx-json
+          output-file: assets/platform.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-platform-assets
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Save tested platform image for tag publication
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: docker save "$IMAGE:$VERSION" | gzip > "$RUNNER_TEMP/qbt-platform.tar.gz"
+
+      - name: Transfer the local image to the release job
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: platform-image-for-release
+          path: ${{ runner.temp }}/qbt-platform.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  package:
+    name: Verify and package release assets
+    needs: [prepare, binaries, platform]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+
+      - name: Verify and combine checksums
+        working-directory: assets
+        run: |
+          linux=x86_64-unknown-linux-gnu
+          windows=x86_64-pc-windows-msvc
+          cat "checksums-$linux.txt" "checksums-$windows.txt" > checksums.txt
+          sha256sum --strict --check checksums.txt
+          rm "checksums-$linux.txt" "checksums-$windows.txt"
+          test -s "qbt-$VERSION-$linux"
+          test -s "qbt-$VERSION-$windows.exe"
+          for sbom in qbt-cli.cdx.json qbt-engine.cdx.json qbt-report.cdx.json; do
+            jq -e '.bomFormat == "CycloneDX"' "$sbom" > /dev/null
+          done
+          jq -e '.spdxVersion | startswith("SPDX-")' platform.spdx.json > /dev/null
+          test -s platform-checksums.txt
+          {
+            echo "Assets for $VERSION at $GITHUB_SHA:"
+            find . -maxdepth 1 -type f -printf '%f\n' | sort
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qbt-release-assets
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and create draft release
+    needs: [prepare, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: qbt-release-assets
+          path: assets
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: platform-image-for-release
+          path: ${{ runner.temp }}
+
+      - name: Ensure tag still targets this source and release is new
+        run: |
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace its artifacts" >&2
+            exit 1
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERSION" --jq .sha)
+          test "$sha" = "$GITHUB_SHA"
+
+      - name: Attest release binary provenance
+        id: binaries
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: assets/qbt-*
+
+      - name: Verify both binary attestations
+        env:
+          BUNDLE: ${{ steps.binaries.outputs.bundle-path }}
+        run: |
+          for binary in assets/qbt-*; do
+            gh attestation verify "$binary" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE"
+          done
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the tested platform image
+        id: registry
+        run: |
+          docker load --input "$RUNNER_TEMP/qbt-platform.tar.gz"
+          source=$(docker image inspect "$IMAGE:$VERSION" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          test "$source" = "$GITHUB_SHA"
+          docker push "$IMAGE:$VERSION"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf '%s@%s\n' "$IMAGE" "$digest" > assets/platform-image.txt
+
+      - name: Attest platform image provenance
+        id: image
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.registry.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify platform image attestation
+        env:
+          DIGEST: ${{ steps.registry.outputs.digest }}
+          BUNDLE: ${{ steps.image.outputs.bundle-path }}
+        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE"
+
+      - name: Create draft release
+        run: |
+          release_flags=()
+          [[ "$VERSION" != *-* ]] || release_flags+=(--prerelease)
+          gh release create "$VERSION" assets/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "QBT $VERSION" --generate-notes --draft "${release_flags[@]}"
