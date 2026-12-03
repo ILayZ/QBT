@@ -136,6 +136,7 @@ jobs:
           python apps/platform/test_stale_builds.py
           python apps/platform/test_retention.py
           python apps/platform/test_project_isolation.py
+          python apps/platform/test_cli_concurrency.py
 
       - name: Verify private object publication and signed link expiration
         env:
