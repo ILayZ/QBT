@@ -90,6 +90,8 @@ fn cash_flow_manifest_replays_without_source_csv() -> Result<()> {
         serde_json::json!({"deposits":1010.0,"withdrawals":50.0,"net_flow":960.0,"twr":0.0,"xirr":null})
     );
     let html = fs::read_to_string(dir.0.join("run.html"))?;
+    assert!(html.contains("<td><b>Total Return (raw)</b>"));
+    assert!(html.contains("<td><b>CAGR (raw)</b>"));
     assert!(html.contains("<td><b>TWR</b></td><td>0.00%</td>"), "{html}");
     assert!(html.contains("<td><b>XIRR</b></td><td>N/A</td>"), "{html}");
 

@@ -49,6 +49,8 @@ pub struct ReportData {
 struct WindowSummary {
     mean_return: f64,
     positive_fraction: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    includes_external_flows: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,6 +192,10 @@ impl ReportData {
             single_equity: None,
             window_summary: Some(WindowSummary {
                 mean_return: result.total_oos_return,
+                includes_external_flows: result
+                    .out_of_sample_results
+                    .iter()
+                    .any(|run| run.cash_flow_metrics.is_some()),
                 positive_fraction: result.consistency,
             }),
         })
@@ -243,7 +249,7 @@ impl ReportData {
             .map(|summary| {
                 format!(
                     "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table></section>",
-                    html_row("Mean window return", &format!("{:.2}%", summary.mean_return * 100.0)),
+                    html_row(if summary.includes_external_flows { "Mean window return (raw)" } else { "Mean window return" }, &format!("{:.2}%", summary.mean_return * 100.0)),
                     html_row("Profitable windows", &format!("{:.2}%", summary.positive_fraction * 100.0)),
                 )
             })
@@ -295,6 +301,11 @@ fn report_page(title: &str, content: &str, style: &str) -> String {
 
 impl PortfolioReport {
     fn new(r: &BacktestResult, unit: &str) -> Self {
+        let (total_return, cagr) = if r.cash_flow_metrics.is_some() {
+            ("Total Return (raw)", "CAGR (raw)")
+        } else {
+            ("Total Return", "CAGR")
+        };
         let mut rows = [
             ("Strategy", r.strategy_name.clone()),
             (
@@ -302,8 +313,8 @@ impl PortfolioReport {
                 format!("{:.2} {unit}", r.initial_capital),
             ),
             ("Final Value", format!("{:.2} {unit}", r.final_value)),
-            ("Total Return", format!("{:.2}%", r.total_return * 100.0)),
-            ("CAGR", format!("{:.2}%", r.cagr * 100.0)),
+            (total_return, format!("{:.2}%", r.total_return * 100.0)),
+            (cagr, format!("{:.2}%", r.cagr * 100.0)),
             ("Sharpe Ratio", format_ratio(r.sharpe_ratio)),
             ("Sortino Ratio", format_ratio(r.sortino_ratio)),
             ("Calmar Ratio", format_ratio(r.calmar_ratio)),
