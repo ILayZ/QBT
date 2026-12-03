@@ -108,7 +108,7 @@ class Client:
         headers = dict(headers or {})
         if scoped and self._project is not None:
             params["project"] = str(self._project)
-        if self._shared and method == "POST":
+        if method not in {"GET", "HEAD"}:
             headers["X-QBT-Request"] = "1"
         attempts = self._retries + 1 if retry else 1
         for attempt in range(attempts):

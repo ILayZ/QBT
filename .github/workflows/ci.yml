@@ -133,6 +133,7 @@ jobs:
           python apps/platform/test_browser.py
           python apps/platform/test_cancel.py
           python apps/platform/test_worker_recovery.py
+          python apps/platform/test_stale_builds.py
           python apps/platform/test_retention.py
           python apps/platform/test_project_isolation.py
 

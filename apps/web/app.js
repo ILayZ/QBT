@@ -104,9 +104,8 @@ async function request(path, options) {
 }
 
 function requestForProject(project, path, options) {
-  if (!project) return fetchJson(path, options);
   const url = new URL(path, location.origin);
-  url.searchParams.set("project", project);
+  if (project) url.searchParams.set("project", project);
   const headers = new Headers(options?.headers);
   if (options?.method) headers.set("X-QBT-Request", "1");
   return fetchJson(url, {...options, headers});

@@ -117,6 +117,7 @@ expected_final = {
 ledger_hash = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
 assert ledger_hash == "4ed35aa10ab70b75d1b613e60b23a9a94b87a86077ca152c983e3cd7492ab6bf", ledger_hash
 assert "<svg" in html
+assert html.count("no fills: every buy was below min_notional") == 1
 for name in ("DCA", "DipDCA", "VolAdjustedDCA", "MomentumSMA", "RegimeSwitch", "Cash", "Buy and hold"):
     match = re.search(r"<tr><td>" + name + r"</td>(.*?)</tr>", html)
     values = re.findall(r"<td>([^<]*)</td>", match[1])
@@ -129,6 +130,7 @@ for name in ("DCA", "DipDCA", "VolAdjustedDCA", "MomentumSMA", "RegimeSwitch", "
     if name == "VolAdjustedDCA":
         assert len(buys) > 4000 and all(r["status"] == "below_min_notional" for r in buys)
         assert values[0] == "1800.00 USD" and values[3] == "0.00%"
+        assert "<strong>VolAdjustedDCA</strong>: no fills: every buy was below min_notional" in html
     if name == "DCA":
         assert values[0] == "1875.49 USD" and values[1] == "+0.00 USD"
     if name == "Cash":
