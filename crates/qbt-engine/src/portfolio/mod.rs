@@ -166,6 +166,7 @@ pub fn run_portfolio(
         let present: Vec<bool> = states.iter().map(|state| state.has_bar_at(time)).collect();
 
         // Every leg's leading sells run first so their proceeds fund buys at the same open.
+        // A sell after a leg's carried buy stays in the second pass to keep single-run order.
         for finish in [false, true] {
             for (state, &here) in states.iter_mut().zip(&present) {
                 if here {
@@ -791,6 +792,73 @@ mod tests {
                 (hour(4), "A", "buy", "filled", 200.0),
             ]
         );
+        reconcile(&series_list, &out, &ledger);
+        Ok(())
+    }
+
+    #[test]
+    fn sell_after_a_carried_buy_stays_in_the_buy_pass() -> Result<()> {
+        let buyer = series(
+            "A",
+            &[
+                (0, 100.0, 100.0),
+                (1, 100.0, 100.0),
+                (2, 100.0, 110.0),
+                (3, 100.0, 100.0),
+            ],
+        );
+        let mut trader = series(
+            "B",
+            &[
+                (0, 100.0, 100.0),
+                (1, 100.0, 110.0),
+                (2, 100.0, 90.0),
+                (3, 100.0, 100.0),
+            ],
+        );
+        // B's buy at hour 2 fills 5 of 9 units; the rest carries into hour 3, where B also sells.
+        trader.bars[1].volume = 10.0;
+        let mut portfolio_spec = spec(
+            vec![
+                ("A", bar_rule("BuyRule", "close_above_open", 600.0)),
+                (
+                    "B",
+                    Strategy::MomentumSMA {
+                        lookback: 2,
+                        buy_threshold: 0.01,
+                        sell_threshold: 0.01,
+                    },
+                ),
+            ],
+            1000.0,
+            0.0,
+            MissingBars::Error,
+        );
+        portfolio_spec.config.execution = ExecutionPolicy::VolumeCapped {
+            version: 1,
+            participation: 0.5,
+            remainder: Remainder::Carry { max_bars: 5 },
+        };
+        portfolio_spec.budget.entry_amount = Some(900.0);
+        let series_list = [buyer, trader];
+        let (out, ledger) = run(&portfolio_spec, &series_list)?;
+        let rows: Vec<_> = ledger
+            .iter()
+            .map(|(symbol, _, e)| (e.execution_time, symbol.as_str(), e.side, e.status))
+            .collect();
+        // A's buy is decided before B's sale adds cash, as B's single run buys before it sells.
+        assert_eq!(
+            rows,
+            [
+                (hour(2), "B", "buy", "partial"),
+                (hour(3), "A", "buy", "insufficient_cash"),
+                (hour(3), "B", "buy", "filled"),
+                (hour(3), "B", "sell", "filled"),
+            ]
+        );
+        for ((_, _, event), cash) in ledger.iter().zip([500.0, 500.0, 100.0, 1000.0]) {
+            near(event.cash, cash);
+        }
         reconcile(&series_list, &out, &ledger);
         Ok(())
     }
