@@ -1,4 +1,0 @@
-pytest>=8,<9
-httpx>=0.27,<1
-playwright==1.65.3
-ruff==0.17.6
