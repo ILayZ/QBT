@@ -235,7 +235,7 @@ def assert_import_failed(responses, message, end=END):
 
 
 def verify_storage(content):
-    from api import store_dataset
+    from datasets import store_dataset
     from object_storage import read_content
     from shared import connect, project_quotas
 

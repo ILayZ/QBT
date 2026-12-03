@@ -63,7 +63,7 @@ CLI_SLOTS = threading.BoundedSemaphore(cli_concurrency())
 @contextmanager
 def cli_slot():
     if not CLI_SLOTS.acquire(timeout=CLI_SLOT_TIMEOUT_SECONDS):
-        raise DatasetError(503, "QBT is busy; retry shortly", headers={"Retry-After": "5"})
+        raise HTTPException(503, "QBT is busy; retry shortly", headers={"Retry-After": "5"})
     try:
         yield
     finally:

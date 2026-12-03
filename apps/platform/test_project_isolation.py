@@ -25,7 +25,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Jsonb
 
-from api import BUILD, Options, app, freeze_run, inspect_dataset
+from api import BUILD, Options, app, freeze_run
+from datasets import inspect_dataset
 from shared import ARTIFACTS, BINARY, LOCAL_PROJECT_ID, connect
 
 PLATFORM = Path(__file__).resolve().parent

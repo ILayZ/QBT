@@ -60,7 +60,7 @@ def import_snapshot(args, *, now_ms=None):
     initialize()
     with connect() as db:
         if db.execute("SELECT 1 FROM qbt_projects WHERE id = %s", (args.project,)).fetchone() is None:
-            raise DatasetError(404, "Unknown project")
+            raise ImportFailed("Unknown project")
 
     adapter = BinanceSpotKlines()
     candles = adapter.fetch(args.symbol, args.interval, start_ms, end_ms, now_ms=now_ms)
@@ -68,7 +68,7 @@ def import_snapshot(args, *, now_ms=None):
         raise ImportFailed("Binance returned no candles in the requested range")
     content = to_csv(candles)
     if len(content) > MAX_DATASET_BYTES:
-        raise DatasetError(413, "Dataset exceeds 8 MiB")
+        raise ImportFailed("Dataset exceeds 8 MiB")
     source = {
         "adapter": adapter.id,
         "adapter_version": adapter.version,
