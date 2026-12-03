@@ -12,8 +12,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("create-account", help="Issue an account ID and a token")
     commands.add_parser("rotate-token", help="Replace an account's token").add_argument("account", type=UUID)
-    commands.add_parser("bootstrap-owner", help="Assign an account as the initial owner of the Local project").add_argument(
-        "account", type=UUID)
+    bootstrap = commands.add_parser(
+        "bootstrap-owner", help="Assign an account as the initial owner of the Local project",
+    )
+    bootstrap.add_argument("account", type=UUID)
     project = commands.add_parser("create-project", help="Create a project with an existing account as its owner")
     project.add_argument("name")
     project.add_argument("account", type=UUID)
@@ -32,7 +34,9 @@ def main():
                 parser.error("Unknown account")
             if args.command == "rotate-token":
                 token = token_urlsafe(32)
-                db.execute("UPDATE qbt_accounts SET token_digest = %s WHERE id = %s", (token_digest(token), args.account))
+                db.execute(
+                    "UPDATE qbt_accounts SET token_digest = %s WHERE id = %s", (token_digest(token), args.account),
+                )
                 result = {"account_id": str(args.account), "token": token}
             elif args.command == "bootstrap-owner":
                 row = db.execute("""

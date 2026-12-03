@@ -6,8 +6,14 @@ import re
 from datetime import timedelta
 
 from object_storage import (
-    DATASET_MEDIA_TYPES, StorageError, artifact_keys, dataset_key, namespace, object_lock,
-    require_store, stage,
+    DATASET_MEDIA_TYPES,
+    StorageError,
+    artifact_keys,
+    dataset_key,
+    namespace,
+    object_lock,
+    require_store,
+    stage,
 )
 from shared import ARTIFACTS, connect, initialize
 

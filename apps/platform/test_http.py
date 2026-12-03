@@ -16,8 +16,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+import pytest
+
 from shared import LOCAL_PROJECT_ID, connect
 
+pytestmark = pytest.mark.db
 FIXTURES = Path(__file__).with_name("fixtures")
 PARQUET = "application/vnd.apache.parquet"
 
@@ -128,8 +131,9 @@ def verify_idempotency():
 
 
 def verify_frozen_defaults(dataset):
-    from api import BUILD, Options, Submission, app, submit
     from pydantic import create_model
+
+    from api import BUILD, Options, Submission, app, submit
     from shared import project_quotas
 
     app.state.build = BUILD
@@ -275,11 +279,14 @@ def check_invalid_datasets():
         (header + first + first, "text/csv", "Bar 2: duplicate timestamp"),
         (header + second + first, "text/csv", "Bar 2: timestamp"),
         (header + first + second.replace(b"T01:", b"T02:"), "text/csv", "Bar 2: expected consecutive hourly bars"),
-        (header + first + second.replace(b"01:00:00Z", b"01:00:00.000000001Z"), "text/csv", "Bar 2: expected consecutive hourly bars"),
+        (header + first + second.replace(b"01:00:00Z", b"01:00:00.000000001Z"),
+         "text/csv", "Bar 2: expected consecutive hourly bars"),
         (header + first.replace(b"2024-01-01T00:00:00Z", b"invalid"), "text/csv",
          "Bar 1: invalid timestamp. Use an ISO 8601 timestamp, for example 2024-01-01T00:00:00Z"),
-        (header + first.replace(b",40,40,40,40,", b",0,40,40,40,"), "text/csv", "Bar 1: open must be finite and positive"),
-        (header + first.replace(b",40,40,40,40,", b",NaN,40,40,40,"), "text/csv", "Bar 1: open must be finite and positive"),
+        (header + first.replace(b",40,40,40,40,", b",0,40,40,40,"),
+         "text/csv", "Bar 1: open must be finite and positive"),
+        (header + first.replace(b",40,40,40,40,", b",NaN,40,40,40,"),
+         "text/csv", "Bar 1: open must be finite and positive"),
         (header + first.replace(b",40,40,40,40,", b",oops,40,40,40,"), "text/csv", "Bar 1: open must be numeric"),
         (header + first.replace(b",1\n", b",-1\n"), "text/csv", "Bar 1: volume must be finite and nonnegative"),
         (header + first.replace(b",1\n", b",\n"), "text/csv", "Bar 1: missing volume"),
@@ -368,7 +375,7 @@ def verify_strategy_params(dataset):
     assert queued_after == queued_before
 
 
-if __name__ == "__main__":
+def main():
     for attempt in range(40):
         try:
             request("/openapi.json")
@@ -481,7 +488,10 @@ if __name__ == "__main__":
     legacy = b"old,bad,dataset\n1,2,3\n"
     legacy_id = hashlib.sha256(legacy).hexdigest()
     with connect() as db:
-        db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (LOCAL_PROJECT_ID, legacy_id, legacy))
+        db.execute(
+            "INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (LOCAL_PROJECT_ID, legacy_id, legacy),
+        )
     assert json.loads(request(f"/v1/datasets/{legacy_id}"))["schema_version"] is None
     failed = run(legacy_id, "failed", {})
     assert failed["error"] and not failed["artifacts"]
@@ -497,3 +507,11 @@ if __name__ == "__main__":
     verify_strategy_params(sample["id"])
     verify_frozen_defaults(sample["id"])
     verify_windows(sample["id"])
+
+
+def test_platform_http(platform_services):
+    main()
+
+
+if __name__ == "__main__":
+    main()

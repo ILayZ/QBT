@@ -20,14 +20,15 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Jsonb
 
-from api import BUILD, Options, app, freeze_run
-from datasets import inspect_dataset
 from shared import ARTIFACTS, BINARY, LOCAL_PROJECT_ID, connect
+
+pytestmark = [pytest.mark.db, pytest.mark.browser]
 
 PLATFORM = Path(__file__).resolve().parent
 WINDOWS = {"train_months": 1, "test_months": 2, "step_months": 1}
@@ -47,6 +48,10 @@ def isolated_database():
 
 
 def seed_legacy():
+    # api runs the CLI on import; deferring it keeps collection free of a built binary.
+    from api import BUILD, Options, app, freeze_run
+    from datasets import inspect_dataset
+
     source = Path("data/sample_btc_1h.csv").resolve()
     content = source.read_bytes()
     dataset_id = hashlib.sha256(content).hexdigest()
@@ -206,7 +211,10 @@ def shared_browser(base, account, project, foreign, run):
             ledger.click()
         assert Path(download.value.path()).read_bytes()
         page.get_by_label("Initial capital").fill("1100")
-        with page.expect_response(lambda response: response.request.method == "POST" and "/v1/runs?" in response.url) as submitted:
+        def is_run_submission(response):
+            return response.request.method == "POST" and "/v1/runs?" in response.url
+
+        with page.expect_response(is_run_submission) as submitted:
             page.get_by_role("button", name="Start backtest").click()
         assert submitted.value.status == 202
         copy = submitted.value.json()
@@ -223,6 +231,8 @@ def shared_browser(base, account, project, foreign, run):
 
 
 def verify_shared(base, owner, other, second, legacy, *, browser):
+    from api import BUILD
+
     local = str(LOCAL_PROJECT_ID)
 
     def as_owner(path, **kwargs):
@@ -300,7 +310,9 @@ def verify_shared(base, owner, other, second, legacy, *, browser):
     for _ in range(2):
         as_owner(member_path, project=local, method="PUT", status=204)
     members = as_owner("/v1/project/members", project=local)["members"]
-    assert {row["account_id"]: row["role"] for row in members} == {owner["account_id"]: "owner", other["account_id"]: "member"}
+    assert {row["account_id"]: row["role"] for row in members} == {
+        owner["account_id"]: "owner", other["account_id"]: "member",
+    }
     as_other(member_path, project=local, method="DELETE", status=403)
     as_other("/v1/project/members", project=local, status=403)
     as_owner("/v1/project/members/" + owner["account_id"], project=local, method="DELETE", status=409)
@@ -330,10 +342,10 @@ def verify_shared(base, owner, other, second, legacy, *, browser):
     assert call(base, "/v1/projects", account=rotated)["projects"][0]["id"] == second
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-browser", action="store_true", help="Run only the HTTP and PostgreSQL checks")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with isolated_database():
         legacy = seed_legacy()
         with running_services(shared=False) as base:
@@ -350,6 +362,10 @@ def main():
         with running_services(shared=True, worker=True) as base:
             verify_shared(base, owner, other, second, legacy, browser=not args.skip_browser)
     print("Project isolation and populated PostgreSQL upgrade checks passed")
+
+
+def test_platform_project_isolation():
+    main([])
 
 
 if __name__ == "__main__":

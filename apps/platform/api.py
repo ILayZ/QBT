@@ -14,11 +14,21 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr, create_model, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    create_model,
+    field_validator,
+    model_validator,
+)
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
-from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, inspect_dataset, store_dataset
+from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from projects import AccountID, ProjectID, router
 from shared import (
     ARTIFACTS,
@@ -163,7 +173,10 @@ class ExecutionOptions(BaseModel):
                 for bound_name, test in bounds:
                     bound = parameter.get(bound_name)
                     if bound is not None and not test(value, bound):
-                        comparator = {"minimum": "at least", "maximum": "at most", "exclusive_minimum": "greater than", "exclusive_maximum": "less than"}[bound_name]
+                        comparator = {
+                            "minimum": "at least", "maximum": "at most",
+                            "exclusive_minimum": "greater than", "exclusive_maximum": "less than",
+                        }[bound_name]
                         raise ValueError(f"Strategy parameter '{key}' must be {comparator} {bound}")
             if self.strategy == COMPARISON_ID and not any(key in TUNABLE_PARAMETERS[item["id"]] for item in selected):
                 raise ValueError(f"No compared strategy declares parameter '{key}'")
@@ -253,7 +266,8 @@ async def storage_unavailable(_request, _error):
 
 @app.middleware("http")
 async def private_responses(request, call_next):
-    if not request.app.state.shared_access and host_name(request.headers.get("host", "").lower()) not in request.app.state.allowed_hosts:
+    host = host_name(request.headers.get("host", "").lower())
+    if not request.app.state.shared_access and host not in request.app.state.allowed_hosts:
         response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
     else:
         response = await call_next(request)
@@ -292,7 +306,9 @@ def run_options():
 
 
 @app.post("/v1/datasets", status_code=201)
-async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None):
+async def upload(
+    request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None,
+):
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     file_format = DATASET_FORMATS.get(media_type)
     if file_format is None:
@@ -350,7 +366,9 @@ def freeze_run(dataset, options):
         source.write_bytes(storage.read_content(dataset, "csv"))
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
-        flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
+        flags = option_flags(
+            {**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp),
+        )
         if timeframe != "1h":
             flags.extend(["--timeframe", timeframe])
         try:
@@ -429,7 +447,9 @@ def enforce_active_run_quota(db, project_id, quotas):
 
 
 @app.post("/v1/runs", status_code=202)
-def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
+def submit(
+    submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None,
+):
     key = None
     if idempotency_key is not None:
         if len(idempotency_key) != 1:
@@ -510,8 +530,9 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             cursor = "AND (created_at, id) < (%s, %s)"
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
-            SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy, options->'windows' AS windows,
-                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
+            SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy,
+                   options->'windows' AS windows, options->'capital' AS capital,
+                   options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()
@@ -522,8 +543,8 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
 def status(run_id: UUID, project_id: ProjectID, request: Request):
     with connect() as db:
         row = db.execute("""
-            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec, r.origin_run_id, r.origin_kind,
-                   r.attempts AS attempt, r.error_class, r.run_progress,
+            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec,
+                   r.origin_run_id, r.origin_kind, r.attempts AS attempt, r.error_class, r.run_progress,
                    r.state = 'running' AND r.expires_at <= statement_timestamp() AS lease_expired,
                    EXTRACT(EPOCH FROM (COALESCE(r.first_started_at,
                        CASE WHEN r.attempts = 0
@@ -531,14 +552,20 @@ def status(run_id: UUID, project_id: ProjectID, request: Request):
                        END) - r.created_at))::float8 AS queue_seconds,
                    EXTRACT(EPOCH FROM (LEAST(r.finished_at, r.expires_at, statement_timestamp())
                        - r.attempt_started_at))::float8 AS execution_seconds,
-                   CASE WHEN r.resolved_spec IS NULL THEN d.symbol ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
-                   CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
+                   CASE WHEN r.resolved_spec IS NULL THEN d.symbol
+                        ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
+                   CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency
+                        ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
             FROM qbt_runs r JOIN qbt_datasets d ON (d.project_id, d.id) = (r.project_id, r.dataset)
             WHERE r.project_id = %s AND r.id = %s
         """, (project_id, run_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Unknown run")
-        links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
+        links = []
+        if row["state"] == "succeeded":
+            links = db.execute(
+                "SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,),
+            ).fetchall()
     if row["resolved_spec"] is not None:
         row["resolved_spec"] = public_snapshot(row["resolved_spec"])
         if row["build"] == app.state.build:

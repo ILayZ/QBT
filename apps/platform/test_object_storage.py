@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import boto3
 import psycopg
+import pytest
 from botocore.auth import get_current_datetime
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
@@ -25,7 +26,6 @@ from psycopg.errors import RaiseException
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
-from api import BUILD, app
 from manage_objects import collect, migrate
 from projects import token_digest
 from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
@@ -73,8 +73,13 @@ class MemoryStore:
         self.timestamps.pop(key)
 
 
+@pytest.mark.db
 class StorageDatabaseTest(unittest.TestCase):
     def setUp(self):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
+        from api import BUILD, app
+
+        self.api_build, self.app = BUILD, app
         dsn = os.environ["DATABASE_URL"]
         schema = "test_objects_" + uuid4().hex
         with connect(autocommit=True) as db:
@@ -199,7 +204,7 @@ class StorageDatabaseTest(unittest.TestCase):
 
         def cancel(_key):
             self.store.after_put = None
-            with TestClient(app) as client:
+            with TestClient(self.app) as client:
                 response = client.post(f"/v1/runs/{run_id}/cancel", headers={"X-QBT-Request": "1"})
                 self.assertEqual(response.status_code, 200, response.text)
 
@@ -268,7 +273,7 @@ class StorageDatabaseTest(unittest.TestCase):
         self.assertEqual(storage.read_content(migrated, "csv"), b"historical data")
 
         url = f"/v1/runs/{run_id}/artifacts/summary.json"
-        with TestClient(app) as client:
+        with TestClient(self.app) as client:
             self.store.corrupt = True
             with self.assertRaisesRegex(storage.StorageError, "checksum"):
                 migrate(self.store, 10)
@@ -290,14 +295,14 @@ class StorageDatabaseTest(unittest.TestCase):
 
     def test_object_backed_run_replays_the_frozen_dataset(self):
         fixture = Path(__file__).with_name("fixtures") / "hourly.csv"
-        with TestClient(app) as client:
+        with TestClient(self.app) as client:
             upload = client.post("/v1/datasets", content=fixture.read_bytes(),
                                  headers={"Content-Type": "text/csv", "X-QBT-Request": "1"})
             self.assertEqual(upload.status_code, 201, upload.text)
             pending = client.post("/v1/runs", json={"dataset": upload.json()["id"]},
                                   headers={"X-QBT-Request": "1"})
             self.assertEqual(pending.status_code, 202, pending.text)
-            process(claim(BUILD, 30), Settings())
+            process(claim(self.api_build, 30), Settings())
             url = f"/v1/runs/{pending.json()['id']}"
             original = client.get(url).json()
             self.assertEqual(original["state"], "succeeded", original)
@@ -305,7 +310,7 @@ class StorageDatabaseTest(unittest.TestCase):
             self.assertEqual(set(original["artifacts"]), set(ARTIFACTS))
             repeated = client.post(url + "/repeat", headers={"X-QBT-Request": "1"})
             self.assertEqual(repeated.status_code, 202, repeated.text)
-            process(claim(BUILD, 30), Settings())
+            process(claim(self.api_build, 30), Settings())
             replay = client.get(f"/v1/runs/{repeated.json()['id']}").json()
             self.assertEqual(replay["state"], "succeeded", replay)
             self.assertEqual(replay["resolved_spec"], original["resolved_spec"])
@@ -328,7 +333,7 @@ class StorageDatabaseTest(unittest.TestCase):
         self.assertTrue(finish(claim(self.build, 30), self.work))
         path = f"/v1/runs/{run_id}/artifacts/summary.json"
         url = path + f"?project={LOCAL_PROJECT_ID}&link=true"
-        with patch.dict(os.environ, QBT_SHARED_ACCESS="1"), TestClient(app) as client:
+        with patch.dict(os.environ, QBT_SHARED_ACCESS="1"), TestClient(self.app) as client:
             self.assertEqual(client.get(url).status_code, 401)
             self.assertEqual(client.get(url, auth=other_auth).status_code, 404)
             self.assertEqual(client.get(path + f"?project={other_project}&link=true", auth=other_auth).status_code, 404)
@@ -347,7 +352,9 @@ class StorageDatabaseTest(unittest.TestCase):
             headers = {"Content-Type": "text/csv", "X-QBT-Request": "1"}
             datasets = []
             for project_id, auth in ((LOCAL_PROJECT_ID, owner_auth), (other_project, other_auth)):
-                response = client.post(f"/v1/datasets?project={project_id}", auth=auth, content=content, headers=headers)
+                response = client.post(
+                    f"/v1/datasets?project={project_id}", auth=auth, content=content, headers=headers,
+                )
                 self.assertEqual(response.status_code, 201, response.text)
                 datasets.append(response.json())
             self.assertEqual(datasets[0], datasets[1])
@@ -388,6 +395,7 @@ class S3AdapterTest(unittest.TestCase):
                 store.read(ref)
             provider.assert_no_pending_responses()
 
+    @pytest.mark.s3
     @unittest.skipUnless(os.getenv("QBT_TEST_OBJECT_ENDPOINT"), "requires an S3 test endpoint")
     def test_private_provider_preserves_immutable_objects_and_expires_links(self):
         endpoint = os.environ["QBT_TEST_OBJECT_ENDPOINT"]
