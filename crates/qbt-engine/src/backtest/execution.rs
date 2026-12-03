@@ -81,6 +81,7 @@ pub(crate) struct OpenContext<'a> {
     pub exec_bar: &'a Bar,
     pub budget: &'a BuyBudget,
     pub minimum: f64,
+    pub cash_before_flow: f64,
     pub position_policy: PositionPolicy,
 }
 
@@ -493,7 +494,7 @@ impl ExecutionModel for NextOpenExecution {
         trades: &mut Vec<Trade>,
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<OpenOutcome> {
-        self.begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+        self.begin_bar(ctx.exec_bar.timestamp, ctx.cash_before_flow);
         let mut open = TradingOpen::new(ctx, portfolio, trades, record, f64::INFINITY);
         if let Some(order) = self.fresh_order(signal, ctx, open.portfolio) {
             open.execute(self, order)?;
@@ -529,7 +530,7 @@ impl ExecutionModel for VolumeCappedExecution {
         record: &mut dyn FnMut(OrderEvent) -> Result<()>,
     ) -> Result<OpenOutcome> {
         self.next_open
-            .begin_bar(ctx.exec_bar.timestamp, portfolio.cash);
+            .begin_bar(ctx.exec_bar.timestamp, ctx.cash_before_flow);
         let mut open = TradingOpen::new(
             ctx,
             portfolio,

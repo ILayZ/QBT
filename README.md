@@ -240,6 +240,21 @@ qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
 
 The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
 
+### External cash flows
+
+Add `--cash-flows flows.csv` to `qbt run` or `qbt walk-forward` to model deposits and withdrawals independently of orders and fees. Use a `timestamp,amount` header and ISO 8601 timestamps (the same format as the price CSV):
+
+```csv
+timestamp,amount
+2024-01-02T12:00:00Z,1000
+2024-01-03T12:00:00Z,-250
+```
+
+Use timestamps from your dataset, strictly increasing, with one finite nonzero amount per timestamp. Positive amounts deposit cash; negative amounts withdraw cash. The flow is applied at the bar open before fills. The first bar establishes the initial valuation and cannot execute flows. Walk-forward runs independently apply flows after the initial valuation of each test window through its last bar. A withdrawal cannot exceed available cash and the DipDCA reserve is not adjusted. The optional ledger records flows as `external`, separate from executed orders. Saved run manifests embed flows; replay does not need the original cash-flow CSV.
+
+Use **TWR** (time-weighted return) to compare runs with flows. TWR compounds the bar returns after adjusting the starting value of each bar for its flow. Sharpe, Sortino, drawdown, ulcer, and Calmar use the adjusted returns or their compounded index; total return and CAGR still use the raw equity curve. **XIRR** is the investor's annualized return using actual elapsed days on a 365-day year. It is `N/A` in HTML and `null` in JSON if there is no solution in the supported range or if the investor's cash-flow signs change more than once.
+
+
 ### Strategy catalog
 
 Run `qbt strategies` to list the runnable strategies. Add `--verbose` to see

@@ -72,6 +72,9 @@ pub fn summary_with_metadata(
                 "unspent_reserve": r.dip_reserve,
                 "max_reserve_wait_hours": r.dip_reserve.map(|_| r.max_reserve_wait_hours),
             });
+            if let Some(metrics) = &r.cash_flow_metrics {
+                portfolio["cash_flows"] = json!(metrics);
+            }
             let warnings = strategy_warnings(r);
             if !warnings.is_empty() {
                 portfolio["warnings"] = json!(warnings);

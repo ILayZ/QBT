@@ -351,7 +351,7 @@ fn numeric_column(df: &DataFrame, name: &str) -> Result<Float64Chunked> {
     Ok(column.cast(&DataType::Float64)?.f64()?.clone())
 }
 
-fn read_timestamp(column: &Series, index: usize) -> Result<DateTime<Utc>> {
+pub(crate) fn read_timestamp(column: &Series, index: usize) -> Result<DateTime<Utc>> {
     match column.dtype() {
         DataType::Datetime(unit, _) => {
             let value = column.datetime()?.get(index).context("missing value")?;
