@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -25,6 +27,38 @@ PROJECT_QUOTA_DEFAULTS = {
     "dataset_bytes": ("QBT_MAX_DATASET_BYTES_PER_PROJECT", 1024 * 1024 * 1024),
     "active_runs": ("QBT_MAX_ACTIVE_RUNS_PER_PROJECT", 10),
 }
+
+
+LOG_FIELDS = ("request_id", "run_id", "project_id", "method", "route", "status", "duration_seconds", "error_class")
+
+
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record):
+        payload = {
+            "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+            "level": record.levelname, "logger": record.name, "msg": record.getMessage(),
+        }
+        payload.update({key: getattr(record, key) for key in LOG_FIELDS if hasattr(record, key)})
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, default=str)
+
+
+class TextLogFormatter(logging.Formatter):
+    def format(self, record):
+        fields = "".join(f" {key}={getattr(record, key)}" for key in LOG_FIELDS if hasattr(record, key))
+        return super().format(record) + fields
+
+
+def configure_logging(logger):
+    logger.setLevel(os.environ.get("QBT_LOG_LEVEL", "INFO"))
+    formatter = JsonLogFormatter() if os.environ.get("QBT_LOG_FORMAT") == "json" else TextLogFormatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(formatter)
+    logger.handlers[:] = [handler]
+    logger.propagate = False
 
 
 def access_mode():
