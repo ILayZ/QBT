@@ -253,7 +253,10 @@ and zero realized losses. See the [performance ratio definitions](../../README.m
 
 ## Platform tests
 
-From the repository root, install the platform and test dependencies:
+The runtime and development lock files target Linux with Python 3.12 (the
+container and CI environment). On other hosts, use a Linux container for the
+locked installation. From the repository root, install the platform and test
+dependencies:
 
 ```bash
 python -m pip install --require-hashes -r apps/platform/requirements.lock
