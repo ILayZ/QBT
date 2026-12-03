@@ -423,7 +423,7 @@ class WorkerShutdownTest(unittest.TestCase):
 
         with patch("worker.initialize"), patch("worker.build_id"), \
                 patch("worker.run_once", side_effect=interrupt_iteration) as iteration, \
-                patch("worker.time.sleep", side_effect=AssertionError("Worker ignored SIGTERM")), \
+                patch("worker.Poller.wait", side_effect=AssertionError("Worker ignored SIGTERM")), \
                 self.assertRaises(SystemExit) as stopped:
             worker_main()
         self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)

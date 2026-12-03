@@ -65,6 +65,7 @@ The worker accepts these environment variables, in seconds.
 | `QBT_WORKER_LEASE_SECONDS` | 30 | Time a claim remains valid after its last renewal |
 | `QBT_WORKER_HEARTBEAT_SECONDS` | 1 | Interval for renewing the lease and detecting cancellation |
 | `QBT_WORKER_TIMEOUT_SECONDS` | 300 | Hard execution limit for the CLI |
+| `QBT_WORKER_IDLE_MAX_SECONDS` | 2 | Longest sleep between polls while idle; polling starts at 0.5 and doubles. Must be at least 0.5 |
 
 Use a heartbeat shorter than the lease. Increase the timeout for simulations that need more than five minutes. For Compose, set these variables in the shell or the project's `.env` file before starting the stack.
 

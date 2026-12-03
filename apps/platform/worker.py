@@ -30,6 +30,7 @@ class Settings:
     lease: float = 30
     heartbeat: float = 1
     timeout: float = 300
+    idle_max: float = 2
 
     @classmethod
     def from_environment(cls):
@@ -38,6 +39,7 @@ class Settings:
             ("lease", "QBT_WORKER_LEASE_SECONDS", cls.lease),
             ("heartbeat", "QBT_WORKER_HEARTBEAT_SECONDS", cls.heartbeat),
             ("timeout", "QBT_WORKER_TIMEOUT_SECONDS", cls.timeout),
+            ("idle_max", "QBT_WORKER_IDLE_MAX_SECONDS", cls.idle_max),
         ):
             try:
                 value = float(os.environ.get(key, default))
@@ -48,7 +50,32 @@ class Settings:
             values[field] = value
         if values["heartbeat"] >= values["lease"]:
             raise ValueError("QBT_WORKER_HEARTBEAT_SECONDS must be shorter than QBT_WORKER_LEASE_SECONDS")
+        if values["idle_max"] < IDLE_SECONDS:
+            raise ValueError(f"QBT_WORKER_IDLE_MAX_SECONDS must be at least {IDLE_SECONDS}")
         return cls(**values)
+
+
+class Poller:
+    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep):
+        self.settings = settings
+        self.clock = clock
+        self.sleep = sleep
+        self.idle = IDLE_SECONDS
+        self.last_reconcile = None
+
+    def should_reconcile(self):
+        now = self.clock()
+        if self.last_reconcile is not None and now - self.last_reconcile < self.settings.lease:
+            return False
+        self.last_reconcile = now
+        return True
+
+    def wait(self, claimed):
+        if claimed:
+            self.idle = IDLE_SECONDS
+            return
+        self.sleep(self.idle)
+        self.idle = min(self.idle * 2, self.settings.idle_max)
 
 
 def claim(build, lease):
@@ -281,8 +308,9 @@ def process(run, settings):
         finish(run, None, str(exc), error_class=error_class)
 
 
-def step(build, settings):
-    reconcile(build, settings.lease)
+def step(build, settings, reconcile_now=True):
+    if reconcile_now:
+        reconcile(build, settings.lease)
     run = claim(build, settings.lease)
     if run is None:
         return False
@@ -290,9 +318,9 @@ def step(build, settings):
     return True
 
 
-def run_once(build, settings):
+def run_once(build, settings, reconcile_now=True):
     try:
-        return step(build, settings)
+        return step(build, settings, reconcile_now)
     except OperationalError as exc:
         # The lease expires if a database outage interrupts the attempt.
         LOGGER.warning("Worker database operation failed: %s", exc)
@@ -320,9 +348,11 @@ def main():
         signal.signal(signal.SIGTERM, stop_worker)
     initialize()
     build = build_id()
+    poller = Poller(settings)
     while stop_status is None:
-        if not run_once(build, settings) and stop_status is None:
-            time.sleep(IDLE_SECONDS)
+        claimed = run_once(build, settings, poller.should_reconcile())
+        if stop_status is None:
+            poller.wait(claimed)
     raise SystemExit(stop_status)
 
 
