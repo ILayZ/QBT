@@ -21,6 +21,7 @@ services:
       <<: *app-env
       POLARS_MAX_THREADS: "1"
       QBT_SHARED_ACCESS: ${QBT_SHARED_ACCESS:-0}
+      QBT_API_CLI_CONCURRENCY: ${QBT_API_CLI_CONCURRENCY:-2}
     tmpfs:
       - /tmp:size=128m,mode=1777
     command:

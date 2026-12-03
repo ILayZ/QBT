@@ -27,7 +27,7 @@ Use the full path to `qbt_mcp.py` if the client starts in a different directory.
 | `QBT_URL` | API base URL (path prefixes such as `https://host/qbt` are preserved). Defaults to `http://127.0.0.1:8765`. |
 | `QBT_ACCOUNT_ID` | Account UUID for shared-mode HTTP Basic authentication. Requires `https://` for non-loopback hosts. |
 | `QBT_TOKEN` | Token for that account. Supply it with `QBT_ACCOUNT_ID` in shared mode. |
-| `QBT_PROJECT` | Project UUID. Required in shared mode. Unset it for the default local project. |
+| `QBT_PROJECT` | Project UUID sent by MCP. The platform returns HTTP 422 if it is missing in shared mode. Unset it for the default local project. The Python SDK example uses `QBT_PROJECT_ID`. |
 
 Upload dataset files through the platform UI or API. In the MCP client, call `list_datasets` and `get_dataset` to select an input and `list_strategies` to see the running build’s strategy catalog. Use `validate_run` to check a request and `submit_backtest` to enqueue it. Both accept the API’s `options` object and optional walk-forward `windows`. Keep the `idempotency_key` returned by `submit_backtest` (included even on error responses) to retry the same submission safely.
 

@@ -56,10 +56,14 @@ class CliConcurrencyTest(unittest.TestCase):
             slots.acquire()
             try:
                 busy = client.post("/v1/runs/validate", json=body, headers=WRITE_HEADERS)
+                upload_busy = client.post("/v1/datasets", content=FIXTURE.read_bytes() + b"\n",
+                                          headers={"Content-Type": "text/csv", **WRITE_HEADERS})
             finally:
                 slots.release()
             self.assertEqual(busy.status_code, 503, busy.text)
             self.assertEqual(busy.headers["Retry-After"], "5")
+            self.assertEqual(upload_busy.status_code, 503, upload_busy.text)
+            self.assertEqual(upload_busy.headers["Retry-After"], "5")
 
             free = client.post("/v1/runs/validate", json=body, headers=WRITE_HEADERS)
             self.assertEqual(free.status_code, 200, free.text)
