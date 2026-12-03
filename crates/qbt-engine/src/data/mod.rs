@@ -39,6 +39,34 @@ pub enum Timeframe {
 }
 
 impl Timeframe {
+    pub(crate) fn validate_gap(
+        self,
+        previous: DateTime<Utc>,
+        next: DateTime<Utc>,
+        position: usize,
+        allow_gaps: bool,
+    ) -> Result<()> {
+        let gap = next - previous;
+        let spaced = if allow_gaps {
+            let step_nanos = self.seconds() * 1_000_000_000;
+            gap.num_nanoseconds()
+                .is_some_and(|nanos| nanos % step_nanos == 0)
+        } else {
+            gap == Duration::seconds(self.seconds())
+        };
+        if !spaced {
+            let interval = if self.is_hourly() {
+                "hourly"
+            } else {
+                self.as_str()
+            };
+            bail!(
+                "Bar {position}: expected consecutive {interval} bars, found {previous} followed by {next}"
+            );
+        }
+        Ok(())
+    }
+
     const ALL: [Self; 7] = [
         Self::M1,
         Self::M5,
@@ -139,6 +167,32 @@ impl Bar {
     }
 }
 
+impl Bar {
+    pub(crate) fn validate(&self, position: usize) -> Result<()> {
+        for (name, value) in [
+            ("open", self.open),
+            ("high", self.high),
+            ("low", self.low),
+            ("close", self.close),
+        ] {
+            ensure!(
+                value.is_finite() && value > 0.0,
+                "Bar {position}: {name} must be finite and positive (found {value})"
+            );
+        }
+        ensure!(
+            self.low <= self.open.min(self.close) && self.high >= self.open.max(self.close),
+            "Bar {position}: low and high must bound open and close"
+        );
+        ensure!(
+            self.volume.is_finite() && self.volume >= 0.0,
+            "Bar {position}: volume must be finite and nonnegative (found {})",
+            self.volume
+        );
+        Ok(())
+    }
+}
+
 /// Price series for a symbol
 #[derive(Debug, Clone)]
 pub struct PriceSeries {
@@ -165,8 +219,6 @@ impl PriceSeries {
 
     fn validate_spacing(&self, timeframe: Timeframe, allow_gaps: bool) -> Result<()> {
         ensure!(!self.is_empty(), "Price series has no bars");
-        let step = Duration::seconds(timeframe.seconds());
-        let step_nanos = timeframe.seconds() * 1_000_000_000;
         for (i, pair) in self.bars.windows(2).enumerate() {
             let [previous, next] = [pair[0].timestamp, pair[1].timestamp];
             let position = i + 2;
@@ -178,50 +230,14 @@ impl PriceSeries {
                 next > previous,
                 "Bar {position}: timestamp {next} is out of order after {previous}"
             );
-            let gap = next - previous;
-            let spaced = if allow_gaps {
-                gap.num_nanoseconds()
-                    .is_some_and(|nanos| nanos % step_nanos == 0)
-            } else {
-                gap == step
-            };
-            if !spaced {
-                let interval = if timeframe.is_hourly() {
-                    "hourly"
-                } else {
-                    timeframe.as_str()
-                };
-                bail!(
-                    "Bar {position}: expected consecutive {interval} bars, found {previous} followed by {next}"
-                );
-            }
+            timeframe.validate_gap(previous, next, position, allow_gaps)?;
         }
         Ok(())
     }
 
     fn validate_values(&self) -> Result<()> {
         for (i, bar) in self.bars.iter().enumerate() {
-            let position = i + 1;
-            for (name, value) in [
-                ("open", bar.open),
-                ("high", bar.high),
-                ("low", bar.low),
-                ("close", bar.close),
-            ] {
-                ensure!(
-                    value.is_finite() && value > 0.0,
-                    "Bar {position}: {name} must be finite and positive (found {value})"
-                );
-            }
-            ensure!(
-                bar.low <= bar.open.min(bar.close) && bar.high >= bar.open.max(bar.close),
-                "Bar {position}: low and high must bound open and close"
-            );
-            ensure!(
-                bar.volume.is_finite() && bar.volume >= 0.0,
-                "Bar {position}: volume must be finite and nonnegative (found {})",
-                bar.volume
-            );
+            bar.validate(i + 1)?;
         }
         Ok(())
     }
