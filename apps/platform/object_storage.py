@@ -15,6 +15,37 @@ DATASET_MEDIA_TYPES = {"csv": "text/csv", "parquet": "application/vnd.apache.par
 class StorageError(Exception):
     """The configured backend could not complete an operation safely."""
 
+    def __init__(self, message, *, operation="unknown", failure="unknown"):
+        super().__init__(message)
+        self.operation = operation
+        self.failure = failure
+
+    def log_details(self):
+        # Log only categories defined here or by trusted SDK exception types, never
+        # exception messages, endpoint URLs, request headers, or response bodies.
+        return {
+            "storage_operation": self.operation,
+            "storage_failure": self.failure,
+            "exception_type": type(self.__cause__ or self).__name__,
+        }
+
+
+def client_failure(error):
+    # S3-compatible endpoints may supply arbitrary error codes and messages.
+    # Convert HTTP status to a fixed category instead of logging values verbatim.
+    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status in (401, 403):
+        return "access_denied"
+    if status == 404:
+        return "not_found"
+    if status == 412:
+        return "precondition_failed"
+    if status == 429:
+        return "throttled"
+    if isinstance(status, int) and 500 <= status < 600:
+        return "service_unavailable"
+    return "service_error"
+
 
 class Reference(NamedTuple):
     key: str
@@ -28,41 +59,42 @@ class S3Store:
         self.bucket = bucket
 
     @contextmanager
-    def _operation(self):
+    def _operation(self, operation):
         from botocore.exceptions import BotoCoreError, ClientError
 
         try:
             yield
         except (BotoCoreError, ClientError, OSError) as exc:
             # SDK diagnostics can contain endpoint URLs or credential details.
-            raise StorageError("Object storage operation failed") from exc
+            failure = client_failure(exc) if isinstance(exc, ClientError) else "transport_or_sdk"
+            raise StorageError("Object storage operation failed", operation=operation, failure=failure) from exc
 
     def put(self, key, content, media_type, attachment=None):
         headers = {"ContentType": media_type, "CacheControl": "private, no-store"}
         if attachment is not None:
             headers["ContentDisposition"] = f'attachment; filename="{attachment}"'
-        with self._operation():
+        with self._operation("put"):
             self.client.put_object(Bucket=self.bucket, Key=key, Body=content,
                                    IfNoneMatch="*", **headers)
 
     def read(self, reference):
-        with self._operation():
+        with self._operation("read"):
             result = self.client.get_object(Bucket=self.bucket, Key=reference.key)
             with result["Body"] as body:
                 if result["ContentLength"] != reference.size:
-                    raise StorageError("Object size verification failed")
+                    raise StorageError("Object size verification failed", operation="read", failure="size_mismatch")
                 content = body.read(reference.size + 1)
         verify(content, reference)
         return content
 
     def signed_url(self, key):
-        with self._operation():
+        with self._operation("sign"):
             return self.client.generate_presigned_url(
                 "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=LINK_SECONDS,
             )
 
     def older_keys(self, prefix, cutoff):
-        with self._operation():
+        with self._operation("list"):
             pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
             for page in pages:
                 for item in page.get("Contents", ()):
@@ -70,7 +102,7 @@ class S3Store:
                         yield item["Key"]
 
     def delete(self, key):
-        with self._operation():
+        with self._operation("delete"):
             self.client.delete_object(Bucket=self.bucket, Key=key)
 
 
@@ -91,7 +123,9 @@ def _s3_store(bucket, endpoint):
             ),
         )
     except (BotoCoreError, ClientError, OSError, ValueError) as exc:
-        raise StorageError("Object storage configuration failed") from exc
+        raise StorageError(
+            "Object storage configuration failed", operation="configure", failure="invalid_configuration",
+        ) from exc
     return S3Store(client, bucket)
 
 
@@ -103,7 +137,7 @@ def configured_store():
 def require_store():
     store = configured_store()
     if store is None:
-        raise StorageError("Object storage is not configured")
+        raise StorageError("Object storage is not configured", operation="configure", failure="not_configured")
     return store
 
 
@@ -172,7 +206,7 @@ def object_lock(db, key, *, try_lock=False):
 
 def verify(content, reference):
     if len(content) != reference.size or hashlib.sha256(content).hexdigest() != reference.sha256:
-        raise StorageError("Object checksum verification failed")
+        raise StorageError("Object checksum verification failed", operation="read", failure="checksum_mismatch")
 
 
 def stage(db, store, key, content, media_type, *, attachment=None):

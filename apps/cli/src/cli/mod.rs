@@ -1,3 +1,5 @@
+mod portfolio;
+
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{
@@ -33,6 +35,8 @@ pub struct Cli {
 pub enum Command {
     /// Run a backtest on a price series
     Run(RunArgs),
+    /// Backtest multiple symbols on one shared cash account
+    Portfolio(portfolio::PortfolioArgs),
     /// Validate and describe an OHLCV dataset
     InspectDataset(InspectDatasetArgs),
     /// Validate a legacy bar rule or rule document

@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::SecondsFormat;
 use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
 use qbt_engine::metrics::ProfitFactor;
+use qbt_engine::portfolio::LegSummary;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,18 @@ pub struct ReportData {
     single_equity: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_summary: Option<WindowSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legs: Vec<LegReport>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegReport {
+    symbol: String,
+    strategy: String,
+    final_quantity: f64,
+    final_value: f64,
+    executed_orders: usize,
+    skipped_buys: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,7 +163,28 @@ impl ReportData {
             quote_currency: quote_currency.map(str::to_owned),
             single_equity,
             window_summary: None,
+            legs: Vec::new(),
         })
+    }
+
+    pub fn portfolio<'a>(
+        result: &BacktestResult,
+        legs: impl IntoIterator<Item = (&'a LegSummary, &'a str)>,
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        let mut report = Self::with_currency(std::slice::from_ref(result), false, quote_currency)?;
+        report.legs = legs
+            .into_iter()
+            .map(|(leg, strategy)| LegReport {
+                symbol: leg.symbol.clone(),
+                strategy: strategy.to_owned(),
+                final_quantity: leg.final_quantity,
+                final_value: leg.final_value,
+                executed_orders: leg.executed_orders,
+                skipped_buys: leg.skipped_buys,
+            })
+            .collect();
+        Ok(report)
     }
 
     pub fn walk_forward(result: &WalkForwardResult, quote_currency: Option<&str>) -> Result<Self> {
@@ -190,6 +224,7 @@ impl ReportData {
             comparison_baseline: None,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity: None,
+            legs: Vec::new(),
             window_summary: Some(WindowSummary {
                 mean_return: result.total_oos_return,
                 includes_external_flows: result
@@ -260,9 +295,37 @@ impl ReportData {
             .map(PortfolioReport::render)
             .collect();
 
+        let legs = if self.legs.is_empty() {
+            String::new()
+        } else {
+            let rows = self.legs.iter().map(|leg| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2} {}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&leg.symbol),
+                    escape_html(&leg.strategy),
+                    if leg.final_quantity != 0.0 && leg.final_quantity.abs() < 1e-8 {
+                        format!("{:.8e}", leg.final_quantity)
+                    } else {
+                        format!("{:.8}", leg.final_quantity)
+                    },
+                    leg.final_value,
+                    escape_html(unit),
+                    leg.executed_orders,
+                    leg.skipped_buys,
+                )
+            }).collect::<String>();
+            format!(
+                "\n<section class=\"report-section\"><h2>Legs</h2><table><thead><tr>\
+                <th>Symbol</th><th>Strategy</th><th>Final quantity</th><th>Final value</th>\
+                <th>Executed orders</th><th>Skipped buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
+            )
+        };
+
         Ok(report_page(
             "QBT Report",
-            &format!("    {comparison}\n    {single_chart}\n    {window_summary}\n    {sections}"),
+            &format!(
+                "    {comparison}\n    {single_chart}\n    {window_summary}\n    {sections}{legs}"
+            ),
             "",
         ))
     }

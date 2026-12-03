@@ -5,6 +5,8 @@ x-app: &app
   environment: &app-env
     DATABASE_URL: postgresql://qbt:${QBT_DB_PASSWORD:-qbt-local}@postgres/qbt
     PGCONNECT_TIMEOUT: "3"
+    QBT_LOG_FORMAT: ${QBT_LOG_FORMAT:-text}
+    QBT_LOG_LEVEL: ${QBT_LOG_LEVEL:-INFO}
   restart: unless-stopped
   init: true
   read_only: true
@@ -39,6 +41,7 @@ services:
       - "1"
       - --limit-concurrency
       - "32"
+      - --no-access-log
     networks: [default, backend]
     ports:
       - "127.0.0.1:${QBT_PORT:-8765}:8765"
@@ -46,7 +49,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/healthz', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/readyz', timeout=3).close()"]
       interval: 5s
       timeout: 4s
       retries: 10
