@@ -1,4 +1,3 @@
-import hashlib
 import json
 import math
 import os
@@ -19,12 +18,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Stric
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
-from projects import AccountID, ProjectID, access_mode, router
+from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, inspect_dataset, store_dataset
+from projects import AccountID, ProjectID, router
 from shared import (
     ARTIFACTS,
     BINARY,
     DATASET_LABEL_PATTERN,
     MAX_DATASET_BYTES,
+    access_mode,
     build_id,
     connect,
     initialize,
@@ -33,14 +34,10 @@ from shared import (
 )
 
 MAX_BYTES = MAX_DATASET_BYTES
-OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
-TIMESTAMP_EXAMPLE = "2024-01-01T00:00:00Z"
 DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
 }
-DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation", "source")
-DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 UI_CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'"
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -244,6 +241,11 @@ app = FastAPI(title="QBT platform", lifespan=lifespan)
 app.include_router(router)
 
 
+@app.exception_handler(DatasetError)
+async def dataset_error(_request, error):
+    return JSONResponse({"detail": error.detail}, status_code=error.status, headers=error.headers)
+
+
 @app.exception_handler(storage.StorageError)
 async def storage_unavailable(_request, _error):
     return JSONResponse({"detail": "Object storage unavailable"}, status_code=503, headers=PRIVATE_HEADERS)
@@ -289,105 +291,6 @@ def run_options():
     return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG}
 
 
-def inspect_dataset(content, file_format):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / f"input.{file_format}"
-        path.write_bytes(content)
-        try:
-            command = [str(BINARY), "inspect-dataset", "--input", str(path)]
-            settings = dict(capture_output=True, text=True, errors="replace", timeout=30,
-                            env={**os.environ, "RUST_BACKTRACE": "0"})
-            with cli_slot():
-                result = subprocess.run([*command, "--timeframe", "auto"], **settings)
-                if result.returncode and result.stderr.startswith((
-                    "Error: At least two bars are required", "Error: Unsupported bar gap",
-                )):
-                    # Preserve single-bar uploads and the original hourly validation diagnostics.
-                    result = subprocess.run(command, **settings)
-        except subprocess.TimeoutExpired as exc:
-            raise HTTPException(503, "Dataset validation timed out") from exc
-    if result.returncode:
-        diagnostic = result.stderr.removeprefix("Error: ").strip()
-        summary = diagnostic.split("\n\nCaused by:", 1)[0]
-        if summary.startswith("Missing ") and summary.endswith(" column"):
-            diagnostic = f"{summary}. Use these exact lowercase column names: {OHLCV_COLUMNS}."
-        elif summary.endswith(": invalid timestamp"):
-            timestamp_type = "an ISO 8601 timestamp" if file_format == "csv" else "a datetime column or ISO 8601 text"
-            diagnostic = f"{summary}. Use {timestamp_type}, for example {TIMESTAMP_EXAMPLE}."
-        elif not diagnostic.startswith(("Bar ", "Price series")) and not summary.endswith("must be numeric"):
-            export = "a comma-separated CSV with a header row" if file_format == "csv" else "a Parquet file"
-            diagnostic = f"Export the data as {export} with these columns: {OHLCV_COLUMNS}.\n{diagnostic}".strip()
-        raise HTTPException(422, diagnostic[:2000])
-    return json.loads(result.stdout)
-
-
-def dataset_metadata(row):
-    validation = row.pop("validation")
-    return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
-
-
-def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas, *, source=None):
-    dataset_id = hashlib.sha256(content).hexdigest()
-    with connect() as db:
-        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                         (project_id, dataset_id)).fetchone()
-    if row and row["format"] == file_format and row["validation"] is not None:
-        if symbol is None and quote_currency is None and (source is None or row["source"] is not None):
-            return dataset_metadata(row)
-        validation = row["validation"]
-    else:
-        validation = inspect_dataset(content, file_format)
-
-    store = storage.configured_store() if row is None else None
-    with connect() as db, db.transaction():
-        if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
-                       (str(project_id), "project-quota"))
-            exists = db.execute("SELECT 1 FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                                (project_id, dataset_id)).fetchone()
-            if exists is None:
-                stored = db.execute("""
-                    SELECT count(*) AS dataset_count,
-                           COALESCE(sum(COALESCE(object_size, octet_length(csv))), 0) AS dataset_bytes
-                    FROM qbt_datasets WHERE project_id = %s
-                """, (project_id,)).fetchone()
-                dataset_limit = quotas["datasets"]
-                if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
-                    raise HTTPException(409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded")
-                byte_limit = quotas["dataset_bytes"]
-                if byte_limit is not None and stored["dataset_bytes"] + len(content) > byte_limit:
-                    raise HTTPException(413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded")
-        ref = (None, None, None)
-        if store is not None:
-            key = storage.dataset_key(db, project_id, dataset_id)
-            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
-            content = None
-
-        # Backfill metadata even if a concurrent upload recorded the hash.
-        # Keep the winning immutable bytes and let collection remove a losing upload.
-        row = db.execute(f"""
-            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation, source,
-                                      {storage.REFERENCE_FIELDS})
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (project_id, id) DO UPDATE SET
-                format = EXCLUDED.format,
-                symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
-                quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
-                validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation),
-                source = COALESCE(qbt_datasets.source, EXCLUDED.source)
-            WHERE (qbt_datasets.validation IS NULL OR qbt_datasets.format = EXCLUDED.format)
-                AND (qbt_datasets.symbol IS NULL OR EXCLUDED.symbol IS NULL
-                     OR qbt_datasets.symbol = EXCLUDED.symbol)
-                AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
-                     OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
-            RETURNING {DATASET_FIELDS}
-        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
-              Jsonb(source) if source is not None else None, *ref)).fetchone()
-        if row is None:
-            raise HTTPException(409, "Conflicting metadata for this dataset")
-    return dataset_metadata(row)
-
-
 @app.post("/v1/datasets", status_code=201)
 async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None):
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -402,7 +305,7 @@ async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel =
     if not content:
         raise HTTPException(422, "Empty dataset")
     return await run_in_threadpool(store_dataset, project_id, bytes(content), file_format, symbol, quote_currency,
-                                   request.app.state.project_quotas)
+                                   request.app.state.project_quotas, cli_slot=cli_slot)
 
 
 @app.get("/v1/datasets")

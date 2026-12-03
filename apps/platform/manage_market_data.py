@@ -7,8 +7,7 @@ import re
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import HTTPException
-
+from datasets import DatasetError, store_dataset
 from market_data import (
     BinanceSpotKlines,
     EPOCH,
@@ -18,10 +17,10 @@ from market_data import (
     to_csv,
     validate_time_range,
 )
-from projects import access_mode
 from shared import (
     DATASET_LABEL_PATTERN,
     MAX_DATASET_BYTES,
+    access_mode,
     connect,
     initialize,
     project_quotas,
@@ -61,7 +60,7 @@ def import_snapshot(args, *, now_ms=None):
     initialize()
     with connect() as db:
         if db.execute("SELECT 1 FROM qbt_projects WHERE id = %s", (args.project,)).fetchone() is None:
-            raise HTTPException(404, "Unknown project")
+            raise ImportFailed("Unknown project")
 
     adapter = BinanceSpotKlines()
     candles = adapter.fetch(args.symbol, args.interval, start_ms, end_ms, now_ms=now_ms)
@@ -69,7 +68,7 @@ def import_snapshot(args, *, now_ms=None):
         raise ImportFailed("Binance returned no candles in the requested range")
     content = to_csv(candles)
     if len(content) > MAX_DATASET_BYTES:
-        raise HTTPException(413, "Dataset exceeds 8 MiB")
+        raise ImportFailed("Dataset exceeds 8 MiB")
     source = {
         "adapter": adapter.id,
         "adapter_version": adapter.version,
@@ -82,8 +81,6 @@ def import_snapshot(args, *, now_ms=None):
         "rows": len(candles),
         "sha256": hashlib.sha256(content).hexdigest(),
     }
-
-    from api import store_dataset
 
     quotas = project_quotas(access_mode())
     return store_dataset(args.project, content, "csv", args.dataset_symbol, args.quote_currency, quotas,
@@ -108,7 +105,7 @@ def main(argv=None, *, now_ms=None):
         result = import_snapshot(args, now_ms=now_ms)
     except (ImportFailed, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    except HTTPException as exc:
+    except DatasetError as exc:
         parser.exit(1, f"{exc.detail}\n")
     print(json.dumps(result))
 
