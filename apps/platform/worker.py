@@ -263,9 +263,12 @@ def process(run, settings):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            if simulate(run, work, settings):
+            if not simulate(run, work, settings):
+                LOGGER.warning("Lost lease for run %s", run["id"])
+            else:
                 error_class = "publication"
-                finish(run, work, settings=settings)
+                if not finish(run, work, settings=settings):
+                    LOGGER.warning("Lost lease for run %s", run["id"])
     except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
         LOGGER.warning("Worker object operation failed for run %s: %s", run["id"], exc)
@@ -281,7 +284,29 @@ def stop_worker(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def step(build, settings):
+    reconcile(build, settings.lease)
+    run = claim(build, settings.lease)
+    if run is None:
+        return False
+    process(run, settings)
+    return True
+
+
+def run_once(build, settings):
+    try:
+        return step(build, settings)
+    except OperationalError as exc:
+        # The lease expires if a database outage interrupts the attempt.
+        LOGGER.warning("Worker database operation failed: %s", exc)
+    except Exception:
+        LOGGER.exception("Worker iteration failed")
+    return False
+
+
 def main():
+    logging.basicConfig(level=os.environ.get("QBT_LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         settings = Settings.from_environment()
     except ValueError as exc:
@@ -291,16 +316,8 @@ def main():
     initialize()
     build = build_id()
     while True:
-        try:
-            reconcile(build, settings.lease)
-            run = claim(build, settings.lease)
-            if run is not None:
-                process(run, settings)
-                continue
-        except OperationalError as exc:
-            # The lease expires if a database outage interrupts the attempt.
-            LOGGER.warning("Worker database operation failed: %s", exc)
-        time.sleep(IDLE_SECONDS)
+        if not run_once(build, settings):
+            time.sleep(IDLE_SECONDS)
 
 
 if __name__ == "__main__":
