@@ -1,0 +1,5 @@
+# PYSEC-2026-1845 is fixed in 9.0.3; no compatible 8.x fix is available.
+pytest>=9.0.3,<10
+httpx2
+playwright==1.65.3
+ruff==0.17.6
