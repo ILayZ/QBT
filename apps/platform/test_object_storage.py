@@ -29,7 +29,8 @@ from psycopg.types.json import Jsonb
 import object_storage as storage
 from manage_objects import collect, migrate
 from projects import token_digest
-from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
+from shared import LOCAL_PROJECT_ID, connect, initialize
+from shared import STANDARD_ARTIFACTS as ARTIFACTS
 from worker import Settings, claim, finish, process
 
 DAY = timedelta(days=1)

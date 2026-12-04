@@ -19,7 +19,8 @@ from fastapi import HTTPException, Request
 from psycopg.errors import IntegrityError
 from psycopg.types.json import Jsonb
 
-from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
+from shared import LOCAL_PROJECT_ID, connect, initialize
+from shared import STANDARD_ARTIFACTS as ARTIFACTS
 from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
 from worker import main as worker_main
 

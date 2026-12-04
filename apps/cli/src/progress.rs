@@ -18,6 +18,17 @@ impl ProgressFile {
         }
     }
 
+    pub fn enabled(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn trial(&mut self, progress: RunProgress) {
+        if progress.completed == progress.total {
+            self.last_update = None;
+        }
+        self.write("simulating", Some(progress));
+    }
+
     pub fn simulation(&mut self, progress: RunProgress) {
         // The next stage covers metrics and rendering after measured work, and
         // only the worker can declare the run successfully published.

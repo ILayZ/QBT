@@ -371,7 +371,13 @@ pub struct SearchArgs {
     pub spec: PathBuf,
     /// output JSON result path (must not already exist)
     #[argh(option)]
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+    /// print validated resolved JSON without creating output
+    #[argh(switch)]
+    pub validate_only: bool,
+    /// bound the search space while validating for a hosted run
+    #[argh(option)]
+    pub max_candidates: Option<usize>,
     /// number of parallel workers
     #[argh(option, default = "default_workers()")]
     pub workers: usize,
@@ -883,20 +889,79 @@ impl WalkForwardArgs {
 
 impl SearchArgs {
     pub fn execute(&self) -> Result<()> {
-        distinct_paths(&[Some(&self.input), Some(&self.spec), Some(&self.output)])?;
+        distinct_paths(&[Some(&self.input), Some(&self.spec), self.output.as_deref()])?;
         anyhow::ensure!(
             (1..=MAX_WORKERS).contains(&self.workers),
             "workers must be between 1 and {MAX_WORKERS}"
         );
+        let spec: SearchSpec = serde_json::from_reader(std::fs::File::open(&self.spec)?)?;
+        let series =
+            PriceSeries::from_path_with(&self.input, "DATA".to_owned(), spec.config.timeframe)?;
+        if self.validate_only {
+            anyhow::ensure!(
+                self.output.is_none(),
+                "--validate-only does not write --output"
+            );
+            anyhow::ensure!(!series.bars.is_empty(), "Price series has no bars");
+            spec.shape(self.max_candidates)?;
+            if self.max_candidates.is_some() {
+                anyhow::ensure!(
+                    !spec.space.is_empty(),
+                    "Parameter search requires at least one search dimension"
+                );
+                let slices = spec
+                    .domain_values()?
+                    .iter()
+                    .skip(2)
+                    .map(Vec::len)
+                    .product::<usize>();
+                anyhow::ensure!(
+                    slices <= qbt_report::search::MAX_SLICES,
+                    "Too many default heatmap slices ({slices}); narrow the search space"
+                );
+            }
+            println!("{}", serde_json::to_string(&spec)?);
+            return Ok(());
+        }
+        let output_path = self.output.as_ref().context("Search requires --output")?;
         anyhow::ensure!(
-            !self.output.try_exists()?,
+            self.max_candidates.is_none(),
+            "--max-candidates requires --validate-only"
+        );
+        anyhow::ensure!(
+            !output_path.try_exists()?,
             "Choose a new search output path"
         );
-        let spec: SearchSpec = serde_json::from_reader(std::fs::File::open(&self.spec)?)?;
-        let series = PriceSeries::from_path(&self.input, "DATA".to_owned())?;
+        use qbt_engine::run::{ProgressUnit, RunProgress};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut progress = ProgressFile::from_environment();
+        let stats = if progress.enabled() {
+            let (_, total) = spec.shape(None)?;
+            progress.trial(RunProgress {
+                unit: ProgressUnit::Trials,
+                completed: 0,
+                total,
+            });
+            Some((Mutex::new(progress), AtomicUsize::new(0), total))
+        } else {
+            None
+        };
         let backtester = Backtester::new(spec.config.clone());
         let outcome = run_trials(&spec, self.workers, |strategy| {
-            backtester.run_with_budget(&series, strategy, &spec.budget, |_| Ok(()))
+            let result = backtester.run_with_budget(&series, strategy, &spec.budget, |_| Ok(()));
+            if let Some((file, done, total)) = &stats {
+                let mut file = file.lock().expect("search progress writer");
+                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                file.trial(RunProgress {
+                    unit: ProgressUnit::Trials,
+                    completed,
+                    total: *total,
+                });
+            }
+            result
         })?;
         let output = SearchOutput {
             version: 1,
@@ -923,7 +988,7 @@ impl SearchArgs {
         let mut file = std::fs::File::options()
             .write(true)
             .create_new(true)
-            .open(&self.output)
+            .open(output_path)
             .context("Choose a new search output path")?;
         use std::io::Write;
         file.write_all(&json)?;
