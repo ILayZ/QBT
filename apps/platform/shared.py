@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -25,6 +27,42 @@ PROJECT_QUOTA_DEFAULTS = {
     "dataset_bytes": ("QBT_MAX_DATASET_BYTES_PER_PROJECT", 1024 * 1024 * 1024),
     "active_runs": ("QBT_MAX_ACTIVE_RUNS_PER_PROJECT", 10),
 }
+
+
+LOG_FIELDS = (
+    "request_id", "run_id", "project_id", "method", "route", "status", "duration_seconds", "error_class",
+    "exception_type", "storage_operation", "storage_failure",
+)
+_build_fingerprint = None
+
+
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record):
+        payload = {
+            "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+            "level": record.levelname, "logger": record.name, "msg": record.getMessage(),
+        }
+        payload.update({key: getattr(record, key) for key in LOG_FIELDS if hasattr(record, key)})
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, default=str)
+
+
+class TextLogFormatter(logging.Formatter):
+    def format(self, record):
+        fields = "".join(f" {key}={getattr(record, key)}" for key in LOG_FIELDS if hasattr(record, key))
+        return super().format(record) + fields
+
+
+def configure_logging(logger):
+    logger.setLevel(os.environ.get("QBT_LOG_LEVEL", "INFO"))
+    formatter = JsonLogFormatter() if os.environ.get("QBT_LOG_FORMAT") == "json" else TextLogFormatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(formatter)
+    logger.handlers[:] = [handler]
+    logger.propagate = False
 
 
 def access_mode():
@@ -59,8 +97,17 @@ def project_quotas(shared_access):
 
 
 def build_id():
+    global _build_fingerprint
     with BINARY.open("rb") as binary:
-        return hashlib.file_digest(binary, "sha256").hexdigest()
+        stat = os.fstat(binary.fileno())
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        cached = _build_fingerprint
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+        # Assign as one tuple so concurrent readiness probes always read a matched pair.
+        _build_fingerprint = (identity, digest)
+        return digest
 
 
 def connect(**kwargs):

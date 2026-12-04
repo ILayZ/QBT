@@ -77,13 +77,15 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
 Access = Annotated[ProjectAccess, Depends(authorize_project)]
 
 
-def require_project(access: Access):
+def require_project(request: Request, access: Access):
+    request.state.project_id = access.id
     return access.id
 
 
-def require_owner(access: Access):
+def require_owner(request: Request, access: Access):
     if access.role != "owner":
         raise HTTPException(403, "Project owner required")
+    request.state.project_id = access.id
     return access.id
 
 
@@ -136,5 +138,7 @@ def revoke_member(project_id: OwnerProjectID, account_id: UUID):
         if db.execute("SELECT 1 FROM qbt_projects WHERE id = %s AND owner_id = %s",
                       (project_id, account_id)).fetchone():
             raise HTTPException(409, "The project owner cannot be removed")
-        db.execute("DELETE FROM qbt_project_members WHERE project_id = %s AND account_id = %s", (project_id, account_id))
+        db.execute(
+            "DELETE FROM qbt_project_members WHERE project_id = %s AND account_id = %s", (project_id, account_id),
+        )
     return Response(status_code=204)

@@ -18,6 +18,29 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  python-lint:
+    name: Python lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check Python
+        run: |
+          ruff_lock=$(mktemp)
+          trap 'rm -f "$ruff_lock"' EXIT
+          awk '
+            /^ruff==/ { found = 1 }
+            found && (/^ruff==/ || /^[[:space:]]+--hash=/) { print; next }
+            found { exit }
+          ' apps/platform/requirements-dev.lock > "$ruff_lock"
+          test -s "$ruff_lock"
+          python -m pip install --require-hashes --no-deps -r "$ruff_lock"
+          ruff check apps sdk scripts
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest
@@ -39,6 +62,7 @@ jobs:
         run: |
           python -m pip install pip-audit==2.10.1
           pip-audit --require-hashes --disable-pip -r apps/platform/requirements.lock
+          pip-audit --require-hashes --disable-pip -r apps/platform/requirements-dev.lock
 
   build:
     name: Build & Test
@@ -60,7 +84,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -116,7 +140,7 @@ jobs:
           sudo apt-get install -y -qq libfontconfig1-dev > /dev/null
 
       - name: Download CLI from Build & Test
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: qbt-ci-cli
           path: target/release
@@ -133,35 +157,13 @@ jobs:
           cache: pip
           cache-dependency-path: |
             apps/platform/requirements.lock
+            apps/platform/requirements-dev.lock
             sdk/python/pyproject.toml
 
-      - name: Verify API and worker against CLI artifacts
-        env:
-          DATABASE_URL: postgresql://postgres:qbt@127.0.0.1:5432/qbt
+      - name: Install locked platform dependencies
         run: |
           python -m pip install --require-hashes -r apps/platform/requirements.lock
-          python -m pip install playwright==1.65.3
-          python apps/platform/test_datasets.py
-          python -m uvicorn api:app --app-dir apps/platform --host 127.0.0.1 --port 8765 &
-          api_pid=$!
-          python apps/platform/worker.py &
-          worker_pid=$!
-          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true' EXIT
-          python apps/platform/test_http.py
-          python apps/platform/test_market_data.py
-          python -m pip install -e sdk/python
-          python sdk/python/tests/test_client.py
-          python sdk/python/tests/test_live.py
-          python -m pip install -r apps/mcp/requirements.txt
-          python apps/mcp/test_mcp.py
-          python apps/platform/test_browser.py
-          python apps/platform/test_cancel.py
-          python apps/platform/test_worker_recovery.py
-          python apps/platform/test_stale_builds.py
-          python apps/platform/test_retention.py
-          python apps/platform/test_worker_poll.py
-          python apps/platform/test_project_isolation.py
-          python apps/platform/test_cli_concurrency.py
+          python -m pip install --require-hashes -r apps/platform/requirements-dev.lock
 
       - name: Verify private object publication and signed link expiration
         env:
@@ -172,7 +174,6 @@ jobs:
           AWS_SECRET_ACCESS_KEY: qbt-ci-test-only-secret
           AWS_DEFAULT_REGION: us-east-1
         run: |
-          python -m pip install 'httpx>=0.27,<1'
           storage_dir=$(mktemp -d)
           cd "$storage_dir"
           curl -fLsS --retry 3 -o rustfs.zip \
@@ -189,7 +190,23 @@ jobs:
           curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
             "$QBT_TEST_OBJECT_ENDPOINT/health" || { cat "$storage_dir/rustfs.log"; exit 1; }
           python -c 'import boto3, os; boto3.client("s3", endpoint_url=os.environ["QBT_TEST_OBJECT_ENDPOINT"]).create_bucket(Bucket=os.environ["QBT_TEST_OBJECT_BUCKET"])'
-          python apps/platform/test_object_storage.py -v
+          QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m s3
+
+      - name: Verify API and worker against CLI artifacts
+        env:
+          DATABASE_URL: postgresql://postgres:qbt@127.0.0.1:5432/qbt
+        run: |
+          python -m uvicorn api:app --app-dir apps/platform --host 127.0.0.1 --port 8765 &
+          api_pid=$!
+          python apps/platform/worker.py &
+          worker_pid=$!
+          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true' EXIT
+          QBT_TEST_REUSE_SERVICES=1 QBT_TEST_FORBID_SKIPS=1 python -m pytest apps/platform -rs -m "not compose and not s3"
+          python -m pip install -e sdk/python
+          python sdk/python/tests/test_client.py
+          python sdk/python/tests/test_live.py
+          python -m pip install -r apps/mcp/requirements.txt
+          python apps/mcp/test_mcp.py
 
       - name: Save sample comparison report and order journal
         uses: actions/upload-artifact@v4

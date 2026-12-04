@@ -6,9 +6,13 @@ license.workspace = true
 
 [dependencies]
 # Data handling
-polars = { version = "0.42", default-features = false, features = ["csv", "parquet", "dtype-datetime", "temporal"] }
+csv = "1.4"
+arrow-array = "59"
+arrow-cast = "59"
+arrow-schema = "59"
+parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd", "flate2-rust_backend", "lz4", "brotli"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow.workspace = true
 # Parallel processing

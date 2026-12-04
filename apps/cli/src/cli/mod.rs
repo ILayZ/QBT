@@ -1,7 +1,9 @@
+mod portfolio;
+
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{
-    BacktestConfig, Backtester, BuyBudget, ExecutionPolicy, WalkForwardConfig,
+    BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, WalkForwardConfig,
 };
 use qbt_engine::data::{PriceSeries, Timeframe};
 use qbt_engine::run::{BUILTINS, RunSpec, builtin_strategy_for};
@@ -12,7 +14,7 @@ use qbt_engine::strategy::catalog::{
 };
 use qbt_engine::strategy::{BarRule, Strategy, dsl};
 use qbt_report::json::DatasetMetadata;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -33,8 +35,12 @@ pub struct Cli {
 pub enum Command {
     /// Run a backtest on a price series
     Run(RunArgs),
+    /// Backtest multiple symbols on one shared cash account
+    Portfolio(portfolio::PortfolioArgs),
     /// Validate and describe an OHLCV dataset
     InspectDataset(InspectDatasetArgs),
+    /// Validate a legacy bar rule or rule document
+    ValidateRule(ValidateRuleArgs),
     /// Replay a saved run
     Replay(ReplayArgs),
     /// Evaluate fixed parameters across independent time windows
@@ -56,6 +62,9 @@ pub struct RunArgs {
     /// input CSV or Parquet file (OHLCV)
     #[argh(option)]
     pub input: PathBuf,
+    /// external deposits and withdrawals CSV (timestamp,amount)
+    #[argh(option)]
+    pub cash_flows: Option<PathBuf>,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -149,6 +158,63 @@ pub struct InspectDatasetArgs {
     pub timeframe: String,
 }
 
+/// Print validation results for a legacy bar rule or qbt.rule document
+#[derive(FromArgs)]
+#[argh(subcommand, name = "validate-rule")]
+pub struct ValidateRuleArgs {
+    /// rule JSON file
+    #[argh(option)]
+    pub input: PathBuf,
+}
+
+impl ValidateRuleArgs {
+    pub fn execute(&self) -> Result<()> {
+        let text = std::fs::read_to_string(&self.input)
+            .with_context(|| format!("Open rule {}", self.input.display()))?;
+        let (valid, errors, warm_up) = match serde_json::from_str::<Value>(&text) {
+            Err(error) => (
+                false,
+                vec![json!({"path": "", "message": error.to_string()})],
+                Value::Null,
+            ),
+            Ok(value) if value.get("schema").is_some() => match dsl::parse(&text) {
+                Ok(document) => (true, Vec::new(), json!(document.warm_up())),
+                Err(errors) => (
+                    false,
+                    errors
+                        .into_iter()
+                        .map(|error| json!({"path": error.path, "message": error.message}))
+                        .collect(),
+                    Value::Null,
+                ),
+            },
+            Ok(_) => match serde_json::from_str::<BarRule>(&text) {
+                Ok(rule) => match rule.validate() {
+                    Ok(()) => (true, Vec::new(), Value::Null),
+                    Err(error) => (
+                        false,
+                        vec![json!({"path": "", "message": error.to_string()})],
+                        Value::Null,
+                    ),
+                },
+                Err(error) => (
+                    false,
+                    vec![json!({"path": "", "message": error.to_string()})],
+                    Value::Null,
+                ),
+            },
+        };
+        println!(
+            "{}",
+            json!({"valid": valid, "errors": errors, "warm_up": warm_up})
+        );
+        if !valid {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
+}
+
 impl InspectDatasetArgs {
     pub fn execute(&self) -> Result<()> {
         let symbol = "DATA".to_owned();
@@ -212,6 +278,9 @@ pub struct WalkForwardArgs {
     /// input CSV or Parquet file
     #[argh(option)]
     pub input: PathBuf,
+    /// external deposits and withdrawals CSV (timestamp,amount)
+    #[argh(option)]
+    pub cash_flows: Option<PathBuf>,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -535,6 +604,12 @@ impl RunArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                cash_flows: self
+                    .cash_flows
+                    .as_deref()
+                    .map(CashFlow::from_csv)
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -556,6 +631,7 @@ impl RunArgs {
         distinct_paths(&[
             self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
+            self.cash_flows.as_deref(),
             Some(&self.output),
             self.ledger.as_deref(),
             self.save_manifest.as_deref(),
@@ -730,6 +806,7 @@ impl WalkForwardArgs {
         distinct_paths(&[
             self.strategy.strip_prefix('@').map(Path::new),
             Some(&self.input),
+            self.cash_flows.as_deref(),
             Some(&self.output),
             self.summary.as_deref(),
         ])?;
@@ -758,6 +835,12 @@ impl WalkForwardArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                cash_flows: self
+                    .cash_flows
+                    .as_deref()
+                    .map(CashFlow::from_csv)
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
@@ -899,7 +982,7 @@ fn render_windows(
             .iter()
             .zip(&result.bounds)
             .map(|(run, bounds)| {
-                json!({
+                let mut window = json!({
                     "bounds": bounds, "strategy": run.strategy_name,
                     "initial_capital": run.initial_capital, "final_equity": run.final_value,
                     "total_return": run.total_return, "max_drawdown": run.max_drawdown,
@@ -907,7 +990,11 @@ fn render_windows(
                     "calmar_ratio": run.calmar_ratio, "win_rate": run.win_rate,
                     "profit_factor": run.profit_factor, "completed_trades": run.num_trades,
                     "executed_orders": run.executed_orders
-                })
+                });
+                if let Some(metrics) = &run.cash_flow_metrics {
+                    window["cash_flows"] = json!(metrics);
+                }
+                window
             })
             .collect();
         let mut data = json!({
