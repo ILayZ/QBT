@@ -429,7 +429,7 @@ mod tests {
         };
         let config = shocked(&baseline, &scenario)?;
         assert_eq!(config.slippage.to_bits(), baseline.slippage.to_bits());
-        let strategy = build_strategy("DCA", &BTreeMap::new(), None)?;
+        let strategy = builtin_strategy_for("DCA", &Default::default(), baseline.timeframe)?;
         assert_eq!(
             serde_json::to_vec(&Backtester::new(baseline).run(&prices, &strategy)?)?,
             serde_json::to_vec(&Backtester::new(config).run(&prices, &strategy)?)?
