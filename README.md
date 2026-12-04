@@ -138,6 +138,26 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 
 ## Commands
 
+### `stress`
+
+Run one built-in strategy against fee and slippage shocks or seeded historical blocks.
+
+```bash
+qbt stress --input data/sample_btc_1h.csv --spec stress-spec.json --output stress.json --report stress.html --workers 4
+```
+
+```json
+{ "version": 1, "strategy": "DCA", "fixed": {}, "config": {}, "budget": {},
+  "scenarios": [
+    {"id": "neutral"},
+    {"id": "double_fees", "fee_multiplier": 2},
+    {"id": "bootstrap_1d", "bootstrap": {"block_bars": 24, "samples": 200, "seed": 42}}
+  ]
+}
+```
+
+Omitted configuration and budget fields use the default run values. The baseline uses the original bars and costs. Bootstrap draws contiguous historical blocks with replacement and rebases each appended OHLC bar onto the previous synthetic close, keeping the original timestamps. The JSON records the dataset and binary fingerprints, ordered sample metrics and errors, and nearest-rank percentiles over defined values only. Changing worker count does not change the result. Output paths must be new. These historical resamples are not price forecasts.
+
 ### `run`
 
 | Flag | Default | Description |

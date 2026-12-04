@@ -1,5 +1,6 @@
 pub mod json;
 pub mod search;
+pub mod stress;
 
 use anyhow::Result;
 use chrono::SecondsFormat;

@@ -7,3 +7,4 @@ pub mod rng;
 pub mod run;
 pub mod search;
 pub mod strategy;
+pub mod stress;
