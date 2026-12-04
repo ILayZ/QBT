@@ -360,7 +360,7 @@ fn build_strategy(
         parameters.insert(ORDER_AMOUNT.to_owned(), Value::from(amount));
     }
     let strategy = builtin_strategy_for(name, &parameters, timeframe)?;
-    strategy.validate_runtime()?;
+    strategy.validate_runtime_for(timeframe)?;
     Ok(strategy)
 }
 
