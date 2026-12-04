@@ -36,6 +36,7 @@ from pydantic import (
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
+import rule_drafts
 from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from migrations import MIGRATIONS
 from observability import REGISTRY, log_http, request_id, route_label
@@ -371,6 +372,7 @@ async def lifespan(app):
     app.state.project_quotas = project_quotas(app.state.shared_access)
     app.state.max_search_trials = max_search_trials()
     app.state.build = BUILD
+    app.state.rule_draft_limit = rule_drafts.DraftLimit()
     yield
 
 
@@ -399,7 +401,7 @@ async def private_responses(request, call_next):
 
 
 def response_headers(request, response, *, private=False):
-    if private or request.app.state.shared_access:
+    if private or request.app.state.shared_access or request.url.path == "/v1/rule-drafts":
         response.headers.update(PRIVATE_HEADERS)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -478,7 +480,8 @@ def metrics(request: Request):
 
 @app.get("/v1/run-options")
 def run_options():
-    return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG}
+    return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG,
+            "rule_drafting": rule_drafts.configured_provider() is not None}
 
 
 @app.post("/v1/datasets", status_code=201)
@@ -511,6 +514,31 @@ def list_datasets(project_id: ProjectID):
 @app.post("/v1/rules/validate")
 def validate_rule(document: dict[str, Any], _project_id: ProjectID):
     return validate_rule_document(document)
+
+
+class RuleDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request: Annotated[str, Field(strict=True, min_length=1, max_length=2000)]
+
+
+@app.post("/v1/rule-drafts")
+async def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: ProjectID):
+    provider = rule_drafts.configured_provider()
+    if provider is None:
+        raise HTTPException(404, "AI drafting is not configured")
+    prompt = body.request.strip()
+    if not prompt:
+        raise HTTPException(422, "Describe the rule you want to draft")
+    if not request.app.state.rule_draft_limit.take(project_id):
+        raise HTTPException(429, "Too many rule drafts; retry in a minute", headers={"Retry-After": "60"})
+    try:
+        return await rule_drafts.draft(
+            provider, prompt, STRATEGY_CATALOG["rule_document"], validate=validate_rule_document,
+        )
+    except TimeoutError:
+        raise HTTPException(504, "Rule draft provider timed out") from None
+    except rule_drafts.ProviderError:
+        raise HTTPException(502, "Rule draft provider unavailable") from None
 
 
 @app.get("/v1/datasets/{dataset_id}")

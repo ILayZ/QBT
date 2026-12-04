@@ -1,6 +1,6 @@
 # QBT local MCP server
 
-Start the [QBT API and worker](../platform/README.md), then install the MCP server dependencies from the repository root.
+Start the [QBT API and worker](../platform/README.md), then install the MCP server dependencies from the repository root using Python 3.10 or later (MCP Python SDK 2.x).
 
 ```bash
 python -m pip install -r apps/mcp/requirements.txt

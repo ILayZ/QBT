@@ -57,6 +57,14 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <p>Qualifying orders execute at the next hourly open.</p>
 </fieldset>
 <fieldset id="document-editor" disabled hidden><legend>Build a rule</legend>
+<div id="rule-draft-panel" hidden>
+<label for="rule-draft-prompt">Draft with AI</label>
+<textarea id="rule-draft-prompt" rows="3" maxlength="2000" aria-describedby="rule-draft-disclosure"></textarea>
+<p id="rule-draft-disclosure">Your request and the rule catalog go to the configured AI provider. Do not include secrets.</p>
+<button type="button" id="rule-draft-submit">Generate draft</button>
+<p id="rule-draft-status" role="status"></p>
+<ul id="rule-draft-notes"></ul>
+</div>
 <div id="document-editor-fields"></div>
 <p id="rule-validation-status" aria-live="polite"></p>
 <button type="button" id="download-rule">Download rule JSON</button>

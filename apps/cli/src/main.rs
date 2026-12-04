@@ -19,6 +19,7 @@ fn main() -> Result<()> {
         Command::ValidateRule(args) => args.execute(),
         Command::Replay(args) => args.execute(),
         Command::Run(args) => args.execute(),
+        Command::Paper(args) => args.execute(),
         Command::Portfolio(args) => args.execute(),
         Command::WalkForward(args) => args.execute(),
         Command::Search(args) => args.execute(),

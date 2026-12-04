@@ -84,6 +84,27 @@ qbt search \
 
 The DCA run writes `report.html` in the repository directory. Change `--output` to choose another report path.
 
+### Paper sessions (recorded feeds)
+
+`qbt paper` simulates one strategy on recorded CSV or Parquet bars. It has no
+live data or exchange access, does not place real orders, and needs no credentials.
+
+```bash
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv \
+  --strategy MomentumSMA --max-bars 2000
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv
+```
+
+Start in an empty session directory and pass strategy/account/budget options
+(or `--manifest` to reuse a saved run's spec) only on the first invocation.
+Resume with the same or an overlapping feed; older rows are skipped, an
+identical last bar is not applied twice, and a conflicting last bar is rejected.
+Use one process per session directory. The command appends to `bars.csv` and
+`orders.csv`, saves `session.json` every 100 newly accepted bars by default
+(`--checkpoint-every`), and checkpoints at the end. On restart, rows written
+past the checkpoint are discarded and can be replayed from the feed. Keep all
+three files together. Each invocation prints one JSON summary.
+
 ### `search`
 
 `qbt search` evaluates a bounded parameter grid or seeded random sample for one built-in strategy. The spec accepts optional `config` and `budget` objects (the same defaults as `run`), fixed strategy parameters, and domains expressed as explicit `values` or a numeric `range`:
