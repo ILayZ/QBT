@@ -468,7 +468,7 @@ class RuleDraftRequest(BaseModel):
 
 
 @app.post("/v1/rule-drafts")
-def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: ProjectID):
+async def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: ProjectID):
     provider = rule_drafts.configured_provider()
     if provider is None:
         raise HTTPException(404, "AI drafting is not configured")
@@ -478,7 +478,9 @@ def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: Projec
     if not request.app.state.rule_draft_limit.take(project_id):
         raise HTTPException(429, "Too many rule drafts; retry in a minute", headers={"Retry-After": "60"})
     try:
-        return rule_drafts.draft(provider, prompt, STRATEGY_CATALOG["rule_document"], validate=validate_rule_document)
+        return await rule_drafts.draft(
+            provider, prompt, STRATEGY_CATALOG["rule_document"], validate=validate_rule_document,
+        )
     except TimeoutError:
         raise HTTPException(504, "Rule draft provider timed out") from None
     except rule_drafts.ProviderError:

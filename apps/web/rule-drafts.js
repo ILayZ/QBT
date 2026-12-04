@@ -28,6 +28,11 @@ export function setupRuleDrafts({request, current, apply}) {
     }
   }
 
+  function showDraftNotes(result) {
+    showNotes((result.assumptions ?? []).map(item => "Assumption: " + item));
+    showNotes((result.questions ?? []).map(item => "Question: " + item));
+  }
+
   input.addEventListener("input", update);
   submit.addEventListener("click", async () => {
     const original = current();
@@ -51,12 +56,13 @@ export function setupRuleDrafts({request, current, apply}) {
       } else if (result.document) {
         apply(result);
         status.textContent = "Unsubmitted draft. Review and edit before starting a backtest.";
-        showNotes((result.assumptions ?? []).map(item => "Assumption: " + item));
+        showDraftNotes(result);
       } else if (result.questions?.length) {
         status.textContent = "The provider needs more information. Your rule is unchanged.";
-        showNotes(result.questions);
+        showDraftNotes(result);
       } else {
         status.textContent = result.diagnostics?.[0]?.message ?? "No draft was returned.";
+        showDraftNotes(result);
       }
     } catch (error) {
       if (pending !== controller) return;

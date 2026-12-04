@@ -314,7 +314,8 @@ the readiness checks reach the local API. The test scripts can still run directl
 
 Configure `QBT_LLM_URL` (the provider's OpenAI-compatible API base, such as a
 `/v1` URL), `QBT_LLM_MODEL`, and, if required, `QBT_LLM_API_KEY` on the API
-service. Use HTTPS for a remote provider and keep the key server-side. The API
+service. Keep the key server-side. A provider with an API key must use HTTPS
+unless it is local (loopback HTTP); remote HTTP with a key disables drafting. The API
 POSTs to `<base>/chat/completions` without following redirects. Leaving either
 URL or model unset disables drafting.
 
@@ -325,7 +326,7 @@ The response is bounded, parsed as JSON and checked by QBT's rule validator.
 A draft does not start a run. Review or edit it and use the normal backtest
 form to submit; exact repeats use the saved rules without contacting the
 provider. The API allows ten requests per project per minute per API process,
-and uses a 30-second provider timeout.
+and applies one 30-second deadline across the entire provider exchange.
 
 `QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
 selects a local JSON completion fixture rather than contacting a provider;

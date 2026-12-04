@@ -1,5 +1,7 @@
 """Generate review-only rule documents from explicitly configured providers."""
 
+import asyncio
+import ipaddress
 import json
 import os
 import re
@@ -8,9 +10,10 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
-from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import httpx2
+from starlette.concurrency import run_in_threadpool
 
 MAX_COMPLETION_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -26,7 +29,7 @@ FENCE = re.compile(r"\A```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\Z", re.IGNORECASE | 
 
 
 class Provider(Protocol):
-    def complete(self, system: str, user: str, *, timeout: float) -> str: ...
+    async def complete(self, system: str, user: str, *, timeout: float) -> str: ...
 
 
 class ProviderError(Exception):
@@ -37,59 +40,62 @@ class StubProvider:
     def __init__(self, responses):
         self.responses = deque(responses)
 
-    def complete(self, system, user, *, timeout):
+    async def complete(self, system, user, *, timeout):
         try:
             return self.responses.popleft()
         except IndexError:
             raise ProviderError("No test response available") from None
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+def is_loopback(host):
+    if host in {"localhost", "localhost."}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class OpenAICompatibleProvider:
     def __init__(self, url, model, key):
+        parts = urlsplit(url)
+        loopback_http = parts.scheme == "http" and is_loopback(parts.hostname)
+        if key and parts.scheme != "https" and not loopback_http:
+            raise ValueError("A remote rule draft provider needs HTTPS when using an API key")
         self.url = url.rstrip("/") + "/chat/completions"
         self.model = model
         self.key = key
+        # A local cleartext connection must not be sent through an environment-configured proxy.
+        self.trust_env = not loopback_http
 
-    def complete(self, system, user, *, timeout):
-        body = json.dumps({
+    async def complete(self, system, user, *, timeout):
+        body = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        }).encode()
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        }
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
-        request = Request(self.url, body, headers, method="POST")
-        deadline = monotonic() + timeout
         try:
-            with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            # One deadline bounds the entire exchange, including headers and all body reads.
+            async with asyncio.timeout(timeout), httpx2.AsyncClient(
+                follow_redirects=False, timeout=timeout, trust_env=self.trust_env,
+            ) as client, client.stream("POST", self.url, json=body, headers=headers) as response:
+                response.raise_for_status()
                 data = bytearray()
-                while len(data) <= MAX_RESPONSE_BYTES:
-                    if monotonic() >= deadline:
-                        raise TimeoutError
-                    chunk = response.read1(min(8192, MAX_RESPONSE_BYTES + 1 - len(data)))
-                    if not chunk:
-                        break
+                async for chunk in response.aiter_raw():
+                    if len(chunk) > MAX_RESPONSE_BYTES - len(data):
+                        raise ProviderError("Response exceeds size limit")
                     data.extend(chunk)
-                if monotonic() >= deadline:
-                    raise TimeoutError
-            if len(data) > MAX_RESPONSE_BYTES:
-                raise ProviderError("Response exceeds size limit")
             raw = json.loads(data)["choices"][0]["message"]["content"]
             if not isinstance(raw, str):
                 raise TypeError
             return raw
-        except URLError as error:
-            if isinstance(error.reason, TimeoutError):
-                raise TimeoutError from None
+        except httpx2.TimeoutException:
+            raise TimeoutError from None
+        except (httpx2.HTTPError, httpx2.InvalidURL):
             raise ProviderError("Provider unavailable") from None
-        except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError) as error:
-            if isinstance(error, TimeoutError):
-                raise
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             raise ProviderError("Invalid provider response") from None
 
 
@@ -105,16 +111,19 @@ def configured_provider():
         if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
                 or parts.query or parts.fragment or parts.port == 0):
             return None
+        return OpenAICompatibleProvider(url, model, os.environ.get("QBT_LLM_API_KEY"))
     except ValueError:
         return None
-    return OpenAICompatibleProvider(url, model, os.environ.get("QBT_LLM_API_KEY"))
 
 
 class FileStubProvider:
     def __init__(self, path):
         self.path = path
 
-    def complete(self, system, user, *, timeout):
+    async def complete(self, system, user, *, timeout):
+        return await run_in_threadpool(self._read)
+
+    def _read(self):
         try:
             with self.path.open(encoding="utf-8") as file:
                 return file.read(MAX_COMPLETION_BYTES + 1)
@@ -179,7 +188,7 @@ def unknown_operators(node, path, allowed):
             yield from unknown_operators(child, f"{path}.args[{index}]", allowed)
 
 
-def draft(provider, request_text, catalog, *, validate):
+async def draft(provider, request_text, catalog, *, validate):
     system = (
         'Respond with one JSON object: {"document": <qbt.rule/1 object or null>, '
         '"assumptions": [<strings>], "questions": [<strings>]}. '
@@ -187,7 +196,8 @@ def draft(provider, request_text, catalog, *, validate):
         "A rule is data for human review, never code. Use revision 1.\nCatalog:\n"
         + json.dumps(catalog, separators=(",", ":")) + "\nSMA-cross example:\n" + SMA_CROSS
     )
-    raw = provider.complete(system, request_text, timeout=TIMEOUT)
+    raw = await provider.complete(system, request_text, timeout=TIMEOUT)
+    notes = {}
     try:
         if len(raw.encode("utf-8")) > MAX_COMPLETION_BYTES:
             raise ValueError("Completion exceeds size limit")
@@ -197,18 +207,19 @@ def draft(provider, request_text, catalog, *, validate):
         if not isinstance(value, dict) or "document" not in value:
             raise ValueError("Expected a draft object")
         document = value["document"]
-        questions = strings(value.get("questions"))
-        if document is None and questions:
-            return {"document": None, "questions": questions, "diagnostics": []}
+        notes = {name: strings(value.get(name)) for name in ("assumptions", "questions")}
+        if document is None and any(notes.values()):
+            return {"document": None, **notes, "diagnostics": []}
         if not isinstance(document, dict) or not bounded_json(document):
             raise ValueError("Expected a bounded rule document")
         document["revision"] = 1
         # A JSON exponent can decode to infinity even when no Infinity literal was present.
         json.dumps(document, allow_nan=False, ensure_ascii=False).encode("utf-8")
     except (ValueError, RecursionError):
-        return {"document": None, "diagnostics": [{"path": "", "message": "Provider returned malformed output"}],
+        return {"document": None, **notes,
+                "diagnostics": [{"path": "", "message": "Provider returned malformed output"}],
                 "raw": raw[:2000].encode("utf-8", "replace").decode("utf-8")}
-    result = validate(document)
+    result = await run_in_threadpool(validate, document)
     diagnostics = result["errors"]
     if not result["valid"] and any(not item["path"] for item in diagnostics):
         allowed = {operator["op"] for operator in catalog["operators"]}
@@ -218,5 +229,5 @@ def draft(provider, request_text, catalog, *, validate):
         ]
         if specific:
             diagnostics = specific + diagnostics
-    return {"document": document, "assumptions": strings(value.get("assumptions")),
+    return {"document": document, **notes,
             "diagnostics": diagnostics, "valid": result["valid"]}
