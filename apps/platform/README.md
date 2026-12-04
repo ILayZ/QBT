@@ -309,3 +309,24 @@ separately. Pytest starts a local API and worker for live tests unless
 `QBT_TEST_REUSE_SERVICES=1` is set. With `QBT_TEST_FORBID_SKIPS=1`, any skipped
 test fails the run. Behind an HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` so
 the readiness checks reach the local API. The test scripts can still run directly.
+
+### Optional AI rule drafts
+
+Configure `QBT_LLM_URL` (the provider's OpenAI-compatible API base, such as a
+`/v1` URL), `QBT_LLM_MODEL`, and, if required, `QBT_LLM_API_KEY` on the API
+service. Use HTTPS for a remote provider and keep the key server-side. The API
+POSTs to `<base>/chat/completions` without following redirects. Leaving either
+URL or model unset disables drafting.
+
+The **Draft with AI** action sends the typed request, the public rule catalog
+and an example to that provider, not the current rule, project ID, dataset,
+run history or account credentials. Do not put secrets in your request.
+The response is bounded, parsed as JSON and checked by QBT's rule validator.
+A draft does not start a run. Review or edit it and use the normal backtest
+form to submit; exact repeats use the saved rules without contacting the
+provider. The API allows ten requests per project per minute per API process,
+and uses a 30-second provider timeout.
+
+`QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
+selects a local JSON completion fixture rather than contacting a provider;
+a missing fixture disables drafting in that mode.
