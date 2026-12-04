@@ -15,6 +15,7 @@ pub enum ProgressUnit {
     Bars,
     Portfolios,
     Windows,
+    Trials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

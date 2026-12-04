@@ -1,7 +1,10 @@
 use crate::backtest::{BacktestConfig, BacktestResult, BuyBudget};
+use crate::data::Timeframe;
 use crate::rng::SplitMix64;
 use crate::strategy::Strategy;
-use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy};
+use crate::strategy::catalog::{
+    ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy_for,
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
@@ -164,6 +167,16 @@ fn default_max_trials() -> usize {
 }
 
 impl SearchSpec {
+    /// Resolve and validate the space without simulating any strategy.
+    pub fn shape(&self, platform_limit: Option<usize>) -> Result<(usize, usize)> {
+        let candidates = self.prepare(platform_limit)?.candidate_count;
+        let trials = match self.method {
+            SearchMethod::Grid {} => candidates,
+            SearchMethod::Random { samples, .. } => samples,
+        };
+        Ok((candidates, trials))
+    }
+
     pub fn domain_values(&self) -> Result<Vec<Vec<Value>>> {
         self.space
             .iter()
@@ -188,7 +201,7 @@ impl SearchSpec {
             .with_context(|| format!("Unknown built-in strategy: {}", self.strategy))
     }
 
-    fn prepare(&self) -> Result<PreparedSearch> {
+    fn prepare(&self, platform_limit: Option<usize>) -> Result<PreparedSearch> {
         ensure!(
             self.version == 1,
             "Unsupported search spec version {}",
@@ -235,7 +248,12 @@ impl SearchSpec {
             "Set budget.entry_amount instead of order_amount"
         );
         validate_parameter_ids(definition, fixed.keys().map(String::as_str))?;
-        build_strategy(&self.strategy, &fixed, self.budget.entry_amount)?;
+        build_strategy(
+            &self.strategy,
+            &fixed,
+            self.budget.entry_amount,
+            self.config.timeframe,
+        )?;
 
         let mut seen = std::collections::HashSet::new();
         let mut domains = Vec::with_capacity(self.space.len());
@@ -264,7 +282,12 @@ impl SearchSpec {
             for value in &values {
                 let mut parameters = fixed.clone();
                 parameters.insert(domain.id.clone(), value.clone());
-                build_strategy(&self.strategy, &parameters, self.budget.entry_amount)?;
+                build_strategy(
+                    &self.strategy,
+                    &parameters,
+                    self.budget.entry_amount,
+                    self.config.timeframe,
+                )?;
             }
             domains.push(values);
         }
@@ -273,6 +296,16 @@ impl SearchSpec {
             .iter()
             .try_fold(1usize, |count, domain| count.checked_mul(domain.len()));
         let candidate_count = candidate_count.context("Search candidate count overflow")?;
+        if let Some(limit) = platform_limit {
+            let samples = match self.method {
+                SearchMethod::Grid {} => candidate_count,
+                SearchMethod::Random { samples, .. } => samples,
+            };
+            ensure!(
+                self.max_trials <= limit && candidate_count <= limit && samples <= limit,
+                "Search exceeds QBT_MAX_SEARCH_TRIALS={limit}"
+            );
+        }
         match self.method {
             SearchMethod::Grid {} => ensure!(
                 candidate_count <= self.max_trials,
@@ -317,6 +350,7 @@ fn build_strategy(
     name: &str,
     parameters: &BTreeMap<String, Value>,
     entry_amount: Option<f64>,
+    timeframe: Timeframe,
 ) -> Result<Strategy> {
     let mut parameters: std::collections::HashMap<_, _> = parameters
         .iter()
@@ -325,7 +359,7 @@ fn build_strategy(
     if let Some(amount) = entry_amount {
         parameters.insert(ORDER_AMOUNT.to_owned(), Value::from(amount));
     }
-    let strategy = builtin_strategy(name, &parameters)?;
+    let strategy = builtin_strategy_for(name, &parameters, timeframe)?;
     strategy.validate_runtime()?;
     Ok(strategy)
 }
@@ -453,7 +487,7 @@ pub fn run_trials(
         (1..=MAX_WORKERS).contains(&workers),
         "workers must be between 1 and {MAX_WORKERS}"
     );
-    let prepared = spec.prepare()?;
+    let prepared = spec.prepare(None)?;
     let indices = candidate_indices(spec, prepared.candidate_count);
     let mut trials = indices
         .into_iter()
@@ -468,6 +502,7 @@ pub fn run_trials(
                 &prepared.strategy_name,
                 &parameters,
                 spec.budget.entry_amount,
+                spec.config.timeframe,
             )?;
             Ok(Trial {
                 id,
@@ -596,7 +631,7 @@ mod tests {
     #[test]
     fn grid_decoding_varies_last_domain_fastest() {
         let search = spec(SearchMethod::Grid {});
-        let prepared = search.prepare().unwrap();
+        let prepared = search.prepare(None).unwrap();
         let decoded: Vec<_> = (0..6)
             .map(|index| decode_candidate(index, &prepared.domains))
             .collect();

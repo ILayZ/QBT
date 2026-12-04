@@ -50,6 +50,7 @@ from shared import (
     configure_logging,
     connect,
     initialize,
+    max_search_trials,
     option_flags,
     project_quotas,
 )
@@ -290,11 +291,63 @@ class Windows(BaseModel):
     step_months: Months
 
 
+class SearchRange(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    start: StrictInt | StrictFloat
+    stop: StrictInt | StrictFloat
+    step: StrictInt | StrictFloat
+
+
+class SearchDomain(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    id: StrictStr = Field(min_length=1, max_length=64)
+    values: list[StrictInt | StrictFloat | StrictStr] | None = Field(default=None, max_length=10_000)
+    range: SearchRange | None = None
+
+
+class SearchGrid(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SearchRandom(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**64 - 1)]
+    samples: Annotated[int, Field(strict=True, ge=1)]
+
+
+class SearchMethod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    grid: SearchGrid | None = None
+    random: SearchRandom | None = None
+
+    @model_validator(mode="after")
+    def one_method(self):
+        if (self.grid is None) == (self.random is None):
+            raise ValueError("Select exactly one search method: grid or random")
+        return self
+
+
+class SearchObjective(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    metric: Literal["total_return", "cagr", "sharpe_ratio", "sortino_ratio", "calmar_ratio",
+                    "max_drawdown", "ulcer_index", "win_rate", "final_value"]
+    direction: Literal["maximize", "minimize"]
+
+
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    space: list[SearchDomain] = Field(min_length=1, max_length=32)
+    method: SearchMethod = Field(default_factory=lambda: SearchMethod(grid=SearchGrid()))
+    objective: SearchObjective
+    max_trials: Annotated[int, Field(strict=True, ge=1)] | None = None
+
+
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset: DatasetID
     options: Options = Field(default_factory=Options)
     windows: Windows | None = None
+    search: SearchRequest | None = None
     origin_run_id: UUID | None = None
 
 
@@ -316,6 +369,7 @@ async def lifespan(app):
     app.state.shared_access = access_mode()
     app.state.allowed_hosts = allowed_hosts()
     app.state.project_quotas = project_quotas(app.state.shared_access)
+    app.state.max_search_trials = max_search_trials()
     app.state.build = BUILD
     yield
 
@@ -472,7 +526,59 @@ def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
 BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1}
 
 
+def freeze_search(dataset, options):
+    if options.get("windows") is not None:
+        raise HTTPException(422, "Parameter search cannot be combined with walk-forward")
+    if options["strategy"] in (COMPARISON_ID, USER_RULE):
+        raise HTTPException(422, "Select a single built-in strategy for parameter search")
+    if dataset["validation"] is None:
+        raise HTTPException(422, "Validate this dataset before searching")
+    limit = app.state.max_search_trials
+    search = options["search"]
+    cap_error = f"Search exceeds QBT_MAX_SEARCH_TRIALS={limit}"
+    if search.get("max_trials", limit) > limit or search["method"].get("random", {}).get("samples", 0) > limit:
+        raise HTTPException(422, cap_error)
+    spec = {
+        **search, "version": 1, "strategy": options["strategy"], "fixed": options["params"],
+        "max_trials": search.get("max_trials", limit),
+        "config": {
+            "initial_capital": options["capital"], "trading_fee": options["fee"],
+            "slippage": options["slippage"], "risk_free_rate": options["risk_free"],
+            "timeframe": dataset["validation"]["timeframe"],
+        },
+        "budget": {
+            "daily_limit": options["daily_limit"], "min_notional": options["min_notional"],
+            "include_fees": options["limit_includes_fees"], "entry_amount": options.get("order_amount"),
+        },
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        source = path / ("input." + dataset["format"])
+        source.write_bytes(storage.read_content(dataset, "csv"))
+        spec_file = path / "spec.json"
+        spec_file.write_text(json.dumps(spec))
+        try:
+            with cli_slot():
+                result = subprocess.run(
+                    [str(BINARY), "search", "--validate-only", "--input", str(source),
+                     "--spec", str(spec_file), "--max-candidates", str(limit)],
+                    capture_output=True, timeout=30,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(503, "Search resolution timed out") from exc
+        if result.returncode:
+            error = result.stderr.decode(errors="replace")
+            raise HTTPException(422, cap_error if cap_error in error else error[:2000])
+    metadata = dataset_metadata({
+        field: dataset.get(field) if field == "source" else dataset[field] for field in DATASET_COLUMNS
+    })
+    return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "search": json.loads(result.stdout)})
+
+
 def freeze_run(dataset, options):
+    if "search" in options:
+        return freeze_search(dataset, options)
+
     rule = options.get("rule")
     if isinstance(rule, dict) and "schema" in rule:
         validation = validate_rule_document(rule)
@@ -529,6 +635,8 @@ def freeze_run(dataset, options):
 
 
 def public_snapshot(snapshot):
+    if "manifest" not in snapshot:
+        return snapshot
     return {**snapshot, "manifest": json.loads(snapshot["manifest"])}
 
 
@@ -538,6 +646,8 @@ def submission_options(submission):
         del options["rule"]
     if submission.windows is not None:
         options["windows"] = submission.windows.model_dump()
+    if submission.search is not None:
+        options["search"] = submission.search.model_dump(exclude_none=True)
     return options
 
 
@@ -600,8 +710,9 @@ def submit(
 
     options = submission_options(submission)
     explicit_options = submission.options.model_dump(exclude_unset=True)
-    if "windows" in options:
-        explicit_options["windows"] = options["windows"]
+    for evaluation in ("windows", "search"):
+        if evaluation in options:
+            explicit_options[evaluation] = options[evaluation]
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
@@ -676,7 +787,7 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
             SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy,
-                   options->'windows' AS windows, options->'capital' AS capital,
+                   options->'windows' AS windows, options ? 'search' AS search, options->'capital' AS capital,
                    options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s

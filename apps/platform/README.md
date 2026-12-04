@@ -47,12 +47,33 @@ The default deployment stores inputs, job state and artifacts together in Postgr
 
 Choose **Walk-forward** under Evaluation, or submit one strategy and a top-level `"windows": {"train_months": 1, "test_months": 2, "step_months": 1}` with the usual dataset and options. The API requires a validated dataset covering at least one complete window. The worker replays the saved manifest and publishes the HTML report, window metrics in `summary.json`, and replay manifest. The results table shows inclusive UTC test boundaries. Each row starts with fresh capital, budget and indicators. The aggregate return is the arithmetic mean of those independent returns. Use exact repeat, editable copy, cancellation and history as for other runs.
 
+### Parameter search
+
+Choose **Parameter search** under Evaluation and select one built-in strategy on a validated dataset. A search saves ranked trials in `search.json` and an HTML heatmap. History, editable copy, exact repeat, cancellation and project quotas work as with other runs. Exact repeat uses the same saved spec and binary.
+
+```bash
+curl -fsS http://127.0.0.1:8765/v1/runs \
+  -H 'Content-Type: application/json' -H 'X-QBT-Request: 1' \
+  --data '{
+    "dataset": "YOUR_VALIDATED_DATASET_SHA256",
+    "options": {"strategy": "MomentumSMA", "capital": 1800},
+    "search": {
+      "space": [{"id": "lookback", "values": [10, 20]}, {"id": "buy_threshold", "values": [0.01, 0.02]}],
+      "method": {"grid": {}},
+      "objective": {"metric": "sharpe_ratio", "direction": "maximize"}
+    }
+  }'
+```
+
+For seeded sampling replace the method with `{"random":{"seed":7,"samples":4}}`. To pin a tunable parameter outside the searched dimensions, use `options.params`. The operator can set `QBT_MAX_SEARCH_TRIALS` (default 200): the candidate count, requested maximum, and sample count may not exceed this limit. Searches do not combine with walk-forward.
+
+
 The workspace polls run status once a second while the selected run is queued or running. `GET /v1/runs/{id}` includes:
 
 | Field | Meaning |
 | --- | --- |
 | `progress.stage` | `queued`, `loading`, `running`, `simulating`, `rendering`, `publishing`, `retrying`, `published`, `failed`, or `cancelled` |
-| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows. The three fields are null during stages without measured progress. |
+| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows, and searches count completed trials. The three fields are null during stages without measured progress. |
 | `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
 | `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
 | `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
