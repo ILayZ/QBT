@@ -332,7 +332,7 @@ impl SearchSpec {
     }
 }
 
-fn validate_parameter_ids<'a>(
+pub(crate) fn validate_parameter_ids<'a>(
     definition: &StrategyDefinition,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
@@ -346,7 +346,7 @@ fn validate_parameter_ids<'a>(
     Ok(())
 }
 
-fn build_strategy(
+pub(crate) fn build_strategy(
     name: &str,
     parameters: &BTreeMap<String, Value>,
     entry_amount: Option<f64>,
@@ -446,7 +446,7 @@ fn decode_candidate(index: usize, domains: &[Vec<Value>]) -> Vec<Value> {
 }
 
 impl TrialMetrics {
-    fn from_result(result: &BacktestResult) -> Self {
+    pub(crate) fn from_result(result: &BacktestResult) -> Self {
         Self {
             total_return: result.total_return,
             cagr: result.cagr,

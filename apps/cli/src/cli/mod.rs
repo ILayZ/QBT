@@ -1,6 +1,7 @@
 pub(crate) mod lookahead;
 mod paper;
 mod portfolio;
+mod stress;
 
 use anyhow::{Context, Result};
 use argh::FromArgs;
@@ -55,6 +56,8 @@ pub enum Command {
     Search(SearchArgs),
     /// Render a heatmap of saved parameter search results
     SearchReport(SearchReportArgs),
+    /// Simulate cost shocks and seeded historical resamples
+    Stress(stress::StressArgs),
     /// Generate HTML report
     Report(ReportArgs),
     /// List available strategies

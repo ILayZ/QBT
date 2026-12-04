@@ -27,6 +27,7 @@ fn main() -> Result<()> {
         Command::WalkForward(args) => args.execute(),
         Command::Search(args) => args.execute(),
         Command::SearchReport(args) => args.execute(),
+        Command::Stress(args) => args.execute(),
         Command::Report(args) => args.execute(),
         Command::Strategies(args) => args.execute(),
     }
