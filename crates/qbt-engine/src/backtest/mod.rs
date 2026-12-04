@@ -312,6 +312,32 @@ pub struct WalkForwardResult {
     pub consistency: f64, // % of OOS periods with positive return
 }
 
+#[derive(Debug, Serialize)]
+pub struct SelectedTrial {
+    pub trial: usize,
+    pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CandidateScore {
+    pub id: usize,
+    pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
+    pub score: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct WindowOptimization {
+    pub selected: SelectedTrial,
+    pub candidates: Vec<CandidateScore>,
+}
+
+#[derive(Debug)]
+pub struct OptimizedWalkForward {
+    pub result: WalkForwardResult,
+    pub optimization: Vec<WindowOptimization>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Backtester {
     pub config: BacktestConfig,
@@ -510,6 +536,89 @@ impl Backtester {
         strategy_factory: impl Fn(u32, u32) -> Strategy + Send + Sync,
         wf_config: &WalkForwardConfig,
         budget: &BuyBudget,
+        progress: impl FnMut(RunProgress),
+    ) -> Result<WalkForwardResult> {
+        self.walk_forward_selected(
+            series,
+            |_, train_end, test_end| Ok(strategy_factory(train_end as u32, test_end as u32)),
+            wf_config,
+            budget,
+            progress,
+        )
+    }
+
+    pub fn walk_forward_optimized(
+        series: &PriceSeries,
+        wf_config: &WalkForwardConfig,
+        search: &crate::search::SearchSpec,
+        progress: impl FnMut(RunProgress),
+    ) -> Result<OptimizedWalkForward> {
+        let backtester = Self::new(search.config.clone());
+        let mut optimization = Vec::new();
+        let result = backtester.walk_forward_selected(
+            series,
+            |start, train_end, _| {
+                let fold = optimization.len() + 1;
+                let train = PriceSeries {
+                    symbol: series.symbol.clone(),
+                    bars: series.bars[start..train_end].to_vec(),
+                };
+                let mut train_backtester = backtester.clone();
+                train_backtester.config.cash_flows.retain(|flow| {
+                    flow.timestamp > train.bars[0].timestamp
+                        && flow.timestamp <= train.bars[train.len() - 1].timestamp
+                });
+                let outcome = crate::search::run_trials(search, 1, |strategy| {
+                    train_backtester.run_with_budget(&train, strategy, &search.budget, |_| Ok(()))
+                })
+                .with_context(|| format!("Fold {fold}: search failed"))?;
+                let best = outcome.best.with_context(|| {
+                    format!(
+                        "Fold {fold}: no candidate has a defined {}",
+                        search.objective.metric.as_str()
+                    )
+                })?;
+                let trial = &outcome.trials[best];
+                let strategy = trial
+                    .strategy
+                    .clone()
+                    .context("Selected trial has no strategy")?;
+                let selected = SelectedTrial {
+                    trial: trial.id,
+                    parameters: trial.parameters.clone(),
+                };
+                let candidates = outcome
+                    .trials
+                    .into_iter()
+                    .map(|trial| CandidateScore {
+                        id: trial.id,
+                        parameters: trial.parameters,
+                        score: trial.score,
+                        error: trial.error,
+                    })
+                    .collect();
+                optimization.push(WindowOptimization {
+                    selected,
+                    candidates,
+                });
+                Ok(strategy)
+            },
+            wf_config,
+            &search.budget,
+            progress,
+        )?;
+        Ok(OptimizedWalkForward {
+            result,
+            optimization,
+        })
+    }
+
+    fn walk_forward_selected(
+        &self,
+        series: &PriceSeries,
+        mut select: impl FnMut(usize, usize, usize) -> Result<Strategy>,
+        wf_config: &WalkForwardConfig,
+        budget: &BuyBudget,
         mut progress: impl FnMut(RunProgress),
     ) -> Result<WalkForwardResult> {
         // CF-017: Validate walk-forward config at engine boundary
@@ -581,7 +690,7 @@ impl Backtester {
             let test_end = start + train_bars + test_bars;
 
             // Resolve the strategy for this window before evaluating it.
-            let strategy = strategy_factory(train_end as u32, test_end as u32);
+            let strategy = select(start, train_end, test_end)?;
 
             // Warm strategy state on the train window, but trade only the test window.
             let window_bars = series.bars[start..test_end].to_vec();
@@ -1951,3 +2060,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;

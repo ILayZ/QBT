@@ -1,7 +1,10 @@
 use crate::backtest::{BacktestConfig, BacktestResult, BuyBudget};
+use crate::data::Timeframe;
 use crate::rng::SplitMix64;
 use crate::strategy::Strategy;
-use crate::strategy::catalog::{ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy};
+use crate::strategy::catalog::{
+    ORDER_AMOUNT, STRATEGIES, StrategyDefinition, builtin_strategy_for,
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
@@ -82,6 +85,22 @@ pub enum SearchMetric {
     UlcerIndex,
     WinRate,
     FinalValue,
+}
+
+impl SearchMetric {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TotalReturn => "total_return",
+            Self::Cagr => "cagr",
+            Self::SharpeRatio => "sharpe_ratio",
+            Self::SortinoRatio => "sortino_ratio",
+            Self::CalmarRatio => "calmar_ratio",
+            Self::MaxDrawdown => "max_drawdown",
+            Self::UlcerIndex => "ulcer_index",
+            Self::WinRate => "win_rate",
+            Self::FinalValue => "final_value",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -235,7 +254,12 @@ impl SearchSpec {
             "Set budget.entry_amount instead of order_amount"
         );
         validate_parameter_ids(definition, fixed.keys().map(String::as_str))?;
-        build_strategy(&self.strategy, &fixed, self.budget.entry_amount)?;
+        build_strategy(
+            &self.strategy,
+            &fixed,
+            self.budget.entry_amount,
+            self.config.timeframe,
+        )?;
 
         let mut seen = std::collections::HashSet::new();
         let mut domains = Vec::with_capacity(self.space.len());
@@ -264,7 +288,12 @@ impl SearchSpec {
             for value in &values {
                 let mut parameters = fixed.clone();
                 parameters.insert(domain.id.clone(), value.clone());
-                build_strategy(&self.strategy, &parameters, self.budget.entry_amount)?;
+                build_strategy(
+                    &self.strategy,
+                    &parameters,
+                    self.budget.entry_amount,
+                    self.config.timeframe,
+                )?;
             }
             domains.push(values);
         }
@@ -317,6 +346,7 @@ fn build_strategy(
     name: &str,
     parameters: &BTreeMap<String, Value>,
     entry_amount: Option<f64>,
+    timeframe: Timeframe,
 ) -> Result<Strategy> {
     let mut parameters: std::collections::HashMap<_, _> = parameters
         .iter()
@@ -325,8 +355,8 @@ fn build_strategy(
     if let Some(amount) = entry_amount {
         parameters.insert(ORDER_AMOUNT.to_owned(), Value::from(amount));
     }
-    let strategy = builtin_strategy(name, &parameters)?;
-    strategy.validate_runtime()?;
+    let strategy = builtin_strategy_for(name, &parameters, timeframe)?;
+    strategy.validate_runtime_for(timeframe)?;
     Ok(strategy)
 }
 
@@ -468,6 +498,7 @@ pub fn run_trials(
                 &prepared.strategy_name,
                 &parameters,
                 spec.budget.entry_amount,
+                spec.config.timeframe,
             )?;
             Ok(Trial {
                 id,

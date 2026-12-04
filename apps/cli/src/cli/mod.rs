@@ -348,6 +348,12 @@ pub struct WalkForwardArgs {
     /// write resolved simulation settings, metrics and UTC bar boundaries as JSON
     #[argh(option)]
     pub summary: Option<PathBuf>,
+    /// train-only parameter search specification (built-in strategies only)
+    #[argh(option)]
+    pub optimize: Option<PathBuf>,
+    /// save a reproducible windowed run manifest
+    #[argh(option)]
+    pub save_manifest: Option<PathBuf>,
     /// output path
     #[argh(
         option,
@@ -688,6 +694,10 @@ impl ReplayArgs {
         )?;
         manifest.verify(&series)?;
         manifest.spec.validate()?;
+        anyhow::ensure!(
+            manifest.optimize.is_none() || manifest.windows.is_some(),
+            "Optimized manifests require walk-forward windows"
+        );
         if let Some(windows) = &manifest.windows {
             anyhow::ensure!(
                 self.ledger.is_none() && self.equity.is_none() && self.report_data.is_none(),
@@ -697,6 +707,7 @@ impl ReplayArgs {
                 &manifest.spec,
                 &series,
                 windows,
+                manifest.optimize.as_ref(),
                 manifest.dataset_metadata.quote_currency.as_deref(),
                 &self.output,
                 self.summary.as_deref(),
@@ -809,6 +820,8 @@ impl WalkForwardArgs {
             self.cash_flows.as_deref(),
             Some(&self.output),
             self.summary.as_deref(),
+            self.optimize.as_deref(),
+            self.save_manifest.as_deref(),
         ])?;
 
         // CF-017: Validate positive window sizes at CLI boundary
@@ -822,6 +835,13 @@ impl WalkForwardArgs {
             anyhow::bail!("Step months must be positive, got 0");
         }
 
+        anyhow::ensure!(
+            self.optimize.is_none() || !self.strategy.starts_with('@'),
+            "--optimize requires a built-in --strategy, not @rule"
+        );
+        if let Some(path) = &self.save_manifest {
+            anyhow::ensure!(!path.try_exists()?, "Choose a new manifest path");
+        }
         let spec = SimulationOptions {
             dca_interval: self.dca_interval,
             dca_amount: self.dca_amount,
@@ -859,15 +879,72 @@ impl WalkForwardArgs {
             step_months: self.step,
         };
 
+        let optimize = self
+            .optimize
+            .as_deref()
+            .map(|path| self.load_optimization(path, &spec))
+            .transpose()?;
+
         render_windows(
             &spec,
             &series,
             &wf_config,
+            optimize.as_ref(),
             self.quote_currency.as_deref(),
             &self.output,
             self.summary.as_deref(),
-        )
+        )?;
+        if let Some(path) = &self.save_manifest {
+            let metadata = DatasetMetadata {
+                symbol: None,
+                quote_currency: self.quote_currency.clone(),
+            };
+            let mut manifest = RunManifest::new(&series, spec, metadata)?;
+            manifest.windows = Some(wf_config);
+            manifest.optimize = optimize;
+            manifest.save(path)?;
+        }
+        Ok(())
     }
+
+    fn load_optimization(&self, path: &Path, spec: &RunSpec) -> Result<SearchSpec> {
+        let value: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+        anyhow::ensure!(
+            value.get("config").is_none() && value.get("budget").is_none(),
+            "Set capital, fees and budgets with walk-forward flags"
+        );
+        let mut search: SearchSpec = serde_json::from_value(value)?;
+        anyhow::ensure!(
+            same_builtin(&search.strategy, &self.strategy),
+            "Search spec strategy must equal --strategy ({})",
+            self.strategy
+        );
+        for raw in &self.param {
+            let (id, value) = raw.split_once('=').context("--param expects key=value")?;
+            if id != "order_amount" {
+                search.fixed.insert(
+                    id.to_owned(),
+                    parse_parameter_value_for(id, value, self.timeframe)?,
+                );
+            }
+        }
+        search.config = spec.config.clone();
+        search.budget = spec.budget.clone();
+        Ok(search)
+    }
+}
+
+fn same_builtin(left: &str, right: &str) -> bool {
+    STRATEGIES.iter().any(|definition| {
+        let matches = |name| {
+            definition.id.eq_ignore_ascii_case(name)
+                || definition
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+        };
+        matches(left) && matches(right)
+    })
 }
 
 impl SearchArgs {
@@ -955,6 +1032,7 @@ fn render_windows(
     spec: &RunSpec,
     series: &PriceSeries,
     config: &WalkForwardConfig,
+    optimize: Option<&SearchSpec>,
     quote_currency: Option<&str>,
     output: &Path,
     summary: Option<&Path>,
@@ -963,25 +1041,48 @@ fn render_windows(
         anyhow::bail!("Windowed runs require one strategy");
     };
     anyhow::ensure!(!spec.include_benchmarks, "Unexpected benchmarks");
-    let bt = Backtester::new(spec.config.clone());
     let mut progress = ProgressFile::from_environment();
-    let result = bt.walk_forward_with_progress(
-        series,
-        |_, _| strategy.clone(),
-        config,
-        &spec.budget,
-        |event| progress.simulation(event),
-    )?;
+    let (result, optimization) = if let Some(search) = optimize {
+        anyhow::ensure!(
+            same_builtin(&search.strategy, strategy.name()),
+            "Optimized run strategy does not match the saved run"
+        );
+        anyhow::ensure!(
+            serde_json::to_value(&search.config)? == serde_json::to_value(&spec.config)?
+                && serde_json::to_value(&search.budget)? == serde_json::to_value(&spec.budget)?,
+            "Optimized run config and budget do not match the saved run"
+        );
+        let optimized = Backtester::walk_forward_optimized(series, config, search, |event| {
+            progress.simulation(event)
+        })?;
+        (optimized.result, Some(optimized.optimization))
+    } else {
+        let bt = Backtester::new(spec.config.clone());
+        let fixed = bt.walk_forward_with_progress(
+            series,
+            |_, _| strategy.clone(),
+            config,
+            &spec.budget,
+            |event| progress.simulation(event),
+        )?;
+        (fixed, None)
+    };
     progress.rendering();
 
     let results = &result.out_of_sample_results;
-    qbt_report::ReportData::walk_forward(&result, quote_currency)?.write_html(output)?;
+    let report = if let Some(optimization) = &optimization {
+        qbt_report::ReportData::optimized_walk_forward(&result, optimization, quote_currency)?
+    } else {
+        qbt_report::ReportData::walk_forward(&result, quote_currency)?
+    };
+    report.write_html(output)?;
     if let Some(path) = summary {
         use serde_json::json;
         let windows: Vec<_> = results
             .iter()
             .zip(&result.bounds)
-            .map(|(run, bounds)| {
+            .enumerate()
+            .map(|(index, (run, bounds))| {
                 let mut window = json!({
                     "bounds": bounds, "strategy": run.strategy_name,
                     "initial_capital": run.initial_capital, "final_equity": run.final_value,
@@ -994,6 +1095,10 @@ fn render_windows(
                 if let Some(metrics) = &run.cash_flow_metrics {
                     window["cash_flows"] = json!(metrics);
                 }
+                if let Some(optimization) = &optimization {
+                    window["selected"] = json!(optimization[index].selected);
+                    window["candidates"] = json!(optimization[index].candidates);
+                }
                 window
             })
             .collect();
@@ -1001,6 +1106,10 @@ fn render_windows(
             "version": 1, "config": config, "spec": spec, "windows": windows,
             "mean_return": result.total_oos_return, "positive_fraction": result.consistency
         });
+        if let Some(search) = optimize {
+            data["mode"] = json!("optimized");
+            data["search"] = json!(search);
+        }
         if let Some(quote_currency) = quote_currency {
             data["quote_currency"] = json!(quote_currency);
         }

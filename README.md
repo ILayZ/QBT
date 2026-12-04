@@ -328,7 +328,17 @@ Each window starts with fresh capital and budget. Strategy indicators are warmed
 
 One walk-forward month is 30 days of consecutive bars at the selected timeframe (720 bars at `1h`, or 30 bars at `1d`). The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
-`walk-forward` evaluates fixed parameters on rolling test windows. Train-window bars warm indicator and lookback state, but nothing is fitted on them and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
+Without `--optimize`, each window evaluates the same fixed parameters. To choose parameters independently per window, pass a built-in strategy and a search specification with the same strategy:
+
+```bash
+qbt walk-forward --input data/sample_btc_1h.csv --strategy MomentumSMA \
+  --train 1 --test 1 --step 1 --optimize search.json \
+  --summary optimized.json --save-manifest optimized-manifest.json --output optimized.html
+qbt replay --input data/sample_btc_1h.csv --manifest optimized-manifest.json \
+  --summary replay.json --output replay.html
+```
+
+The search file uses the `qbt search` schema, without `config` or `budget`: set those with the walk-forward flags, and use `--param id=value` for additional fixed strategy parameters. Every trial sees only that fold's train bars. Its winner is frozen before evaluating the test bars; the existing warm-up and fresh test account rules still apply. The optimized summary stores every candidate's train score and the winner in each fold; the HTML shows the selected parameters. If no candidate has a defined objective in a fold, the command fails instead of choosing arbitrarily. `--save-manifest` works for fixed and optimized window runs, and replay uses the same dataset and executable checks as a single run.
 
 ### `report`
 
