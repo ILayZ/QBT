@@ -170,7 +170,7 @@ Existing rows stay readable after enabling the bucket. Run the migration in batc
 docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
 ```
 
-Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and checks live references again while holding the same per-key database lock used for publication. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
+Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and rechecks live references under the per-key database lock. For dataset uploads, that lock stays on the same connection across staging and publication; the project quota lock is acquired only after object storage I/O finishes. Closing the connection releases the key lock on success or failure. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
@@ -252,6 +252,22 @@ Portfolio and walk-forward summaries include `sharpe_ratio`, `sortino_ratio`,
 `calmar_ratio`, `win_rate`, and `profit_factor`. Win rate is a fraction. Undefined
 ratios are `null`. The profit factor is `"infinite"` when there are realized gains
 and zero realized losses. See the [performance ratio definitions](../../README.md#performance-ratios).
+
+## Observability
+
+Use these endpoints on the default loopback listener:
+
+```bash
+curl -fsS http://127.0.0.1:8765/healthz
+curl -fsS http://127.0.0.1:8765/readyz
+curl -fsS http://127.0.0.1:8765/metrics
+```
+
+- `/healthz` checks the database connection. The Compose API healthcheck uses `/readyz`, which also verifies the CLI SHA-256 and exact migration set. It returns HTTP 503 on a missing or newer migration: mixed schema/application versions are intentionally not treated as ready. It rehashes the CLI only when the file metadata changes, comparing the result to the build loaded at startup.
+- `/metrics` is an unauthenticated, instance-wide scrape in local mode only: it is not project scoped and is unavailable in shared mode. Keep it on loopback (`127.0.0.1`, the Compose default). Do not expose it through a public reverse proxy or bind a local-mode API directly to a public interface. The worker does not listen for HTTP.
+- `qbt_runs{state}` and `qbt_run_failures{error_class}` are current counts of stored runs; retention can decrease them. `qbt_queue_oldest_seconds` is zero when no run is queued. `qbt_run_duration_seconds{state}` is the mean elapsed time from first start to finish, including any retry delays, for stored runs with both timestamps. `qbt_http_requests_total{method,route,status}` counts responses using route templates, and `qbt_http_request_seconds` measures time to response headers. HTTP measurements reset on API restart.
+
+The API echoes a single `X-Request-ID` of 1–128 visible ASCII characters, or generates an ID if it is absent or invalid. API request logs include that ID, the method, route template, status and elapsed time. The API and worker both log the run and project IDs where available, so use the run ID to trace a request into the worker. Use opaque request IDs, not credentials. An unexpected API error before response headers also logs its exception type and request ID, without raw exception text. The worker logs claims, publication, terminal failures with their class, and lost leases. Its `storage_retry` event uses separate `storage_operation`, `storage_failure` and `exception_type` fields, without logging backend messages, credentials, or URLs. Logs stay plain text by default. Launch both services with `QBT_LOG_FORMAT=json` for JSON lines for the `qbt.api` and `qbt.worker` loggers, for example `QBT_LOG_FORMAT=json docker compose up -d`. Uvicorn and third-party libraries keep their own logging configuration. When running Uvicorn directly, use `--no-access-log` to avoid its separate log of raw URLs.
 
 ## Platform tests
 
