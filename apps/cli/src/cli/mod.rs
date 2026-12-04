@@ -1,3 +1,4 @@
+pub(crate) mod lookahead;
 mod paper;
 mod portfolio;
 
@@ -38,6 +39,8 @@ pub enum Command {
     Run(RunArgs),
     /// Run or resume a paper session on a recorded feed
     Paper(paper::PaperArgs),
+    /// Check a strategy for decisions that depend on unseen bars
+    CheckLookahead(lookahead::LookaheadArgs),
     /// Backtest multiple symbols on one shared cash account
     Portfolio(portfolio::PortfolioArgs),
     /// Validate and describe an OHLCV dataset
