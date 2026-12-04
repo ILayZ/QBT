@@ -65,6 +65,8 @@ struct WindowSummary {
     positive_fraction: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     includes_external_flows: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    selected_parameters: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -233,8 +235,35 @@ impl ReportData {
                     .iter()
                     .any(|run| run.cash_flow_metrics.is_some()),
                 positive_fraction: result.consistency,
+                selected_parameters: Vec::new(),
             }),
         })
+    }
+
+    pub fn optimized_walk_forward(
+        result: &WalkForwardResult,
+        optimization: &[qbt_engine::backtest::WindowOptimization],
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            optimization.len() == result.bounds.len(),
+            "Walk-forward selections must match the results"
+        );
+        let mut report = Self::walk_forward(result, quote_currency)?;
+        if let Some(summary) = &mut report.window_summary {
+            summary.selected_parameters = optimization
+                .iter()
+                .map(|fold| {
+                    let selected = &fold.selected;
+                    Ok(format!(
+                        "Trial {}: {}",
+                        selected.trial,
+                        serde_json::to_string(&selected.parameters)?
+                    ))
+                })
+                .collect::<Result<_>>()?;
+        }
+        Ok(report)
     }
 
     pub fn write_html(&self, output: &Path) -> Result<()> {
@@ -283,8 +312,16 @@ impl ReportData {
             .window_summary
             .as_ref()
             .map(|summary| {
+                let selections = if summary.selected_parameters.is_empty() {
+                    String::new()
+                } else {
+                    let rows = summary.selected_parameters.iter().enumerate().map(|(index, value)| {
+                        format!("<tr><td>{}</td><td>{}</td></tr>", index + 1, escape_html(value))
+                    }).collect::<String>();
+                    format!("<table><thead><tr><th>Window</th><th>Selected parameters</th></tr></thead><tbody>{rows}</tbody></table>")
+                };
                 format!(
-                    "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table></section>",
+                    "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table>{selections}</section>",
                     html_row(if summary.includes_external_flows { "Mean window return (raw)" } else { "Mean window return" }, &format!("{:.2}%", summary.mean_return * 100.0)),
                     html_row("Profitable windows", &format!("{:.2}%", summary.positive_fraction * 100.0)),
                 )

@@ -87,6 +87,22 @@ pub enum SearchMetric {
     FinalValue,
 }
 
+impl SearchMetric {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TotalReturn => "total_return",
+            Self::Cagr => "cagr",
+            Self::SharpeRatio => "sharpe_ratio",
+            Self::SortinoRatio => "sortino_ratio",
+            Self::CalmarRatio => "calmar_ratio",
+            Self::MaxDrawdown => "max_drawdown",
+            Self::UlcerIndex => "ulcer_index",
+            Self::WinRate => "win_rate",
+            Self::FinalValue => "final_value",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchDirection {

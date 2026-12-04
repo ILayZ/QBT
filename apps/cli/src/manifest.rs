@@ -18,6 +18,8 @@ pub struct RunManifest {
     pub spec: RunSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<qbt_engine::backtest::WalkForwardConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimize: Option<qbt_engine::search::SearchSpec>,
     #[serde(default, skip_serializing_if = "DatasetMetadata::is_empty")]
     pub dataset_metadata: DatasetMetadata,
 }
@@ -90,6 +92,7 @@ impl RunManifest {
             bars_xxh3_128: bars_hash(series),
             spec,
             windows: None,
+            optimize: None,
             dataset_metadata,
         })
     }
