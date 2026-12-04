@@ -4,12 +4,11 @@ use anyhow::{Result, ensure};
 use argh::FromArgs;
 use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy};
 use qbt_engine::data::{PriceSeries, Timeframe};
-use qbt_engine::diagnostics::check_strategy_lookahead;
+use qbt_engine::diagnostics::{LookaheadReport, check_strategy_lookahead};
 use qbt_engine::strategy::catalog::{
     COMPARISON_ID, DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK,
     DEFAULT_DIP_PERCENT,
 };
-use std::io::{self, Write};
 use std::path::PathBuf;
 
 /// Check for decisions that depend on unseen bars
@@ -77,7 +76,7 @@ pub struct LookaheadArgs {
 }
 
 impl LookaheadArgs {
-    pub fn execute(&self) -> Result<bool> {
+    pub fn execute(&self) -> Result<LookaheadReport> {
         let name = self.strategy.as_str();
         ensure!(
             !name.eq_ignore_ascii_case(COMPARISON_ID),
@@ -113,16 +112,11 @@ impl LookaheadArgs {
         .resolve(&[name], false)?;
         let series =
             PriceSeries::from_path_with(&self.input, "DATA".into(), spec.config.timeframe)?;
-        let result = check_strategy_lookahead(
+        check_strategy_lookahead(
             &Backtester::new(spec.config),
             &series,
             &spec.budget,
             &spec.strategies[0],
-        )?;
-        let mut stdout = io::stdout().lock();
-        serde_json::to_writer(&mut stdout, &result)?;
-        writeln!(stdout)?;
-        stdout.flush()?;
-        Ok(result.divergence.is_some())
+        )
     }
 }

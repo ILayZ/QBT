@@ -484,6 +484,9 @@ impl Backtester {
         mut run: StrategyRun<'_>,
         budget: &BuyBudget,
     ) -> Result<Vec<crate::diagnostics::Decision>> {
+        // This is a diagnostic probe, not the production causal view. The reference
+        // exposes the whole input, and each independent rerun only its own prefix.
+        // Execution still uses the next open inside that run's actual input.
         run.runtime.set_explain(true);
         let mut sim = Simulation::new(&self.config, run, budget, 0, &bars[0])?;
         let mut decisions = Vec::with_capacity(bars.len());
@@ -492,6 +495,7 @@ impl Backtester {
             sim.step_with_signal(
                 bars,
                 index,
+                bars,
                 |_| Ok(()),
                 |signal, runtime| {
                     decisions.push(crate::diagnostics::Decision {
@@ -794,13 +798,20 @@ impl Simulation {
         signal_index: usize,
         record: impl FnMut(OrderEvent) -> Result<()>,
     ) -> Result<()> {
-        self.step_with_signal(bars, signal_index, record, |_, _| {})
+        self.step_with_signal(
+            bars,
+            signal_index,
+            &bars[..=signal_index],
+            record,
+            |_, _| {},
+        )
     }
 
     fn step_with_signal(
         &mut self,
         bars: &[Bar],
         signal_index: usize,
+        decision_bars: &[Bar],
         mut record: impl FnMut(OrderEvent) -> Result<()>,
         observe: impl FnOnce(crate::strategy::Signal, &dyn StrategyRuntime),
     ) -> Result<()> {
@@ -837,7 +848,7 @@ impl Simulation {
             position_quantity: portfolio.position_quantity,
         };
         let context = BarContext {
-            bars: &bars[..=signal_index],
+            bars: decision_bars,
             index: signal_index,
             portfolio: position_view,
         };

@@ -16,6 +16,8 @@ pub(crate) struct Decision {
 #[derive(Debug, Serialize)]
 pub struct LookaheadReport {
     pub checked_prefixes: Vec<usize>,
+    /// Number of decision pairs actually compared (excludes the reference).
+    pub comparisons: usize,
     pub divergence: Option<Divergence>,
 }
 
@@ -38,6 +40,7 @@ pub fn check_strategy_lookahead(
     strategy: &Strategy,
 ) -> Result<LookaheadReport> {
     let timeframe = bt.config.timeframe;
+    strategy.validate_runtime_for(timeframe)?;
     let warm_up = match strategy {
         Strategy::Rule(document) => document.warm_up(),
         Strategy::DipDCA { lookback_hours, .. } => {
@@ -51,6 +54,8 @@ pub fn check_strategy_lookahead(
         } => (*fast_sma).max(*slow_sma) as usize,
         _ => 1,
     };
+    // Built-ins and rules are deliberately constructed from configuration only.
+    // The generic checker passes each run's own input to data-dependent factories.
     check_lookahead(bt, series, budget, warm_up, |_| {
         StrategyRun::for_strategy(strategy, timeframe)
     })
@@ -66,12 +71,19 @@ pub(crate) fn check_lookahead<'a>(
     series.validate_with(bt.config.timeframe)?;
     validate_cash_flows(&bt.config.cash_flows, series, 0)?;
     let bars = &series.bars;
-    let full = bt.decision_trace(bars, make(bars)?, budget)?;
     let lengths = prefix_lengths(bars.len(), warm_up);
     let mut report = LookaheadReport {
         checked_prefixes: Vec::with_capacity(lengths.len()),
+        comparisons: 0,
         divergence: None,
     };
+    if !lengths.iter().any(|&len| len < bars.len()) {
+        bt.config.validate_account()?;
+        budget.validate()?;
+        report.checked_prefixes = lengths;
+        return Ok(report);
+    }
+    let full = bt.decision_trace(bars, make(bars)?, budget)?;
     for len in lengths {
         report.checked_prefixes.push(len);
         if len == bars.len() {
@@ -81,6 +93,7 @@ pub(crate) fn check_lookahead<'a>(
         let trace = bt.decision_trace(prefix, make(prefix)?, budget)?;
         let limit = report.divergence.as_ref().map_or(len, |d| d.index.min(len));
         for (original, truncated) in full.iter().zip(&trace).take(limit) {
+            report.comparisons += 1;
             let node = first_differing_node(original, truncated);
             if original.signal != truncated.signal || node.is_some() {
                 report.divergence = Some(Divergence {
@@ -118,10 +131,12 @@ fn first_differing_node(full: &Decision, truncated: &Decision) -> Option<String>
 
 fn prefix_lengths(n: usize, warm_up: usize) -> Vec<usize> {
     let start = warm_up.max(2);
+    if start > n {
+        return Vec::new();
+    }
     if n <= 2000 {
         return (start..=n).collect();
     }
-    let start = start.min(n);
     let distance = (n - start) as u128;
     let mut lengths: Vec<_> = (0..500)
         .map(|i| start + (i * distance / 500) as usize)
@@ -213,6 +228,67 @@ mod tests {
         Ok(())
     }
 
+    struct ContextFutureReader;
+
+    impl StrategyRuntime for ContextFutureReader {
+        fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
+            if context.bars.get(context.index + 1).is_some() {
+                Signal::Buy { amount: 10.0 }
+            } else {
+                Signal::Hold
+            }
+        }
+    }
+
+    #[test]
+    fn future_bar_in_context_diverges_without_constructor_state() -> Result<()> {
+        let series = rising_series();
+        let bt = Backtester::new(BacktestConfig::default());
+        let budget = BuyBudget::default();
+        let runtime = || StrategyRun::benchmark("test-only", Box::new(ContextFutureReader));
+        let report = check_lookahead(&bt, &series, &budget, 1, |_| Ok(runtime()))?;
+        let d = report
+            .divergence
+            .expect("next bar must be visible only in the reference");
+        assert!(report.comparisons > 0);
+        assert_eq!((d.index, d.prefix_len), (1, 2));
+        assert_eq!(d.full, Signal::Buy { amount: 10.0 });
+        assert_eq!(d.truncated, Signal::Hold);
+
+        let mut orders = Vec::new();
+        bt.run_with_runtime(
+            &series,
+            runtime(),
+            &budget,
+            0,
+            |event| {
+                orders.push(event);
+                Ok(())
+            },
+            |_| {},
+        )?;
+        assert!(orders.is_empty(), "ordinary backtests must remain causal");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_up_without_a_proper_prefix_is_inconclusive() -> Result<()> {
+        let series = rising_series();
+        for (warm_up, expected) in [(5, vec![5]), (6, vec![])] {
+            let report = check_lookahead(
+                &Backtester::new(BacktestConfig::default()),
+                &series,
+                &BuyBudget::default(),
+                warm_up,
+                |_| unreachable!("no runtime is needed without a comparison"),
+            )?;
+            assert_eq!(report.checked_prefixes, expected);
+            assert_eq!(report.comparisons, 0);
+            assert!(report.divergence.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn last_bar_is_explained_but_never_filled() -> Result<()> {
         let series = rising_series();
@@ -250,5 +326,6 @@ mod tests {
         assert_eq!(lengths[lengths.len() - 2..], [4319, 4320]);
         assert!(lengths.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(prefix_lengths(1, 1).is_empty());
+        assert!(prefix_lengths(4320, 4321).is_empty());
     }
 }
