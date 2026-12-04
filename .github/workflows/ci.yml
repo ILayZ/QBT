@@ -40,6 +40,8 @@ jobs:
           test -s "$ruff_lock"
           python -m pip install --require-hashes --no-deps -r "$ruff_lock"
           ruff check apps sdk scripts
+      - name: Test offline agent replay
+        run: python -m unittest discover -s apps/agents/tests -v
 
   supply-chain:
     name: Supply chain
