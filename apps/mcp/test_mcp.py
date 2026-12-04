@@ -18,7 +18,7 @@ from mcp.client.stdio import stdio_client
 SERVER = Path(__file__).with_name("qbt_mcp.py").resolve()
 if str(SERVER.parent) not in sys.path:
     sys.path.insert(0, str(SERVER.parent))
-import qbt_mcp
+import qbt_mcp  # noqa: E402 - direct execution needs the server directory on sys.path first.
 
 SAMPLE = SERVER.parents[2] / "data" / "sample_btc_1h.csv"
 BASE = os.environ.get("QBT_URL", "http://127.0.0.1:8765")

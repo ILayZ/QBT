@@ -9,10 +9,10 @@ from uuid import UUID
 
 from datasets import DatasetError, store_dataset
 from market_data import (
-    BinanceSpotKlines,
     EPOCH,
-    ImportFailed,
     MILLISECOND,
+    BinanceSpotKlines,
+    ImportFailed,
     iso_timestamp,
     to_csv,
     validate_time_range,

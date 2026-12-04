@@ -1,4 +1,5 @@
 import {createComparison} from "./comparison.js";
+import {createRuleEditor} from "./rule-editor.js";
 import {renderSettings} from "./run-settings.js";
 
 const form = document.querySelector("form");
@@ -14,6 +15,15 @@ let selectedRun;
 let copySource;
 let cleanDraft;
 let optionsReady = false;
+let ruleEditor;
+let ruleEditorFields;
+let ruleCatalog;
+let ruleStrategy;
+let ruleValid = false;
+let ruleValidation;
+let ruleValidationTimer;
+const DOCUMENT_STRATEGY = "rule-document";
+const editingRuleDocument = () => form.elements.strategy.value === DOCUMENT_STRATEGY;
 let working = false;
 const formDefaults = new Map();
 const POLL_INTERVAL_MS = 1000;
@@ -62,7 +72,11 @@ async function fetchJson(url, options) {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     const detail = data.detail;
-    throw new Error(Array.isArray(detail) ? detail.map(x => x.loc.slice(1).join(".") + ": " + x.msg).join("\n") : detail || "HTTP " + response.status);
+    const error = new Error(Array.isArray(detail) ?
+      detail.map(x => x.loc.slice(1).join(".") + ": " + x.msg).join("\n") : detail || "HTTP " + response.status);
+    error.status = response.status;
+    error.detail = detail;
+    throw error;
   }
   return response.json();
 }
@@ -260,7 +274,7 @@ async function refresh() {
     const cancellable = run.state === "queued" || run.state === "running";
     const sameActiveState = cancellable && selectedRun?.id === run.id && selectedRun?.state === run.state;
     if (selectedRun?.id !== run.id) {
-      renderSettings(settings, run);
+      renderSettings(settings, run, ruleCatalog);
       if (run.origin_run_id) el("run-origin").append(...originLink(run));
     }
     selectedRun = run;
@@ -321,11 +335,13 @@ async function refresh() {
 }
 
 function updateRunActions() {
+  const ruleDocument = Boolean(selectedRun?.options?.rule?.schema);
   el("edit-copy").hidden = !selectedRun;
   el("repeat-run").hidden = selectedRun?.resolved_spec == null;
-  el("edit-copy").disabled = !optionsReady || working;
+  el("edit-copy").disabled = !optionsReady || working || (ruleDocument && !ruleEditor);
   el("repeat-run").disabled = working;
-  el("start").disabled = !optionsReady || working;
+  el("start").disabled = !optionsReady || working || (editingRuleDocument() && !ruleValid);
+  el("download-rule").disabled = !editingRuleDocument() || !ruleValid || working;
   el("validate-dataset").disabled = working || !el("file").files.length;
 }
 
@@ -388,9 +404,10 @@ function draftValues() {
     if (control instanceof HTMLSelectElement) values.push(control.value);
     if (control instanceof HTMLInputElement) {
       if (control.type === "file") values.push(control.files[0]);
-      else values.push(control.type === "checkbox" ? control.checked : control.value);
+      else values.push(["checkbox", "radio"].includes(control.type) ? control.checked : control.value);
     }
   }
+  if (editingRuleDocument()) values.push(JSON.stringify(ruleEditor.document()));
   return values;
 }
 
@@ -401,7 +418,9 @@ el("edit-copy").onclick = async () => {
   el("run-action-error").textContent = "";
   try {
     const strategy = form.elements.strategy;
-    if (![...strategy.options].some(option => option.value === source.options.strategy)) {
+    const rule = source.options.rule;
+    const strategyValue = rule?.schema ? DOCUMENT_STRATEGY : source.options.strategy;
+    if (![...strategy.options].some(option => option.value === strategyValue)) {
       throw new Error("This strategy is unavailable in the current catalog.");
     }
     if (!catalog.has(source.dataset)) {
@@ -409,7 +428,8 @@ el("edit-copy").onclick = async () => {
       if (source.id !== active) return;
       rememberDataset(dataset);
     }
-    const dirty = draftValues().some((value, index) => value !== cleanDraft[index]);
+    const values = draftValues();
+    const dirty = values.length !== cleanDraft.length || values.some((value, index) => value !== cleanDraft[index]);
     if (dirty && !window.confirm("Replace the current draft with a copy of this run?")) return;
     const windows = source.options.windows;
     el("evaluation").value = windows ? "windows" : "standard";
@@ -419,15 +439,16 @@ el("edit-copy").onclick = async () => {
       el("test-months").value = windows.test_months;
       el("step-months").value = windows.step_months;
     }
-    const rule = source.options.rule;
-    if (rule) {
+    if (rule?.schema) {
+      ruleEditor.load(rule);
+    } else if (rule) {
       el("rule-name").value = rule.name;
       el("rule-revision").value = rule.revision;
       el("rule-condition").value = rule.buy_when;
       el("rule-amount").value = rule.amount;
       el("rule-amount").dispatchEvent(new Event("input"));
     }
-    strategy.value = source.options.strategy;
+    strategy.value = strategyValue;
     strategy.dispatchEvent(new Event("change"));
     for (const [name, savedDefault] of formDefaults) {
       const input = form.elements.namedItem(name);
@@ -580,10 +601,66 @@ function addStrategyParameter(parameter) {
   return {field, input};
 }
 
+function scheduleRuleValidation() {
+  clearTimeout(ruleValidationTimer);
+  ruleValidation?.abort();
+  ruleValidation = null;
+  ruleValid = false;
+  const status = el("rule-validation-status");
+  status.textContent = "";
+  updateRunActions();
+  if (!editingRuleDocument()) return;
+  const fieldErrors = ruleEditor.numberErrors();
+  if (fieldErrors.length) {
+    ruleEditor.showErrors(fieldErrors);
+    status.textContent = "Correct the highlighted rule fields.";
+    return;
+  }
+  ruleEditor.clearErrors();
+  const controller = new AbortController();
+  ruleValidation = controller;
+  status.textContent = "Checking rule…";
+  ruleValidationTimer = setTimeout(async () => {
+    try {
+      const result = await request("/v1/rules/validate", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(ruleEditor.document()), signal: controller.signal,
+      });
+      if (ruleValidation !== controller) return;
+      ruleValid = result.valid === true;
+      ruleEditor.showErrors(result.errors ?? []);
+      status.textContent = ruleValid ? "Rule is valid." : "Correct the highlighted rule fields.";
+    } catch (error) {
+      if (ruleValidation !== controller) return;
+      ruleEditor.showErrors([{path: "", message: error.message}]);
+      status.textContent = "Rule validation unavailable.";
+    } finally {
+      if (ruleValidation === controller) updateRunActions();
+    }
+  }, 300);
+}
+
+function showRuleSubmissionErrors(error) {
+  const prefix = ["body", "options", "rule"];
+  if (error.status !== 422 || !Array.isArray(error.detail)) return false;
+  const errors = error.detail.filter(item => prefix.every((part, i) => item.loc?.[i] === part))
+    .map(item => ({path: item.loc.slice(prefix.length)
+      .reduce((path, part) => typeof part === "number" ? path + "[" + part + "]" :
+        path ? path + "." + part : part, ""), message: item.msg}));
+  if (!errors.length) return false;
+  ruleEditor.showErrors(errors);
+  el("rule-validation-status").textContent = "Correct the highlighted rule fields.";
+  ruleValid = false;
+  updateRunActions();
+  return true;
+}
+
 async function setup() {
   const project = await projectReady;
   const schema = await requestForProject(project, "/v1/run-options");
   const catalog = schema.strategy_catalog;
+  ruleCatalog = catalog.rule_document;
+  ruleStrategy = catalog.user_rule_id;
   const strategy = form.elements.strategy;
   strategy.replaceChildren();
   for (const {id} of catalog.strategies) {
@@ -592,7 +669,25 @@ async function setup() {
   el("rule-amount").addEventListener("input", ({target}) => {
     target.setCustomValidity(target.valueAsNumber <= 0 ? "Enter a positive buy amount." : "");
   });
-  strategy.add(new Option("Define a bar rule", catalog.user_rule_id));
+  strategy.add(new Option("Define a bar rule", ruleStrategy));
+  if (ruleCatalog) {
+    strategy.add(new Option("Build a rule", DOCUMENT_STRATEGY));
+    ruleEditorFields = el("document-editor-fields");
+    ruleEditor = createRuleEditor(ruleEditorFields, ruleCatalog);
+    ruleEditor.onChange(scheduleRuleValidation);
+    el("download-rule").onclick = () => {
+      if (!ruleValid || !editingRuleDocument() || working) return;
+      const rule = ruleEditor.document();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(rule, null, 2) + "\n"], {type: "application/json"}));
+      const link = document.createElement("a");
+      link.href = url;
+      const name = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(rule.name) ? rule.name : "rule";
+      link.download = name + "-r" + rule.revision + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+  }
+  if (selectedRun) renderSettings(settings, selectedRun, ruleCatalog);
   strategy.add(new Option("Compare all strategies", catalog.comparison_id));
   strategy.value = catalog.default_strategy;
   for (const [name, field] of Object.entries(schema.properties)) {
@@ -606,6 +701,14 @@ async function setup() {
     const custom = strategy.value === catalog.user_rule_id;
     el("rule-editor").disabled = !custom;
     el("rule-editor").hidden = !custom;
+    const editingDocument = editingRuleDocument();
+    el("document-editor").hidden = !editingDocument;
+    el("document-editor").disabled = !editingDocument;
+    if (editingDocument) {
+      if (!ruleEditorFields.isConnected) el("rule-validation-status").before(ruleEditorFields);
+    } else {
+      ruleEditorFields?.remove();
+    }
     const selected = catalog.strategies.find(item => item.id === strategy.value);
     for (const {field, input} of parameters) {
       const applies = strategy.value === catalog.comparison_id || selected?.parameter_ids.includes(input.name);
@@ -622,7 +725,10 @@ async function setup() {
     showStrategyFields();
     showCoverage();
   };
-  strategy.addEventListener("change", showStrategyFields);
+  strategy.addEventListener("change", () => {
+    showStrategyFields();
+    scheduleRuleValidation();
+  });
   showStrategyFields();
   for (const input of form.querySelectorAll('input[name][type="number"], input[name][type="checkbox"]')) {
     formDefaults.set(input.name, input.type === "checkbox" ? input.checked : input.value);
@@ -682,7 +788,8 @@ el("validate-dataset").onclick = async () => {
 
 async function submitRun(event, project) {
   event.preventDefault();
-  if (working || !optionsReady) return;
+  const isRuleDocument = editingRuleDocument();
+  if (working || !optionsReady || (isRuleDocument && !ruleValid)) return;
   const previousRun = active;
   const file = el("file").files[0];
   const datasetId = datasetSelect.value;
@@ -692,7 +799,10 @@ async function submitRun(event, project) {
     return;
   }
   const options = {strategy: form.elements.strategy.value, limit_includes_fees: form.elements.limit_includes_fees.checked};
-  if (!el("rule-editor").disabled) {
+  if (isRuleDocument) {
+    options.strategy = ruleStrategy;
+    options.rule = ruleEditor.document();
+  } else if (!el("rule-editor").disabled) {
     options.rule = {name: el("rule-name").value, revision: el("rule-revision").valueAsNumber,
                     buy_when: el("rule-condition").value, amount: el("rule-amount").valueAsNumber};
   }
@@ -725,7 +835,9 @@ async function submitRun(event, project) {
     loadHistory();
     if (previousRun === active) await openRun(run.id);
   } catch (err) {
-    el("error").textContent = err.message;
+    if (!isRuleDocument || !editingRuleDocument() || !showRuleSubmissionErrors(err)) {
+      el("error").textContent = err.message;
+    }
   } finally {
     progress.textContent = "";
     setSubmitting(false);

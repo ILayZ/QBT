@@ -3,6 +3,12 @@ use crate::strategy::bar_rule::validate_rule_name;
 use crate::strategy::indicators::IndicatorSpec;
 use std::fmt;
 
+pub(crate) const MAX_NODES: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_OFFSET: u32 = 10_000;
+pub(crate) const MIN_VARIADIC_ARGS: usize = 2;
+pub(crate) const MAX_VARIADIC_ARGS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleError {
     pub path: String,
@@ -79,11 +85,14 @@ impl Validator {
 
     fn visit(&mut self, expr: &Expr, path: &str, depth: usize, expected: Type) {
         self.nodes += 1;
-        if self.nodes == 257 {
-            self.error(path, "Rule document exceeds 256 expression nodes");
+        if self.nodes == MAX_NODES + 1 {
+            self.error(
+                path,
+                format!("Rule document exceeds {MAX_NODES} expression nodes"),
+            );
         }
-        if depth == 17 {
-            self.error(path, "Expression depth exceeds 16");
+        if depth == MAX_DEPTH + 1 {
+            self.error(path, format!("Expression depth exceeds {MAX_DEPTH}"));
         }
         let found = match expr {
             Expr::Const { value } => {
@@ -93,8 +102,11 @@ impl Validator {
                 Type::Number
             }
             Expr::Field { offset, .. } => {
-                if *offset > 10_000 {
-                    self.error(format!("{path}.offset"), "Offset must be at most 10000");
+                if *offset > MAX_OFFSET {
+                    self.error(
+                        format!("{path}.offset"),
+                        format!("Offset must be at most {MAX_OFFSET}"),
+                    );
                 }
                 Type::Number
             }
@@ -126,10 +138,12 @@ impl Validator {
                 Type::Bool
             }
             Expr::And { args } | Expr::Or { args } => {
-                if !(2..=16).contains(&args.len()) {
+                if !(MIN_VARIADIC_ARGS..=MAX_VARIADIC_ARGS).contains(&args.len()) {
                     self.error(
                         format!("{path}.args"),
-                        "Expected between 2 and 16 arguments",
+                        format!(
+                            "Expected between {MIN_VARIADIC_ARGS} and {MAX_VARIADIC_ARGS} arguments"
+                        ),
                     );
                 }
                 for (i, arg) in args.iter().enumerate() {

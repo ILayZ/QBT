@@ -8,11 +8,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
-import api
 from shared import connect, initialize
+
+pytestmark = pytest.mark.db
 
 FIXTURE = Path(__file__).with_name("fixtures") / "hourly.csv"
 WRITE_HEADERS = {"X-QBT-Request": "1"}
@@ -20,6 +22,10 @@ WRITE_HEADERS = {"X-QBT-Request": "1"}
 
 class CliConcurrencyTest(unittest.TestCase):
     def setUp(self):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
+        import api
+
+        self.api = api
         dsn = os.environ["DATABASE_URL"]
         schema = "test_cli_" + uuid4().hex
         with connect(autocommit=True) as db:
@@ -37,17 +43,17 @@ class CliConcurrencyTest(unittest.TestCase):
 
     def test_free_slot_is_acquired_and_released(self):
         slots = threading.BoundedSemaphore(1)
-        with patch.object(api, "CLI_SLOTS", slots):
-            with api.cli_slot():
+        with patch.object(self.api, "CLI_SLOTS", slots):
+            with self.api.cli_slot():
                 self.assertFalse(slots.acquire(blocking=False))
             self.assertTrue(slots.acquire(blocking=False))
             slots.release()
 
     def test_busy_slot_returns_503_with_retry_after(self):
         slots = threading.BoundedSemaphore(1)
-        self.enterContext(patch.object(api, "CLI_SLOTS", slots))
-        self.enterContext(patch.object(api, "CLI_SLOT_TIMEOUT_SECONDS", 0.1))
-        with TestClient(api.app) as client:
+        self.enterContext(patch.object(self.api, "CLI_SLOTS", slots))
+        self.enterContext(patch.object(self.api, "CLI_SLOT_TIMEOUT_SECONDS", 0.1))
+        with TestClient(self.api.app) as client:
             upload = client.post("/v1/datasets", content=FIXTURE.read_bytes(),
                                  headers={"Content-Type": "text/csv", **WRITE_HEADERS})
             self.assertEqual(upload.status_code, 201, upload.text)

@@ -14,6 +14,8 @@ The worker executes one simulation at a time with two CPUs, 1 GiB of memory, and
 
 Open http://127.0.0.1:8765 in a browser to upload CSV or Parquet data or select a saved dataset, choose a strategy or compare all five, and download results. Open a previous result from Run history or bookmark its URL. History includes runs submitted directly through the API. Use `GET /v1/runs?limit=20` to list recent runs and pass the returned `next` ID as `before` for the following page. The form loads the running build’s strategy catalog from `GET /v1/run-options` and shows the fields for the selected strategy. Comparison shows all available strategy fields. The endpoint includes the existing JSON Schema and a `strategy_catalog` entry identical to `qbt strategies --json`. Strategy IDs and aliases are case-insensitive. Fixed algorithm settings are listed in `fixed_parameters`.
 
+The run-options `strategy_catalog` includes `rule_document`, which describes the `qbt.rule/1` schema, operators, indicators, and limits. Submit a document in run options as `{"strategy":"UserRule","rule":{...}}`; documents are limited to 64 KiB and validated by the engine. `POST /v1/rules/validate?project=<id>` accepts a rule document and returns `valid`, field-level `errors`, and `warm_up` without creating a run. Invalid rule logic, including a missing or unsupported `schema`, returns HTTP 200 with `valid: false` from this endpoint; payloads over 64 KiB return HTTP 413. Run submissions return HTTP 422 with validation locations under `options.rule`. Legacy bar-rule JSON remains supported.
+
 In a second shell, upload the sample and submit a comparison. These examples use jq.
 
 ```bash
@@ -168,7 +170,7 @@ Existing rows stay readable after enabling the bucket. Run the migration in batc
 docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
 ```
 
-Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and checks live references again while holding the same per-key database lock used for publication. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
+Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and rechecks live references under the per-key database lock. For dataset uploads, that lock stays on the same connection across staging and publication; the project quota lock is acquired only after object storage I/O finishes. Closing the connection releases the key lock on success or failure. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
@@ -250,3 +252,60 @@ Portfolio and walk-forward summaries include `sharpe_ratio`, `sortino_ratio`,
 `calmar_ratio`, `win_rate`, and `profit_factor`. Win rate is a fraction. Undefined
 ratios are `null`. The profit factor is `"infinite"` when there are realized gains
 and zero realized losses. See the [performance ratio definitions](../../README.md#performance-ratios).
+
+## Observability
+
+Use these endpoints on the default loopback listener:
+
+```bash
+curl -fsS http://127.0.0.1:8765/healthz
+curl -fsS http://127.0.0.1:8765/readyz
+curl -fsS http://127.0.0.1:8765/metrics
+```
+
+- `/healthz` checks the database connection. The Compose API healthcheck uses `/readyz`, which also verifies the CLI SHA-256 and exact migration set. It returns HTTP 503 on a missing or newer migration: mixed schema/application versions are intentionally not treated as ready. It rehashes the CLI only when the file metadata changes, comparing the result to the build loaded at startup.
+- `/metrics` is an unauthenticated, instance-wide scrape in local mode only: it is not project scoped and is unavailable in shared mode. Keep it on loopback (`127.0.0.1`, the Compose default). Do not expose it through a public reverse proxy or bind a local-mode API directly to a public interface. The worker does not listen for HTTP.
+- `qbt_runs{state}` and `qbt_run_failures{error_class}` are current counts of stored runs; retention can decrease them. `qbt_queue_oldest_seconds` is zero when no run is queued. `qbt_run_duration_seconds{state}` is the mean elapsed time from first start to finish, including any retry delays, for stored runs with both timestamps. `qbt_http_requests_total{method,route,status}` counts responses using route templates, and `qbt_http_request_seconds` measures time to response headers. HTTP measurements reset on API restart.
+
+The API echoes a single `X-Request-ID` of 1–128 visible ASCII characters, or generates an ID if it is absent or invalid. API request logs include that ID, the method, route template, status and elapsed time. The API and worker both log the run and project IDs where available, so use the run ID to trace a request into the worker. Use opaque request IDs, not credentials. An unexpected API error before response headers also logs its exception type and request ID, without raw exception text. The worker logs claims, publication, terminal failures with their class, and lost leases. Its `storage_retry` event uses separate `storage_operation`, `storage_failure` and `exception_type` fields, without logging backend messages, credentials, or URLs. Logs stay plain text by default. Launch both services with `QBT_LOG_FORMAT=json` for JSON lines for the `qbt.api` and `qbt.worker` loggers, for example `QBT_LOG_FORMAT=json docker compose up -d`. Uvicorn and third-party libraries keep their own logging configuration. When running Uvicorn directly, use `--no-access-log` to avoid its separate log of raw URLs.
+
+## Platform tests
+
+The runtime and development lock files target Linux with Python 3.12 (the
+container and CI environment). On other hosts, use a Linux container for the
+locked installation. From the repository root, install the platform and test
+dependencies:
+
+```bash
+python -m pip install --require-hashes -r apps/platform/requirements.lock
+python -m pip install --require-hashes -r apps/platform/requirements-dev.lock
+ruff check apps sdk scripts
+```
+
+When changing `requirements-dev.in`, regenerate its lock with the runtime lock
+as a constraint so the test and runtime environments agree on shared packages:
+
+```bash
+docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
+  sh -c 'pip install pip-tools && pip-compile --generate-hashes --no-emit-index-url --strip-extras \
+    -c requirements.lock --output-file=requirements-dev.lock requirements-dev.in'
+```
+
+Use a disposable PostgreSQL instance and a built release CLI (or set `QBT_BINARY`
+to its path). Generate the comparison fixtures before running the live suite:
+
+```bash
+bash scripts/e2e_verify.sh
+DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt python -m pytest apps/platform -m 'not compose and not s3'
+```
+
+Select dependencies with the `db`, `browser`, `s3` and `compose` markers. Test
+modules declare them with `pytestmark` or a decorator; only `test_compose.py` is
+marked in `conftest.py` because it also runs on hosts without pytest. For
+example, `-m 'not db and not browser and not s3 and not compose'` selects cases
+that need no external test service. Browser tests use Chromium. The S3 and
+Compose scenarios need independently running services; CI configures those
+separately. Pytest starts a local API and worker for live tests unless
+`QBT_TEST_REUSE_SERVICES=1` is set. With `QBT_TEST_FORBID_SKIPS=1`, any skipped
+test fails the run. Behind an HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` so
+the readiness checks reach the local API. The test scripts can still run directly.

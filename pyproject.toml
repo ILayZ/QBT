@@ -1,0 +1,14 @@
+[tool.pytest.ini_options]
+testpaths = ["apps/platform"]
+addopts = "--strict-markers"
+markers = [
+    "db: requires PostgreSQL",
+    "s3: requires an S3-compatible endpoint",
+    "browser: requires a Playwright Chromium browser",
+    "compose: requires a running Docker Compose stack",
+]
+
+[tool.ruff]
+line-length = 120
+src = ["apps/platform", "apps/mcp", "sdk/python", "scripts"]
+lint.select = ["E", "F", "W", "I", "B"]

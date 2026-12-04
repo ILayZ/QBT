@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::SecondsFormat;
 use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
 use qbt_engine::metrics::ProfitFactor;
+use qbt_engine::portfolio::LegSummary;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -43,12 +44,26 @@ pub struct ReportData {
     single_equity: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_summary: Option<WindowSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legs: Vec<LegReport>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegReport {
+    symbol: String,
+    strategy: String,
+    final_quantity: f64,
+    final_value: f64,
+    executed_orders: usize,
+    skipped_buys: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WindowSummary {
     mean_return: f64,
     positive_fraction: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    includes_external_flows: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,7 +163,28 @@ impl ReportData {
             quote_currency: quote_currency.map(str::to_owned),
             single_equity,
             window_summary: None,
+            legs: Vec::new(),
         })
+    }
+
+    pub fn portfolio<'a>(
+        result: &BacktestResult,
+        legs: impl IntoIterator<Item = (&'a LegSummary, &'a str)>,
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        let mut report = Self::with_currency(std::slice::from_ref(result), false, quote_currency)?;
+        report.legs = legs
+            .into_iter()
+            .map(|(leg, strategy)| LegReport {
+                symbol: leg.symbol.clone(),
+                strategy: strategy.to_owned(),
+                final_quantity: leg.final_quantity,
+                final_value: leg.final_value,
+                executed_orders: leg.executed_orders,
+                skipped_buys: leg.skipped_buys,
+            })
+            .collect();
+        Ok(report)
     }
 
     pub fn walk_forward(result: &WalkForwardResult, quote_currency: Option<&str>) -> Result<Self> {
@@ -188,8 +224,13 @@ impl ReportData {
             comparison_baseline: None,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity: None,
+            legs: Vec::new(),
             window_summary: Some(WindowSummary {
                 mean_return: result.total_oos_return,
+                includes_external_flows: result
+                    .out_of_sample_results
+                    .iter()
+                    .any(|run| run.cash_flow_metrics.is_some()),
                 positive_fraction: result.consistency,
             }),
         })
@@ -243,7 +284,7 @@ impl ReportData {
             .map(|summary| {
                 format!(
                     "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table></section>",
-                    html_row("Mean window return", &format!("{:.2}%", summary.mean_return * 100.0)),
+                    html_row(if summary.includes_external_flows { "Mean window return (raw)" } else { "Mean window return" }, &format!("{:.2}%", summary.mean_return * 100.0)),
                     html_row("Profitable windows", &format!("{:.2}%", summary.positive_fraction * 100.0)),
                 )
             })
@@ -254,9 +295,37 @@ impl ReportData {
             .map(PortfolioReport::render)
             .collect();
 
+        let legs = if self.legs.is_empty() {
+            String::new()
+        } else {
+            let rows = self.legs.iter().map(|leg| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2} {}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&leg.symbol),
+                    escape_html(&leg.strategy),
+                    if leg.final_quantity != 0.0 && leg.final_quantity.abs() < 1e-8 {
+                        format!("{:.8e}", leg.final_quantity)
+                    } else {
+                        format!("{:.8}", leg.final_quantity)
+                    },
+                    leg.final_value,
+                    escape_html(unit),
+                    leg.executed_orders,
+                    leg.skipped_buys,
+                )
+            }).collect::<String>();
+            format!(
+                "\n<section class=\"report-section\"><h2>Legs</h2><table><thead><tr>\
+                <th>Symbol</th><th>Strategy</th><th>Final quantity</th><th>Final value</th>\
+                <th>Executed orders</th><th>Skipped buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
+            )
+        };
+
         Ok(report_page(
             "QBT Report",
-            &format!("    {comparison}\n    {single_chart}\n    {window_summary}\n    {sections}"),
+            &format!(
+                "    {comparison}\n    {single_chart}\n    {window_summary}\n    {sections}{legs}"
+            ),
             "",
         ))
     }
@@ -295,6 +364,11 @@ fn report_page(title: &str, content: &str, style: &str) -> String {
 
 impl PortfolioReport {
     fn new(r: &BacktestResult, unit: &str) -> Self {
+        let (total_return, cagr) = if r.cash_flow_metrics.is_some() {
+            ("Total Return (raw)", "CAGR (raw)")
+        } else {
+            ("Total Return", "CAGR")
+        };
         let mut rows = [
             ("Strategy", r.strategy_name.clone()),
             (
@@ -302,8 +376,8 @@ impl PortfolioReport {
                 format!("{:.2} {unit}", r.initial_capital),
             ),
             ("Final Value", format!("{:.2} {unit}", r.final_value)),
-            ("Total Return", format!("{:.2}%", r.total_return * 100.0)),
-            ("CAGR", format!("{:.2}%", r.cagr * 100.0)),
+            (total_return, format!("{:.2}%", r.total_return * 100.0)),
+            (cagr, format!("{:.2}%", r.cagr * 100.0)),
             ("Sharpe Ratio", format_ratio(r.sharpe_ratio)),
             ("Sortino Ratio", format_ratio(r.sortino_ratio)),
             ("Calmar Ratio", format_ratio(r.calmar_ratio)),
@@ -324,6 +398,15 @@ impl PortfolioReport {
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect::<Vec<_>>();
+        if let Some(metrics) = &r.cash_flow_metrics {
+            rows.push(("TWR".into(), format!("{:.2}%", metrics.twr * 100.0)));
+            rows.push((
+                "XIRR".into(),
+                metrics
+                    .xirr
+                    .map_or_else(|| "N/A".into(), |rate| format!("{:.2}%", rate * 100.0)),
+            ));
+        }
         if let Some(reserve) = r.dip_reserve {
             rows.push(("Unspent reserve".into(), format!("{reserve:.2} {unit}")));
             rows.push((
@@ -511,6 +594,7 @@ mod tests {
             num_trades: 10,
             executed_orders: Some(12),
             equity_curve: vec![10000.0, 10500.0, 11000.0, 12000.0],
+            cash_flow_metrics: None,
             trade_log: vec![Trade {
                 entry_time: chrono::Utc::now(),
                 exit_time: Some(chrono::Utc::now()),
@@ -552,6 +636,7 @@ mod tests {
             executed_orders: Some(0),
             equity_curve: vec![100.0],
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         };
         let cases = [
             (
@@ -624,6 +709,7 @@ mod tests {
             executed_orders: Some(0),
             equity_curve: vec![100.0, final_value],
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         };
         let results = vec![result("MomentumSMA", 110.0), result("DipDCA", 120.0)];
 
@@ -701,6 +787,7 @@ mod tests {
             executed_orders,
             equity_curve: vec![100.0],
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         };
         let no_fills = result("VolAdjustedDCA<&>", Some(0), 4);
         let normal = result("DCA", Some(1), 0);

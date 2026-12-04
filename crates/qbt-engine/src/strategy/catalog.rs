@@ -449,6 +449,7 @@ pub fn strategy_catalog() -> Value {
         "default_strategy": DEFAULT_STRATEGY,
         "comparison_id": COMPARISON_ID,
         "user_rule_id": USER_RULE_ID,
+        "rule_document": crate::strategy::dsl::catalog(),
         "strategies": STRATEGIES,
         "parameters": [
             {
