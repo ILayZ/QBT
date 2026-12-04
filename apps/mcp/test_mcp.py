@@ -5,7 +5,6 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager, contextmanager
-from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
@@ -169,18 +168,21 @@ def run_unit_tests():
 
 
 @asynccontextmanager
-async def session(**env):
+async def session(*, legacy=False, **env):
     parameters = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env={**ENV, **env})
     async with stdio_client(parameters) as (read, write):
-        async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as client:
-            await client.initialize()
+        async with ClientSession(read, write, read_timeout_seconds=45.0) as client:
+            if legacy:
+                await client.initialize()
+            else:
+                await client.discover()
             yield client
 
 
 async def call(client, tool, **arguments):
     result = await client.call_tool(tool, arguments)
-    assert not result.isError, result
-    structured = getattr(result, "structuredContent", None)
+    assert not result.is_error, result
+    structured = result.structured_content
     if structured is not None:
         return structured.get("result", structured)
     if tool == "read_artifact":
@@ -255,7 +257,8 @@ async def verify(dataset):
             assert cancelled["state"] == "cancelled", cancelled
             assert (await call(client, "get_run", run_id=walk_forward["id"]))["state"] == "cancelled"
 
-    async with session(QBT_PROJECT=str(uuid4())) as other:
+    async with session(legacy=True, QBT_PROJECT=str(uuid4())) as other:
+        assert {tool.name for tool in (await other.list_tools()).tools} == TOOLS
         denied = await call(other, "get_run", run_id=run_id)
         assert set(denied) == {"error"} and denied["error"]["status"] in {404, 422}, denied
 
