@@ -4,7 +4,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 QBT_URL = os.environ.get("QBT_URL", "http://127.0.0.1:8765")
 ACCOUNT_ID = os.environ.get("QBT_ACCOUNT_ID")
@@ -15,7 +15,7 @@ MANIFEST_HASHES = ("executable_xxh3_128", "bars_xxh3_128")
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ArtifactName = Literal["summary.json", "orders.csv", "equity.json", "manifest.json"]
 
-mcp = FastMCP("qbt")
+mcp = MCPServer("qbt")
 
 
 def error(status: int | None, detail: Any) -> dict[str, Any]:
