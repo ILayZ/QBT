@@ -31,6 +31,12 @@ pub trait StrategyRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal;
 
     fn set_schedule_offset(&mut self, _offset: usize) {}
+
+    fn set_explain(&mut self, _enabled: bool) {}
+
+    fn explain(&self) -> Vec<(String, Option<f64>)> {
+        Vec::new()
+    }
 }
 
 struct DcaRuntime {

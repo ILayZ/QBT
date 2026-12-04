@@ -1,3 +1,4 @@
+pub(crate) mod lookahead;
 mod portfolio;
 
 use anyhow::{Context, Result};
@@ -35,6 +36,8 @@ pub struct Cli {
 pub enum Command {
     /// Run a backtest on a price series
     Run(RunArgs),
+    /// Check a strategy for decisions that depend on unseen bars
+    CheckLookahead(lookahead::LookaheadArgs),
     /// Backtest multiple symbols on one shared cash account
     Portfolio(portfolio::PortfolioArgs),
     /// Validate and describe an OHLCV dataset

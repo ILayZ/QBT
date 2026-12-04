@@ -19,6 +19,12 @@ fn main() -> Result<()> {
         Command::ValidateRule(args) => args.execute(),
         Command::Replay(args) => args.execute(),
         Command::Run(args) => args.execute(),
+        Command::CheckLookahead(args) => {
+            if args.execute()? {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
         Command::Portfolio(args) => args.execute(),
         Command::WalkForward(args) => args.execute(),
         Command::Search(args) => args.execute(),

@@ -9,34 +9,59 @@ struct IndicatorState {
     value: Option<f64>,
 }
 
-type Evaluate<T> = Box<dyn Fn(&BarContext<'_>, &[IndicatorState]) -> T>;
+type Trace = Option<Vec<(String, Option<f64>)>>;
+type Evaluate<T> = Box<dyn Fn(&BarContext<'_>, &[IndicatorState], &mut Trace) -> T>;
+
+fn explain_node<T: Copy + 'static>(
+    path: String,
+    evaluate: Evaluate<T>,
+    encode: fn(T) -> Option<f64>,
+) -> Evaluate<T> {
+    Box::new(move |context, states, trace| {
+        let index = trace.as_mut().map(|nodes| {
+            let index = nodes.len();
+            nodes.push((path.clone(), None));
+            index
+        });
+        let value = evaluate(context, states, trace);
+        if let (Some(index), Some(nodes)) = (index, trace.as_mut()) {
+            nodes[index].1 = encode(value);
+        }
+        value
+    })
+}
 
 pub(in crate::strategy) struct DslRuntime {
     indicators: Vec<IndicatorState>,
     entry: Evaluate<bool>,
     exit: Option<Evaluate<bool>>,
     amount: f64,
+    trace: Trace,
 }
 
 impl DslRuntime {
     pub(in crate::strategy) fn new(document: &RuleDocument) -> Self {
         let mut indicators = Vec::new();
-        let entry = condition(&document.entry.when, &mut indicators);
+        let entry = condition(&document.entry.when, &mut indicators, "entry.when".into());
         let exit = document
             .exit
             .as_ref()
-            .map(|exit| condition(&exit.when, &mut indicators));
+            .map(|exit| condition(&exit.when, &mut indicators, "exit.when".into()));
         Self {
             indicators,
             entry,
             exit,
             amount: document.entry.amount,
+            trace: None,
         }
     }
 }
 
 impl StrategyRuntime for DslRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
+        if let Some(trace) = &mut self.trace {
+            trace.clear();
+        }
         let bar = &context.bars[context.index];
         for state in &mut self.indicators {
             state.value = state
@@ -48,16 +73,24 @@ impl StrategyRuntime for DslRuntime {
             && self
                 .exit
                 .as_ref()
-                .is_some_and(|exit| exit(context, &self.indicators))
+                .is_some_and(|exit| exit(context, &self.indicators, &mut self.trace))
         {
             Signal::Sell { amount: SELL_ALL }
-        } else if (self.entry)(context, &self.indicators) {
+        } else if (self.entry)(context, &self.indicators, &mut self.trace) {
             Signal::Buy {
                 amount: self.amount,
             }
         } else {
             Signal::Hold
         }
+    }
+
+    fn set_explain(&mut self, enabled: bool) {
+        self.trace = enabled.then(Vec::new);
+    }
+
+    fn explain(&self) -> Vec<(String, Option<f64>)> {
+        self.trace.clone().unwrap_or_default()
     }
 }
 
@@ -77,15 +110,19 @@ fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn number(expr: &Expr, indicators: &mut Vec<IndicatorState>) -> Evaluate<Option<f64>> {
-    match expr {
+fn number(
+    expr: &Expr,
+    indicators: &mut Vec<IndicatorState>,
+    path: String,
+) -> Evaluate<Option<f64>> {
+    let evaluate: Evaluate<Option<f64>> = match expr {
         Expr::Const { value } => {
             let value = finite(*value);
-            Box::new(move |_, _| value)
+            Box::new(move |_, _, _| value)
         }
         Expr::Field { field, offset } => {
             let (field, offset) = (*field, *offset as usize);
-            Box::new(move |context, _| {
+            Box::new(move |context, _, _| {
                 let index = context.index.checked_sub(offset)?;
                 finite(field.read(&context.bars[index]))
             })
@@ -97,52 +134,63 @@ fn number(expr: &Expr, indicators: &mut Vec<IndicatorState>) -> Evaluate<Option<
                 indicator: spec.build(),
                 value: None,
             });
-            Box::new(move |_, states| states[index].value)
+            Box::new(move |_, states, _| states[index].value)
         }
-        Expr::Add { left, right } => binary(left, right, indicators, |a, b| finite(a + b)),
-        Expr::Sub { left, right } => binary(left, right, indicators, |a, b| finite(a - b)),
-        Expr::Mul { left, right } => binary(left, right, indicators, |a, b| finite(a * b)),
-        Expr::Div { left, right } => binary(left, right, indicators, |a, b| finite(a / b)),
-        _ => Box::new(|_, _| None),
-    }
+        Expr::Add { left, right } => binary(left, right, indicators, &path, |a, b| finite(a + b)),
+        Expr::Sub { left, right } => binary(left, right, indicators, &path, |a, b| finite(a - b)),
+        Expr::Mul { left, right } => binary(left, right, indicators, &path, |a, b| finite(a * b)),
+        Expr::Div { left, right } => binary(left, right, indicators, &path, |a, b| finite(a / b)),
+        _ => Box::new(|_, _, _| None),
+    };
+    explain_node(path, evaluate, |v| v)
 }
 
 fn binary<T: Default + 'static>(
     left: &Expr,
     right: &Expr,
     indicators: &mut Vec<IndicatorState>,
+    path: &str,
     operation: fn(f64, f64) -> T,
 ) -> Evaluate<T> {
-    let left = number(left, indicators);
-    let right = number(right, indicators);
-    Box::new(
-        move |context, states| match (left(context, states), right(context, states)) {
+    let left = number(left, indicators, format!("{path}.left"));
+    let right = number(right, indicators, format!("{path}.right"));
+    Box::new(move |context, states, trace| {
+        match (left(context, states, trace), right(context, states, trace)) {
             (Some(a), Some(b)) => operation(a, b),
             _ => T::default(),
-        },
-    )
+        }
+    })
 }
 
-fn condition(expr: &Expr, indicators: &mut Vec<IndicatorState>) -> Evaluate<bool> {
-    match expr {
-        Expr::Gt { left, right } => binary(left, right, indicators, |a, b| a > b),
-        Expr::Ge { left, right } => binary(left, right, indicators, |a, b| a >= b),
-        Expr::Lt { left, right } => binary(left, right, indicators, |a, b| a < b),
-        Expr::Le { left, right } => binary(left, right, indicators, |a, b| a <= b),
+fn condition(expr: &Expr, indicators: &mut Vec<IndicatorState>, path: String) -> Evaluate<bool> {
+    let evaluate: Evaluate<bool> = match expr {
+        Expr::Gt { left, right } => binary(left, right, indicators, &path, |a, b| a > b),
+        Expr::Ge { left, right } => binary(left, right, indicators, &path, |a, b| a >= b),
+        Expr::Lt { left, right } => binary(left, right, indicators, &path, |a, b| a < b),
+        Expr::Le { left, right } => binary(left, right, indicators, &path, |a, b| a <= b),
         Expr::And { args } | Expr::Or { args } => {
-            let args: Vec<_> = args.iter().map(|arg| condition(arg, indicators)).collect();
+            let args: Vec<_> = args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| condition(arg, indicators, format!("{path}.args[{i}]")))
+                .collect();
             if matches!(expr, Expr::And { .. }) {
-                Box::new(move |context, states| args.iter().all(|arg| arg(context, states)))
+                Box::new(move |context, states, trace| {
+                    args.iter().all(|arg| arg(context, states, trace))
+                })
             } else {
-                Box::new(move |context, states| args.iter().any(|arg| arg(context, states)))
+                Box::new(move |context, states, trace| {
+                    args.iter().any(|arg| arg(context, states, trace))
+                })
             }
         }
         Expr::Not { arg } => {
-            let arg = condition(arg, indicators);
-            Box::new(move |context, states| !arg(context, states))
+            let arg = condition(arg, indicators, format!("{path}.arg"));
+            Box::new(move |context, states, trace| !arg(context, states, trace))
         }
-        _ => Box::new(|_, _| false),
-    }
+        _ => Box::new(|_, _, _| false),
+    };
+    explain_node(path, evaluate, |value| Some(if value { 1.0 } else { 0.0 }))
 }
 
 #[cfg(test)]
