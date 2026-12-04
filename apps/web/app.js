@@ -1,5 +1,6 @@
 import {createComparison} from "./comparison.js";
 import {createRuleEditor} from "./rule-editor.js";
+import {setupRuleDrafts} from "./rule-drafts.js";
 import {renderSettings} from "./run-settings.js";
 
 const form = document.querySelector("form");
@@ -17,6 +18,7 @@ let cleanDraft;
 let optionsReady = false;
 let ruleEditor;
 let ruleEditorFields;
+let ruleDrafts;
 let ruleCatalog;
 let ruleStrategy;
 let ruleValid = false;
@@ -342,6 +344,7 @@ function updateRunActions() {
   el("repeat-run").disabled = working;
   el("start").disabled = !optionsReady || working || (editingRuleDocument() && !ruleValid);
   el("download-rule").disabled = !editingRuleDocument() || !ruleValid || working;
+  ruleDrafts?.update();
   el("validate-dataset").disabled = working || !el("file").files.length;
 }
 
@@ -440,6 +443,7 @@ el("edit-copy").onclick = async () => {
       el("step-months").value = windows.step_months;
     }
     if (rule?.schema) {
+      ruleDrafts?.reset();
       ruleEditor.load(rule);
     } else if (rule) {
       el("rule-name").value = rule.name;
@@ -675,6 +679,23 @@ async function setup() {
     ruleEditorFields = el("document-editor-fields");
     ruleEditor = createRuleEditor(ruleEditorFields, ruleCatalog);
     ruleEditor.onChange(scheduleRuleValidation);
+    if (schema.rule_drafting === true) {
+      ruleDrafts = setupRuleDrafts({
+        request,
+        current: () => editingRuleDocument() && !working ? JSON.stringify(ruleEditor.document()) : null,
+        apply(result) {
+          clearTimeout(ruleValidationTimer);
+          ruleValidation?.abort();
+          ruleValidation = null;
+          ruleEditor.load(result.document, {draft: true});
+          const fieldErrors = ruleEditor.numberErrors();
+          ruleValid = result.valid === true && !fieldErrors.length;
+          ruleEditor.showErrors(result.diagnostics?.length ? result.diagnostics : fieldErrors);
+          el("rule-validation-status").textContent = ruleValid ? "Rule is valid." : "Correct the highlighted rule fields.";
+          updateRunActions();
+        },
+      });
+    }
     el("download-rule").onclick = () => {
       if (!ruleValid || !editingRuleDocument() || working) return;
       const rule = ruleEditor.document();
@@ -726,6 +747,7 @@ async function setup() {
     showCoverage();
   };
   strategy.addEventListener("change", () => {
+    ruleDrafts?.reset();
     showStrategyFields();
     scheduleRuleValidation();
   });
