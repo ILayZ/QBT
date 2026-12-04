@@ -1,3 +1,5 @@
+import {createRuleEditor} from "./rule-editor.js";
+
 const executionFields = [
   ["Initial capital", "initial_capital", "capital"],
   ["Fee (fraction)", "trading_fee", "fee"],
@@ -41,33 +43,63 @@ function addFields(list, fields, resolved, options) {
   }
 }
 
-export function renderSettings(section, run) {
+export function renderSettings(section, run, ruleCatalog) {
   section.hidden = !run;
   const settings = section.querySelector("dl");
   const parameters = section.querySelector("details");
   const strategies = parameters.querySelector("div");
+  let ruleView = section.querySelector("[data-rule-document]");
+  if (!ruleView) {
+    ruleView = document.createElement("section");
+    ruleView.dataset.ruleDocument = "true";
+    ruleView.setAttribute("aria-label", "Rule document (read-only)");
+    settings.after(ruleView);
+  }
   settings.replaceChildren();
   strategies.replaceChildren();
+  ruleView.hidden = true;
+  ruleView.replaceChildren();
   parameters.open = false;
   if (!run) return;
 
   const manifest = run.resolved_spec?.manifest;
   const spec = manifest?.spec;
+  const search = run.resolved_spec?.search;
   const {options} = run;
-  section.querySelector("p").hidden = Boolean(spec);
+  section.querySelector("p").hidden = Boolean(spec || search);
   const windows = spec ? manifest.windows : options.windows;
   const strategy = options.strategy === "all" ? "Compare all strategies" : options.strategy;
   addSetting(settings, "Strategy", options.rule?.name ?? strategy);
-  addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
-  addFields(settings, executionFields, spec?.config, options);
-  addFields(settings, budgetFields, spec?.budget, options);
+  if (options.rule?.schema) {
+    addSetting(settings, "Revision", options.rule.revision);
+    addSetting(settings, "Position", options.rule.position ?? "accumulate");
+    if (ruleCatalog) {
+      createRuleEditor(ruleView, ruleCatalog, {readOnly: true}).load(options.rule);
+    } else {
+      const fallback = document.createElement("pre");
+      fallback.className = "rule-json-fallback";
+      fallback.textContent = JSON.stringify(options.rule, null, 2);
+      ruleView.append(fallback);
+    }
+    ruleView.hidden = false;
+  }
+  addSetting(settings, "Evaluation", search ? "Parameter search" : windows ? "Walk-forward" : "Full dataset");
+  addFields(settings, executionFields, spec?.config ?? search?.config, options);
+  addFields(settings, budgetFields, spec?.budget ?? search?.budget, options);
   if (windows) {
     addSetting(settings, "History offset (30-day months)", windows.train_months);
     addSetting(settings, "Test length (30-day months)", windows.test_months);
     addSetting(settings, "Window step (30-day months)", windows.step_months);
   }
 
-  if (spec) {
+  if (search) {
+    const values = document.createElement("dl");
+    addSetting(values, "Search space", JSON.stringify(search.space));
+    addSetting(values, "Method", JSON.stringify(search.method));
+    addSetting(values, "Objective", JSON.stringify(search.objective));
+    addSetting(values, "Fixed parameters", JSON.stringify(search.fixed));
+    strategies.append(values);
+  } else if (spec) {
     for (const strategy of spec.strategies) {
       const [name, fields] = Object.entries(strategy)[0];
       const heading = document.createElement("h4");

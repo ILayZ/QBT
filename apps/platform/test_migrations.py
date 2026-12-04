@@ -8,11 +8,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from migrations import MIGRATIONS
-from shared import connect, initialize
+from shared import LOCAL_PROJECT_ID, connect, initialize
+
+pytestmark = pytest.mark.db
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -68,14 +71,47 @@ def applied_at():
         return db.execute("SELECT version, applied_at FROM qbt_schema_migrations ORDER BY version").fetchall()
 
 
+def check_claim_schema(db):
+    db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, 'claim-test', %s)",
+               (LOCAL_PROJECT_ID, b"test"))
+    try:
+        with db.transaction():
+            db.execute("""
+                INSERT INTO qbt_runs (id, project_id, dataset, options, build, state)
+                VALUES (gen_random_uuid(), %s, 'claim-test', '{}', 'test', 'bogus')
+            """, (LOCAL_PROJECT_ID,))
+    except psycopg.errors.CheckViolation as exc:
+        assert exc.diag.constraint_name == "qbt_runs_state_check"
+    else:
+        raise AssertionError("Unknown run state accepted")
+
+    db.execute("""
+        INSERT INTO qbt_runs (id, project_id, dataset, options, build, state)
+        SELECT gen_random_uuid(), %s, 'claim-test', '{}', 'test',
+               CASE WHEN i <= 10000 THEN 'succeeded' ELSE 'queued' END
+        FROM generate_series(1, 10010) AS i
+    """, (LOCAL_PROJECT_ID,))
+    db.execute("ANALYZE qbt_runs")
+    plan = db.execute("""
+        EXPLAIN SELECT id FROM qbt_runs
+        WHERE build = 'test' AND attempts < 3
+          AND (state = 'queued' OR (state = 'running' AND expires_at <= clock_timestamp()))
+        ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    """).fetchall()
+    assert any("qbt_runs_claim" in row["QUERY PLAN"] for row in plan), plan
+
+
 def migrate(fixture=None):
     with scratch_database(fixture):
         initialize()
+        with connect() as db:
+            check_claim_schema(db)
         return snapshot()
 
 
 def main():
     expected_rows = [(version, name) for version, name, _ in MIGRATIONS]
+    assert (8, "run_state_and_claim_index") in expected_rows
     fresh = migrate()
     assert fresh["migrations"] == expected_rows, fresh["migrations"]
     for fixture in ("pre_catalog.sql", "pre_project.sql"):
@@ -112,6 +148,10 @@ def main():
         assert not errors, errors
         assert snapshot() == fresh
     print("Concurrent initialize() calls succeed")
+
+
+def test_platform_migrations():
+    main()
 
 
 if __name__ == "__main__":

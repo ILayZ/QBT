@@ -27,7 +27,7 @@ Fast, reproducible, and yours.
 - **Windowed evaluation** — each test window starts with fresh capital and indicators. The CLI uses fixed parameters. It reports mean window return and the fraction of profitable windows.
 - **Metrics:** total/annualized return, Sharpe, Sortino, max drawdown, win rate, profit factor, volatility.
 - **HTML report** — self-contained, shareable, with charts.
-- **Fast** — Rust + Polars; handles large datasets without notebooks.
+- **Fast** — Rust + Arrow; handles large datasets without notebooks.
 
 ## Install
 
@@ -45,6 +45,8 @@ export PATH="$PWD/target/release:$PATH"
 The build creates `target/release/qbt`. The `PATH` command makes `qbt` available to the examples below while you remain in this repository. Each run writes its HTML report to the path given by `--output` (or `report.html` by default).
 
 The [local HTTP service](apps/platform/README.md) validates and catalogs CSV and Parquet datasets, queues runs and serves reports, order ledgers and replay manifests.
+
+Use the [Python SDK](sdk/python/README.md) to submit runs and download artifacts from that service.
 
 ## Repository layout
 
@@ -72,9 +74,72 @@ qbt walk-forward \
   --strategy MomentumSMA \
   --train 1 --test 1 --step 1 \
   --output wf_report.html
+
+# Search a bounded parameter grid
+qbt search \
+  --input data/sample_btc_1h.csv \
+  --spec search.json \
+  --output search-results.json
 ```
 
 The DCA run writes `report.html` in the repository directory. Change `--output` to choose another report path.
+
+### Paper sessions (recorded feeds)
+
+`qbt paper` simulates one strategy on recorded CSV or Parquet bars. It has no
+live data or exchange access, does not place real orders, and needs no credentials.
+
+```bash
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv \
+  --strategy MomentumSMA --max-bars 2000
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv
+```
+
+Start in an empty session directory and pass strategy/account/budget options
+(or `--manifest` to reuse a saved run's spec) only on the first invocation.
+Resume with the same or an overlapping feed; older rows are skipped, an
+identical last bar is not applied twice, and a conflicting last bar is rejected.
+Use one process per session directory. The command appends to `bars.csv` and
+`orders.csv`, saves `session.json` every 100 newly accepted bars by default
+(`--checkpoint-every`), and checkpoints at the end. On restart, rows written
+past the checkpoint are discarded and can be replayed from the feed. Keep all
+three files together. Each invocation prints one JSON summary.
+
+### `search`
+
+`qbt search` evaluates a bounded parameter grid or seeded random sample for one built-in strategy. The spec accepts optional `config` and `budget` objects (the same defaults as `run`), fixed strategy parameters, and domains expressed as explicit `values` or a numeric `range`:
+
+```json
+{
+  "version": 1,
+  "strategy": "MomentumSMA",
+  "fixed": {"sell_threshold": 0.01},
+  "space": [
+    {"id": "lookback", "values": [10, 20, 30]},
+    {"id": "buy_threshold", "range": {"start": 0.0, "stop": 0.02, "step": 0.01}}
+  ],
+  "method": {"grid": {}},
+  "objective": {"metric": "sharpe_ratio", "direction": "maximize"}
+}
+```
+
+```bash
+qbt search --input data/sample_btc_1h.csv --spec search.json \
+  --output search-results.json --workers 4
+```
+
+Random sampling uses `"method": {"random": {"seed": 7, "samples": 20}}`. Supported objectives are `total_return`, `cagr`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `ulcer_index`, `win_rate`, and `final_value`; direction is `maximize` or `minimize`. `max_trials` defaults to 1,000 (hard cap 10,000). Grid candidates may not exceed it; random search accepts up to 1,000,000 possible candidates. Results include each trial's strategy, metrics, errors and deterministic ranking. The output path must not already exist.
+
+### `search-report`
+
+Render the saved search results as a self-contained HTML heatmap:
+
+```bash
+qbt search-report --input search-results.json --output heatmap.html \
+  --x lookback --y buy_threshold
+```
+
+The first two search dimensions are the default axes. A one-dimensional search uses a single row. Use `--fix id=value` for each non-axis dimension you want to hold at a domain value. The report shows a table for each combination of the remaining values, up to 50 tables. Cells distinguish unsampled combinations, failed trials, undefined scores and measured values. Select a trial cell to see its parameters and effective strategy.
 
 ## Input data format
 
@@ -85,20 +150,41 @@ timestamp,open,high,low,close,volume
 2024-01-01T00:00:00Z,42000.00,42014.52,41968.55,41977.89,1280.79
 ```
 
-- `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive hourly bars in ascending order.
+- `timestamp` is an ISO 8601 datetime. QBT normalizes timestamps to UTC and requires consecutive bars in ascending order at the selected timeframe.
 - A signal uses the current close and fills at the following open when funds and position allow. Equity is valued at each close. The final close signal expires.
 - Prices must be finite and positive. The low and high must contain both the open and the close. Volume must be finite and nonnegative.
-- Parquet uses the same column names with a datetime `timestamp` column.
+- Parquet uses the same column names with a datetime `timestamp` column and is limited to 10 million rows per file.
 
-The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON.
+The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
 ## Commands
+
+### `stress`
+
+Run one built-in strategy against fee and slippage shocks or seeded historical blocks.
+
+```bash
+qbt stress --input data/sample_btc_1h.csv --spec stress-spec.json --output stress.json --report stress.html --workers 4
+```
+
+```json
+{ "version": 1, "strategy": "DCA", "fixed": {}, "config": {}, "budget": {},
+  "scenarios": [
+    {"id": "neutral"},
+    {"id": "double_fees", "fee_multiplier": 2},
+    {"id": "bootstrap_1d", "bootstrap": {"block_bars": 24, "samples": 200, "seed": 42}}
+  ]
+}
+```
+
+Omitted configuration and budget fields use the default run values. The baseline uses the original bars and costs. Bootstrap draws contiguous historical blocks with replacement and rebases each appended OHLC bar onto the previous synthetic close, keeping the original timestamps. The JSON records the dataset and binary fingerprints, ordered sample metrics and errors, and nearest-rank percentiles over defined values only. Changing worker count does not change the result. Output paths must be new. These historical resamples are not price forecasts.
 
 ### `run`
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--input` | *(required)* | Input CSV/Parquet (OHLCV) |
+| `--timeframe` | `1h` | Input bar interval (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, or `1d`) |
 | `--symbol` | *(optional)* | Market symbol for the summary and manifest |
 | `--quote-currency` | *(optional)* | Quote currency for the summary and manifest |
 | `--output` | `report.html` | Output HTML report path |
@@ -109,7 +195,10 @@ The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt insp
 | `--capital` | `10000` | Initial capital |
 | `--fee` | `0.001` | Trading fee (fraction) |
 | `--slippage` | `0.0005` | Slippage (fraction) |
+| `--execution` | `{"model":"next_open"}` | Execution policy JSON for `run` and `walk-forward` |
 | `--risk-free` | `0.03` | Annual risk-free rate |
+
+The timeframe sets the number of bars in a 365-day year for annualized metrics. Replay uses the timeframe recorded in the manifest and defaults to `1h` when the field is omitted. QBT converts `--dca-interval` and `--dip-lookback` from hours to bars by dividing their duration by the bar duration. The result must be a whole number of bars, with at least one bar for DCA and at least two for DipDCA. For example, on `4h` data a 24-hour DCA interval is six bars, and a one-hour interval is invalid. MomentumSMA, RegimeSwitch and VolAdjustedDCA indicator lookbacks are already measured in bars.
 
 Compare all five strategies on independent accounts funded once at the start:
 
@@ -123,8 +212,8 @@ Use `--limit-includes-fees` to count buy fees toward the cap. Sales do not reple
 the daily allowance. A buy that exceeds the remaining allowance is reduced, while a
 buy with insufficient cash is skipped. No cash is deposited during the simulation.
 
-`--order-amount` sizes each DCA or directional entry. VolAdjustedDCA intentionally
-evaluates every hourly bar with one twenty-fourth of the daily allocation as its base:
+`--order-amount` sizes each DCA or directional entry. VolAdjustedDCA divides this amount
+by the number of bars per day to get its base amount:
 `amount = base * (1 + min(vol * vol_scale, vol_multiplier_max))`. `vol_scale` defaults
 to 10, must be finite and non-negative, and can be set with `--param vol_scale=5`
 (the resolved value is recorded in manifests and `qbt strategies --json`). Without
@@ -134,12 +223,40 @@ filled quantity, fee and remaining cash.
 
 Add `--min-notional 1` to skip buys and sells below $1 after applying the buy
 budget and before fees. Skips are recorded as `below_min_notional` and consume
-no cash or daily allowance. With `--strategy all`, the report plots hourly closing
+no cash or daily allowance. With `--strategy all`, the report plots per-bar closing
 equity and compares final value against DCA, drawdown, mean invested share across
 bar closes, and skipped buy counts. The cash benchmark earns zero interest.
 Buy and hold invests the initial balance at the first executable open, with the
 same fee, slippage and order minimum; the daily allocation limit applies only
 to the five strategies.
+
+### Volume-capped execution
+
+To fill up to half of the previous closed bar’s volume at each open, use
+
+```bash
+qbt run --strategy @examples/close-above-open.json --input data/thin-volume-hourly.csv \
+  --fee 0 --slippage 0 --ledger orders.csv --save-manifest thin.json \
+  --execution '{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}}'
+```
+
+The example buys 2 units at 01:00 UTC and 1 unit at 02:00. At 03:00 the
+previous bar has zero volume and the remainder expires. Each fill counts as an
+executed order. Buys consume cash, daily allowance and any DipDCA reserve in
+proportion to the fill. Participation must be greater than zero and at most one.
+
+Use `{"policy":"cancel"}` to expire the remainder immediately, or carry it for
+1 to 1,000 additional opens. A carried buy retains its unfilled notional and a
+carried sell retains its unfilled quantity. The carried order has first use of
+the open’s volume. A new same-side signal is ignored. An opposite-side signal
+cancels any still-pending remainder and can trade using the unused volume.
+The ledger keeps the original signal time for each order. Saved manifests
+include the selected volume policy and version.
+
+Set `"version":2` to cancel the entire carried order before an opposite-side
+signal trades. The fresh order can use the full volume at that open. This also
+lets fresh sells fund other portfolio legs’ buys at the same open. Version 1
+retains the behavior shown above.
 
 ### Performance ratios
 
@@ -169,6 +286,39 @@ qbt replay --manifest experiment.json --input data/sample_btc_1h.csv \
 
 The first command writes `comparison.html`, `orders.csv` and `experiment.json` in the repository directory. Choose a new manifest filename for each saved run. To replay later, keep the `experiment.json` manifest, the exact `target/release/qbt` binary used for the run, and the input dataset (`data/sample_btc_1h.csv` here). The manifest stores resolved simulation parameters and XXH3-128 fingerprints of the parsed UTC bars and CLI executable. Replay checks both fingerprints before opening its outputs. CSV files may be relocated or reformatted if they parse to identical bars. This format covers `run`, including comparisons.
 
+### Multi-asset portfolios
+
+Run the BTC DCA and ETH MomentumSMA strategies in [the example spec](examples/portfolio.json) on one shared cash account. Supply a separate CSV or Parquet file for every symbol, with prices expressed in the same quote currency.
+
+```bash
+qbt portfolio --spec examples/portfolio.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output portfolio.html --ledger orders.csv --summary summary.json --equity equity.json \
+  --save-manifest portfolio-run.json
+qbt portfolio --manifest portfolio-run.json --input BTC=btc.csv --input ETH=eth.parquet \
+  --output replay.html --ledger replay-orders.csv
+```
+
+The spec sets execution priority through its leg order, independent of the order of the input flags. By default, each leg must have the same timestamp grid; set `"missing_bars": "skip"` to carry its last close through gaps and trade on its next available bar. The HTML report has a combined equity curve and a Legs table, and the ledger starts with the symbol column. Portfolio mode does not support external cash flows.
+
+The manifest embeds the spec, quote currencies and per-leg hashes of the parsed bars. Replay checks the QBT executable and bar hashes and validates the embedded spec. The manifest is trusted configuration, not signed or protected against spec edits.
+
+Portfolio files are staged beside their destinations and published only after simulation and report generation succeed. Each published file is complete, but publishing several paths is not atomic as a group: if a final rename or manifest link fails, earlier files can already have been published. A saved manifest never overwrites an existing file.
+
+### External cash flows
+
+Add `--cash-flows flows.csv` to `qbt run` or `qbt walk-forward` to model deposits and withdrawals independently of orders and fees. Use a `timestamp,amount` header and ISO 8601 timestamps (the same format as the price CSV):
+
+```csv
+timestamp,amount
+2024-01-02T12:00:00Z,1000
+2024-01-03T12:00:00Z,-250
+```
+
+Use timestamps from your dataset, strictly increasing, with one finite nonzero amount per timestamp. Positive amounts deposit cash; negative amounts withdraw cash. The flow is applied at the bar open before fills. The first bar establishes the initial valuation and cannot execute flows. Walk-forward runs independently apply flows after the initial valuation of each test window through its last bar. A flow that cannot execute in any test window is rejected. Each window starts at the configured initial capital; a withdrawal larger than that window's available cash fails the whole run, even if a full run could fund it. A withdrawal does not directly reduce the DipDCA reserve, but DipDCA buys are capped by available cash. The optional ledger records flows with status `external` and side `deposit` or `withdrawal`, separate from executed orders. For these rows, `quantity` is the absolute cash amount in the quote currency, `price` and `fee` are zero, and `cash` is the balance after the flow. Saved run manifests embed flows; replay does not need the original cash-flow CSV.
+
+Use **TWR** (time-weighted return) to compare runs with flows. TWR compounds the bar returns after adjusting the starting value of each bar for its flow. Sharpe, Sortino, drawdown, ulcer, and Calmar use the adjusted returns or their compounded index; total return and CAGR still use the raw equity curve and include external flows. When flows are present, Calmar uses the CAGR of the TWR index divided by its maximum drawdown, not the reported raw CAGR. **XIRR** is the investor's annualized return using actual elapsed days on a 365-day year. It is `N/A` in HTML and `null` in JSON if there is no solution in the supported range or if the investor's cash-flow signs change more than once.
+
+
 ### Strategy catalog
 
 Run `qbt strategies` to list the runnable strategies. Add `--verbose` to see
@@ -188,14 +338,15 @@ a close at least the configured percentage below its highest close signals a buy
 at the next open. While the condition persists, each qualifying close can trigger
 a purchase. The reserve covers entry fees; only fills consume it. By default a
 fill may spend several days of accumulated cash. Add `--daily-limit 10` to cap
-execution separately. The report includes unspent reserve and the longest run
-of hourly execution bars with a funded reserve and no purchase.
+execution separately. The report includes unspent reserve and the longest time
+with a funded reserve and no purchase, rounded down to whole hours.
 
 ### `walk-forward`
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--input` | *(required)* | Input CSV/Parquet |
+| `--timeframe` | `1h` | Input bar interval, with the same choices as `run` |
 | `--strategy` | `MomentumSMA` | Fixed strategy to evaluate |
 | `--quote-currency` | optional | Quote currency for monetary values in the report |
 | `--train` | `12` | History offset (30-day months) |
@@ -216,9 +367,19 @@ qbt walk-forward --input data/sample_btc_1h.csv --strategy DCA --capital 1800 \
 
 Each window starts with fresh capital and budget. Strategy indicators are warmed by observing the preceding train window's bars, but orders, account state and reported metrics cover only the test window. Signals from train bars, including the final train bar, cannot execute. DCA intervals remain relative to the start of the test window. In this example, each test starts with 1,800 in cash and a 10-unit buy cap per UTC execution day. `walk-forward` also accepts `--dca-interval`, `--dca-amount`, `--dip-lookback`, `--dip-percent`, `--fee`, `--slippage`, `--risk-free`, `--min-notional`, and `--limit-includes-fees` with the same meanings and defaults as `run`. Use `--summary` to record the resolved strategy, capital, fees, slippage, and budget under `spec`.
 
-One month is 720 consecutive hourly bars. The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
+One walk-forward month is 30 days of consecutive bars at the selected timeframe (720 bars at `1h`, or 30 bars at `1d`). The history offset precedes the first test bar. A step shorter than the test length produces overlapping windows. The JSON summary records the arithmetic mean of independent window returns as a fraction and the first and last included UTC bars for each test.
 
-`walk-forward` evaluates fixed parameters on rolling test windows. Train-window bars warm indicator and lookback state, but nothing is fitted on them and parameters are not optimized per window. Train-window optimization is planned in QBT-07.
+Without `--optimize`, each window evaluates the same fixed parameters. To choose parameters independently per window, pass a built-in strategy and a search specification with the same strategy:
+
+```bash
+qbt walk-forward --input data/sample_btc_1h.csv --strategy MomentumSMA \
+  --train 1 --test 1 --step 1 --optimize search.json \
+  --summary optimized.json --save-manifest optimized-manifest.json --output optimized.html
+qbt replay --input data/sample_btc_1h.csv --manifest optimized-manifest.json \
+  --summary replay.json --output replay.html
+```
+
+The search file uses the `qbt search` schema, without `config` or `budget`: set those with the walk-forward flags, and use the strategy flags (such as `--dca-interval`) or `--param id=value` to override fixed strategy parameters. A CLI override cannot also be a search dimension. Standalone `qbt search` uses the spec timeframe for strategy sizing and validation; scores from older non-hourly searches may change. Every trial sees only that fold's train bars. Its winner is frozen before evaluating the test bars; the existing warm-up and fresh test account rules still apply. The optimized summary stores every candidate's train score and the winner in each fold; the HTML shows the selected parameters. If no candidate has a defined objective in a fold, the command fails instead of choosing arbitrarily. `--save-manifest` works for fixed and optimized window runs, and replay uses the same dataset and executable checks as a single run.
 
 ### `report`
 
@@ -232,7 +393,7 @@ qbt report --input results.qbt.json --output second.html
 ```
 
 Use `--strategy all` in the first command to save a comparison report with
-its hourly equity chart and both benchmarks. A full-run `qbt replay` also
+its equity chart and both benchmarks. A full-run `qbt replay` also
 accepts `--report-data`. The versioned report-data file contains the displayed
 portfolio metrics and the equity series used by the comparison chart. It is
 self-contained. Portfolio summaries, equity exports,
@@ -274,3 +435,19 @@ qbt replay --manifest run.json --input data/bar-rule-hourly.csv --ledger repeate
 ```
 
 The sample's 00:00 UTC close of 12 exceeds its open of 10. At 01:00 the order buys 5 units at 20. Changing the amount to 200 buys 10 units with the same settings. The manifest embeds the complete versioned definition, so replay needs only the dataset and matching QBT executable. To validate without simulating, use `--manifest-only --save-manifest validation.json` with a new output path. Use the same `--strategy @file.json` selection with `qbt walk-forward` on a longer dataset. Train bars warm indicator state; each test window has an independent account and only test-window signals can place orders.
+
+### Rule documents
+
+The SMA-cross example buys 100 in quote currency when the close exceeds its 20-bar simple moving average. It sells the entire position when the close falls below that average. Its `single` position policy permits one open position. Use `accumulate` to allow repeated buys. [View the SMA-cross rule](examples/rules/sma-cross.json).
+
+```sh
+qbt run --strategy @examples/rules/sma-cross.json --input data/sample_btc_1h.csv \
+  --ledger orders.csv --save-manifest run.json
+qbt replay --manifest run.json --input data/sample_btc_1h.csv --ledger replay.csv
+qbt walk-forward --strategy @examples/rules/sma-cross.json --input data/sample_btc_1h.csv \
+  --train 1 --test 1 --step 1 --summary windows.json
+```
+
+On each closed bar, every indicator updates from its own source field (the close by default). Each occurrence has independent state and updates even when its branch is skipped. A field offset counts bars back from the current bar. An offset beyond the available history, an indicator warming up, division by zero, or a non-finite result gives a missing number. Arithmetic propagates missing numbers. Any comparison involving one is false. The `and`, `or`, and `not` operators combine the resulting booleans.
+
+A true `exit.when` with an open position schedules a full sale at the next open. Otherwise, a true `entry.when` schedules a buy of `entry.amount`. If neither applies, the strategy holds. Replay reads the document embedded in the manifest, so the original rule file can be moved or deleted.

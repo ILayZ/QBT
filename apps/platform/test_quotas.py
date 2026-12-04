@@ -7,20 +7,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from shared import connect, initialize, project_quotas
+
+pytestmark = pytest.mark.db
 
 PLATFORM = Path(__file__).resolve().parent
 LOCAL_PROJECT_ID = "00000000-0000-0000-0000-000000000001"
@@ -61,7 +64,7 @@ def running_api(quotas):
                 except OSError:
                     if service.poll() is not None or time.monotonic() >= deadline:
                         logs.seek(0)
-                        raise AssertionError(logs.read().decode(errors="replace"))
+                        raise AssertionError(logs.read().decode(errors="replace")) from None
                     time.sleep(0.1)
             yield base
         finally:
@@ -74,7 +77,7 @@ def running_api(quotas):
 
 
 def call(base, path, *, method="GET", status=200, raw=None, payload=None, headers=None):
-    request_headers = dict(headers or {})
+    request_headers = {"X-QBT-Request": "1", **(headers or {})}
     data = raw
     if raw is not None:
         request_headers["Content-Type"] = "text/csv"
@@ -93,7 +96,7 @@ def call(base, path, *, method="GET", status=200, raw=None, payload=None, header
 
 
 def post_status(base, path, *, raw=None, payload=None):
-    headers = {}
+    headers = {"X-QBT-Request": "1"}
     data = raw
     if raw is not None:
         headers["Content-Type"] = "text/csv"
@@ -207,6 +210,10 @@ def main():
             counts_after_runs = table_counts()
             assert counts_after_runs == (counts_after_uploads[0], counts_after_uploads[1] + 1)
     print("Dataset count, dataset bytes, active runs, idempotency, and rejected-write checks passed")
+
+
+def test_platform_quotas():
+    main()
 
 
 if __name__ == "__main__":

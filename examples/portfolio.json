@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "legs": [
+    {
+      "symbol": "BTC",
+      "strategy": {"DCA": {"interval_hours": 24, "amount": 100}},
+      "quote_currency": "USD"
+    },
+    {
+      "symbol": "ETH",
+      "strategy": {"MomentumSMA": {"lookback": 24, "buy_threshold": 0.01, "sell_threshold": 0.01}},
+      "quote_currency": "USD"
+    }
+  ],
+  "config": {
+    "initial_capital": 10000,
+    "trading_fee": 0.001,
+    "slippage": 0.0005,
+    "risk_free_rate": 0.03
+  }
+}

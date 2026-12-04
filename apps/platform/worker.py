@@ -16,13 +16,13 @@ from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
-from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
+from shared import ARTIFACTS, BINARY, STANDARD_ARTIFACTS, build_id, configure_logging, connect, initialize, option_flags
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("qbt.worker")
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class Settings:
     lease: float = 30
     heartbeat: float = 1
     timeout: float = 300
+    idle_max: float = 2
 
     @classmethod
     def from_environment(cls):
@@ -38,6 +39,7 @@ class Settings:
             ("lease", "QBT_WORKER_LEASE_SECONDS", cls.lease),
             ("heartbeat", "QBT_WORKER_HEARTBEAT_SECONDS", cls.heartbeat),
             ("timeout", "QBT_WORKER_TIMEOUT_SECONDS", cls.timeout),
+            ("idle_max", "QBT_WORKER_IDLE_MAX_SECONDS", cls.idle_max),
         ):
             try:
                 value = float(os.environ.get(key, default))
@@ -48,12 +50,44 @@ class Settings:
             values[field] = value
         if values["heartbeat"] >= values["lease"]:
             raise ValueError("QBT_WORKER_HEARTBEAT_SECONDS must be shorter than QBT_WORKER_LEASE_SECONDS")
+        if values["idle_max"] < IDLE_SECONDS:
+            raise ValueError(f"QBT_WORKER_IDLE_MAX_SECONDS must be at least {IDLE_SECONDS}")
         return cls(**values)
+
+
+class Poller:
+    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep):
+        self.settings = settings
+        self.clock = clock
+        self.sleep = sleep
+        self.idle = IDLE_SECONDS
+        self.last_reconcile = None
+
+    def should_reconcile(self):
+        now = self.clock()
+        if self.last_reconcile is not None and now - self.last_reconcile < self.settings.lease:
+            return False
+        self.last_reconcile = now
+        return True
+
+    def wait(self, claimed):
+        if claimed:
+            self.idle = IDLE_SECONDS
+            return
+        self.sleep(self.idle)
+        self.idle = min(self.idle * 2, self.settings.idle_max)
+
+
+def log_run(level, event, run, error_class=None, **details):
+    fields = {"run_id": str(run["id"]), "project_id": str(run["project_id"]), **details}
+    if error_class is not None:
+        fields["error_class"] = error_class
+    LOGGER.log(level, event, extra=fields)
 
 
 def claim(build, lease):
     with connect(connect_timeout=5) as db:
-        db.execute("""
+        failed = db.execute("""
             WITH exhausted AS (
                 SELECT id FROM qbt_runs
                 WHERE state = 'running' AND expires_at <= clock_timestamp() AND attempts >= %s
@@ -62,9 +96,9 @@ def claim(build, lease):
             UPDATE qbt_runs r SET state = 'failed', error = 'Worker retry limit reached',
                 error_class = 'retry_limit', finished_at = r.expires_at,
                 attempt = NULL, expires_at = NULL, run_progress = NULL
-            FROM exhausted WHERE r.id = exhausted.id
-        """, (MAX_ATTEMPTS,))
-        return db.execute("""
+            FROM exhausted WHERE r.id = exhausted.id RETURNING r.id, r.project_id
+        """, (MAX_ATTEMPTS,)).fetchall()
+        run = db.execute("""
             WITH candidate AS (
                 SELECT id FROM qbt_runs
                 WHERE build = %s AND attempts < %s
@@ -78,6 +112,11 @@ def claim(build, lease):
             FROM candidate WHERE r.id = candidate.id
             RETURNING r.id, r.project_id, r.dataset, r.options, r.attempt, r.resolved_spec
         """, (build, MAX_ATTEMPTS, uuid4(), lease)).fetchone()
+    for row in failed:
+        log_run(logging.WARNING, "failed", row, "retry_limit")
+    if run is not None:
+        log_run(logging.INFO, "claimed", run)
+    return run
 
 
 def reconcile(build, lease):
@@ -88,10 +127,12 @@ def reconcile(build, lease):
             INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp())
             ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
         """, (WORKER_ID, build))
-        db.execute("""
+        db.execute("DELETE FROM qbt_workers WHERE last_seen < clock_timestamp() - interval '1 day'")
+        failed = db.execute("""
             WITH stranded AS (
-                SELECT r.id, r.build FROM qbt_runs r
-                WHERE r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                SELECT r.id, r.build, r.state, r.expires_at FROM qbt_runs r
+                WHERE (r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
+                    OR r.state = 'running' AND r.expires_at <= clock_timestamp() - %s * interval '1 second')
                     AND NOT EXISTS (
                         SELECT 1 FROM qbt_workers w
                         WHERE w.build = r.build AND w.last_seen > clock_timestamp() - %s * interval '1 second'
@@ -100,9 +141,13 @@ def reconcile(build, lease):
             )
             UPDATE qbt_runs r SET state = 'failed',
                 error = 'QBT build ' || left(stranded.build, 12) || ' is no longer deployed',
-                error_class = 'build_unavailable', finished_at = clock_timestamp()
-            FROM stranded WHERE r.id = stranded.id
-        """, (grace, grace))
+                error_class = 'build_unavailable',
+                finished_at = CASE WHEN stranded.state = 'running' THEN stranded.expires_at ELSE clock_timestamp() END,
+                attempt = NULL, expires_at = NULL, run_progress = NULL
+            FROM stranded WHERE r.id = stranded.id RETURNING r.id, r.project_id
+        """, (grace, grace, grace)).fetchall()
+    for row in failed:
+        log_run(logging.WARNING, "failed", row, "build_unavailable")
 
 
 def lock_attempt(db, run):
@@ -143,8 +188,9 @@ def read_progress(path):
         return {"stage": stage}
     if stage == "simulating" and isinstance(work, dict):
         unit, completed, total = (work.get(key) for key in ("unit", "completed", "total"))
-        if (unit in ("bars", "portfolios", "windows") and type(completed) is int and type(total) is int
-                and 0 <= completed < total <= 2**53 - 1):
+        if (unit in ("bars", "portfolios", "windows", "trials") and type(completed) is int and type(total) is int
+                and 0 <= completed <= total <= 2**53 - 1 and total > 0
+                and (completed < total or unit == "trials")):
             return {"stage": stage, "unit": unit, "completed": completed, "total": total}
     return None
 
@@ -157,29 +203,50 @@ def simulate(run, work, settings):
         """, (run["project_id"], run["dataset"])).fetchone()
     source = work / f"input.{dataset['format']}"
     source.write_bytes(storage.read_content(dataset, "csv"))
-    manifest = work / "manifest.json"
-    if run["resolved_spec"] is None:
-        options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
-        cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options, work)]
-    else:
-        manifest.write_text(run["resolved_spec"]["manifest"])
-        cmd = [str(BINARY), "replay", "--manifest", str(manifest)]
-    cmd.extend(["--input", str(source), "--output", str(work / "report.html"),
-                "--summary", str(work / "summary.json")])
-    if "windows" not in run["options"]:
-        cmd.extend(["--ledger", str(work / "orders.csv"), "--equity", str(work / "equity.json")])
     renew_timeout = min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)
     if not renew(run, settings.lease, timeout=renew_timeout):
         return False
 
+    deadline = time.monotonic() + settings.timeout
+    progress_path = work / "progress.json"
+    if "search" in run["options"]:
+        spec = work / "spec.json"
+        spec.write_text(json.dumps(run["resolved_spec"]["search"]))
+        result = work / "search.json"
+        cmd = [str(BINARY), "search", "--input", str(source), "--spec", str(spec),
+               "--output", str(result), "--workers", "2"]
+        if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+            return False
+        progress_path.unlink(missing_ok=True)
+        if not renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "rendering"}):
+            return False
+        cmd = [str(BINARY), "search-report", "--input", str(result), "--output", str(work / "report.html")]
+    else:
+        manifest = work / "manifest.json"
+        if run["resolved_spec"] is None:
+            options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
+            cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options, work)]
+        else:
+            manifest.write_text(run["resolved_spec"]["manifest"])
+            cmd = [str(BINARY), "replay", "--manifest", str(manifest)]
+        cmd.extend(["--input", str(source), "--output", str(work / "report.html"),
+                    "--summary", str(work / "summary.json")])
+        if "windows" not in run["options"]:
+            cmd.extend(["--ledger", str(work / "orders.csv"), "--equity", str(work / "equity.json")])
+    if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+        return False
+    return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
+
+
+def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(cmd, settings.timeout)
     launch = cmd
     if sys.platform == "linux":
         launcher = Path(__file__).with_name("run_cli.py")
         launch = [sys.executable, str(launcher), str(os.getpid()), *cmd]
 
-    progress_path = work / "progress.json"
     last_progress = None
-    deadline = time.monotonic() + settings.timeout
     env = {**os.environ, "QBT_PROGRESS_FILE": str(progress_path)}
     with subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env) as proc:
         # A blocked database connection must not extend the subprocess timeout.
@@ -207,7 +274,7 @@ def simulate(run, work, settings):
                 raise subprocess.TimeoutExpired(cmd, settings.timeout)
             if proc.returncode:
                 raise ValueError(stderr.decode(errors="replace")[-2000:] or f"QBT exited {proc.returncode}")
-            return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
+            return True
         finally:
             alarm.cancel()
             alarm.join()
@@ -227,7 +294,12 @@ def stage_run_artifacts(db, store, run, work, names, settings):
 
 
 def finish(run, work, error=None, *, error_class=None, settings=None):
-    names = ("report.html", "summary.json", "manifest.json") if "windows" in run["options"] else ARTIFACTS
+    if "search" in run["options"]:
+        names = ("report.html", "search.json")
+    elif "windows" in run["options"]:
+        names = ("report.html", "summary.json", "manifest.json")
+    else:
+        names = STANDARD_ARTIFACTS
     store = storage.configured_store() if error is None else None
     with connect(connect_timeout=5) as db, db.transaction():
         if store is not None:
@@ -256,48 +328,80 @@ def finish(run, work, error=None, *, error_class=None, settings=None):
 
 
 def process(run, settings):
+    def report_failure(error, error_class):
+        if finish(run, None, str(error), error_class=error_class):
+            log_run(logging.WARNING, "failed", run, error_class)
+        else:
+            log_run(logging.WARNING, "lost_lease", run)
+
     error_class = "worker_io"
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            if simulate(run, work, settings):
-                error_class = "publication"
-                finish(run, work, settings=settings)
+            if not simulate(run, work, settings):
+                log_run(logging.WARNING, "lost_lease", run)
+                return
+            error_class = "publication"
+            if finish(run, work, settings=settings):
+                log_run(logging.INFO, "published", run)
+            else:
+                log_run(logging.WARNING, "lost_lease", run)
     except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
-        LOGGER.warning("Worker object operation failed for run %s: %s", run["id"], exc)
+        log_run(logging.WARNING, "storage_retry", run, **exc.log_details())
     except subprocess.TimeoutExpired as exc:
-        finish(run, None, str(exc), error_class="execution_timeout")
+        report_failure(exc, "execution_timeout")
     except ValueError as exc:
-        finish(run, None, str(exc), error_class="engine_error")
+        report_failure(exc, "engine_error")
     except OSError as exc:
-        finish(run, None, str(exc), error_class=error_class)
+        report_failure(exc, error_class)
 
 
-def stop_worker(signum, _frame):
-    raise SystemExit(128 + signum)
+def step(build, settings, reconcile_now=True):
+    if reconcile_now:
+        reconcile(build, settings.lease)
+    run = claim(build, settings.lease)
+    if run is None:
+        return False
+    process(run, settings)
+    return True
+
+
+def run_once(build, settings, reconcile_now=True):
+    try:
+        return step(build, settings, reconcile_now)
+    except OperationalError as exc:
+        # The lease expires if a database outage interrupts the attempt.
+        LOGGER.warning("Worker database operation failed: %s", exc)
+    except Exception:
+        LOGGER.exception("Worker iteration failed")
+    return False
 
 
 def main():
+    configure_logging(LOGGER)
     try:
         settings = Settings.from_environment()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    stop_status = None
+
+    def stop_worker(signum, _frame):
+        nonlocal stop_status
+        # A finalizer can swallow SystemExit, so also remember the request between iterations.
+        stop_status = 128 + signum
+        raise SystemExit(stop_status)
+
     if os.name == "posix":
         signal.signal(signal.SIGTERM, stop_worker)
     initialize()
     build = build_id()
-    while True:
-        try:
-            reconcile(build, settings.lease)
-            run = claim(build, settings.lease)
-            if run is not None:
-                process(run, settings)
-                continue
-        except OperationalError as exc:
-            # The lease expires if a database outage interrupts the attempt.
-            LOGGER.warning("Worker database operation failed: %s", exc)
-        time.sleep(IDLE_SECONDS)
+    poller = Poller(settings)
+    while stop_status is None:
+        claimed = run_once(build, settings, poller.should_reconcile())
+        if stop_status is None:
+            poller.wait(claimed)
+    raise SystemExit(stop_status)
 
 
 if __name__ == "__main__":

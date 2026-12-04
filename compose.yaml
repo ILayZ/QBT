@@ -5,6 +5,8 @@ x-app: &app
   environment: &app-env
     DATABASE_URL: postgresql://qbt:${QBT_DB_PASSWORD:-qbt-local}@postgres/qbt
     PGCONNECT_TIMEOUT: "3"
+    QBT_LOG_FORMAT: ${QBT_LOG_FORMAT:-text}
+    QBT_LOG_LEVEL: ${QBT_LOG_LEVEL:-INFO}
   restart: unless-stopped
   init: true
   read_only: true
@@ -21,6 +23,7 @@ services:
       <<: *app-env
       POLARS_MAX_THREADS: "1"
       QBT_SHARED_ACCESS: ${QBT_SHARED_ACCESS:-0}
+      QBT_API_CLI_CONCURRENCY: ${QBT_API_CLI_CONCURRENCY:-2}
     tmpfs:
       - /tmp:size=128m,mode=1777
     command:
@@ -38,6 +41,7 @@ services:
       - "1"
       - --limit-concurrency
       - "32"
+      - --no-access-log
     networks: [default, backend]
     ports:
       - "127.0.0.1:${QBT_PORT:-8765}:8765"
@@ -45,7 +49,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/healthz', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/readyz', timeout=3).close()"]
       interval: 5s
       timeout: 4s
       retries: 10
@@ -62,6 +66,7 @@ services:
       QBT_WORKER_LEASE_SECONDS: ${QBT_WORKER_LEASE_SECONDS:-30}
       QBT_WORKER_HEARTBEAT_SECONDS: ${QBT_WORKER_HEARTBEAT_SECONDS:-1}
       QBT_WORKER_TIMEOUT_SECONDS: ${QBT_WORKER_TIMEOUT_SECONDS:-300}
+      QBT_WORKER_IDLE_MAX_SECONDS: ${QBT_WORKER_IDLE_MAX_SECONDS:-2}
     command: ["python", "apps/platform/worker.py"]
     depends_on:
       api:
@@ -72,7 +77,7 @@ services:
     mem_limit: 1g
 
   postgres:
-    image: postgres:16-bookworm
+    image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
     environment:
       POSTGRES_USER: qbt
       POSTGRES_PASSWORD: ${QBT_DB_PASSWORD:-qbt-local}

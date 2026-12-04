@@ -1,12 +1,23 @@
 pub mod json;
+pub mod search;
+pub mod stress;
 
 use anyhow::Result;
 use chrono::SecondsFormat;
 use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
 use qbt_engine::metrics::ProfitFactor;
+use qbt_engine::portfolio::LegSummary;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+pub fn strategy_warnings(result: &BacktestResult) -> Vec<String> {
+    if result.executed_orders == Some(0) && result.below_minimum_buys > 0 {
+        vec!["no fills: every buy was below min_notional".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
 
 /// HTML report generator
 pub struct HtmlReport;
@@ -34,12 +45,28 @@ pub struct ReportData {
     single_equity: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_summary: Option<WindowSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legs: Vec<LegReport>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegReport {
+    symbol: String,
+    strategy: String,
+    final_quantity: f64,
+    final_value: f64,
+    executed_orders: usize,
+    skipped_buys: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WindowSummary {
     mean_return: f64,
     positive_fraction: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    includes_external_flows: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    selected_parameters: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +84,8 @@ struct ComparisonPortfolio {
     mean_asset_weight: f64,
     skipped_buys: usize,
     below_minimum_buys: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     equity: Vec<f64>,
 }
 
@@ -122,6 +151,7 @@ impl ReportData {
                         mean_asset_weight: r.mean_asset_weight.unwrap_or_default(),
                         skipped_buys: r.skipped_buys,
                         below_minimum_buys: r.below_minimum_buys,
+                        warnings: strategy_warnings(r),
                         equity: r.equity_curve.clone(),
                     })
                     .collect(),
@@ -136,7 +166,28 @@ impl ReportData {
             quote_currency: quote_currency.map(str::to_owned),
             single_equity,
             window_summary: None,
+            legs: Vec::new(),
         })
+    }
+
+    pub fn portfolio<'a>(
+        result: &BacktestResult,
+        legs: impl IntoIterator<Item = (&'a LegSummary, &'a str)>,
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        let mut report = Self::with_currency(std::slice::from_ref(result), false, quote_currency)?;
+        report.legs = legs
+            .into_iter()
+            .map(|(leg, strategy)| LegReport {
+                symbol: leg.symbol.clone(),
+                strategy: strategy.to_owned(),
+                final_quantity: leg.final_quantity,
+                final_value: leg.final_value,
+                executed_orders: leg.executed_orders,
+                skipped_buys: leg.skipped_buys,
+            })
+            .collect();
+        Ok(report)
     }
 
     pub fn walk_forward(result: &WalkForwardResult, quote_currency: Option<&str>) -> Result<Self> {
@@ -176,11 +227,43 @@ impl ReportData {
             comparison_baseline: None,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity: None,
+            legs: Vec::new(),
             window_summary: Some(WindowSummary {
                 mean_return: result.total_oos_return,
+                includes_external_flows: result
+                    .out_of_sample_results
+                    .iter()
+                    .any(|run| run.cash_flow_metrics.is_some()),
                 positive_fraction: result.consistency,
+                selected_parameters: Vec::new(),
             }),
         })
+    }
+
+    pub fn optimized_walk_forward(
+        result: &WalkForwardResult,
+        optimization: &[qbt_engine::backtest::WindowOptimization],
+        quote_currency: Option<&str>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            optimization.len() == result.bounds.len(),
+            "Walk-forward selections must match the results"
+        );
+        let mut report = Self::walk_forward(result, quote_currency)?;
+        if let Some(summary) = &mut report.window_summary {
+            summary.selected_parameters = optimization
+                .iter()
+                .map(|fold| {
+                    let selected = &fold.selected;
+                    Ok(format!(
+                        "Trial {}: {}",
+                        selected.trial,
+                        serde_json::to_string(&selected.parameters)?
+                    ))
+                })
+                .collect::<Result<_>>()?;
+        }
+        Ok(report)
     }
 
     pub fn write_html(&self, output: &Path) -> Result<()> {
@@ -229,9 +312,17 @@ impl ReportData {
             .window_summary
             .as_ref()
             .map(|summary| {
+                let selections = if summary.selected_parameters.is_empty() {
+                    String::new()
+                } else {
+                    let rows = summary.selected_parameters.iter().enumerate().map(|(index, value)| {
+                        format!("<tr><td>{}</td><td>{}</td></tr>", index + 1, escape_html(value))
+                    }).collect::<String>();
+                    format!("<table><thead><tr><th>Window</th><th>Selected parameters</th></tr></thead><tbody>{rows}</tbody></table>")
+                };
                 format!(
-                    "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table></section>",
-                    html_row("Mean window return", &format!("{:.2}%", summary.mean_return * 100.0)),
+                    "<section class=\"report-section\"><h2>Walk-forward summary</h2><table>{}{}</table>{selections}</section>",
+                    html_row(if summary.includes_external_flows { "Mean window return (raw)" } else { "Mean window return" }, &format!("{:.2}%", summary.mean_return * 100.0)),
                     html_row("Profitable windows", &format!("{:.2}%", summary.positive_fraction * 100.0)),
                 )
             })
@@ -242,14 +333,51 @@ impl ReportData {
             .map(PortfolioReport::render)
             .collect();
 
-        Ok(format!(
-            r#"
+        let legs = if self.legs.is_empty() {
+            String::new()
+        } else {
+            let rows = self.legs.iter().map(|leg| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2} {}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&leg.symbol),
+                    escape_html(&leg.strategy),
+                    if leg.final_quantity != 0.0 && leg.final_quantity.abs() < 1e-8 {
+                        format!("{:.8e}", leg.final_quantity)
+                    } else {
+                        format!("{:.8}", leg.final_quantity)
+                    },
+                    leg.final_value,
+                    escape_html(unit),
+                    leg.executed_orders,
+                    leg.skipped_buys,
+                )
+            }).collect::<String>();
+            format!(
+                "\n<section class=\"report-section\"><h2>Legs</h2><table><thead><tr>\
+                <th>Symbol</th><th>Strategy</th><th>Final quantity</th><th>Final value</th>\
+                <th>Executed orders</th><th>Skipped buys</th></tr></thead><tbody>{rows}</tbody></table></section>"
+            )
+        };
+
+        Ok(report_page(
+            "QBT Report",
+            &format!(
+                "    {comparison}\n    {single_chart}\n    {window_summary}\n    {sections}{legs}"
+            ),
+            "",
+        ))
+    }
+}
+
+fn report_page(title: &str, content: &str, style: &str) -> String {
+    format!(
+        r#"
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>QBT Report</title>
+    <title>{title}</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; max-width: 1200px; margin: 0 auto; padding: 20px; background: #f5f5f5; }}
         .report-section {{ background: white; margin-bottom: 30px; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
@@ -260,24 +388,25 @@ impl ReportData {
         td:first-child {{ font-weight: 500; width: 200px; color: #555; }}
         svg {{ max-width: 100%; height: auto; }}
         .footer {{ text-align: center; color: #999; margin-top: 50px; font-size: 0.9em; }}
-    </style>
+{style}    </style>
 </head>
 <body>
-    <h1>QBT Report</h1>
-    {comparison}
-    {single_chart}
-    {window_summary}
-    {sections}
+    <h1>{title}</h1>
+{content}
     <div class="footer">Generated by QBT v0.1.0</div>
 </body>
 </html>
 "#
-        ))
-    }
+    )
 }
 
 impl PortfolioReport {
     fn new(r: &BacktestResult, unit: &str) -> Self {
+        let (total_return, cagr) = if r.cash_flow_metrics.is_some() {
+            ("Total Return (raw)", "CAGR (raw)")
+        } else {
+            ("Total Return", "CAGR")
+        };
         let mut rows = [
             ("Strategy", r.strategy_name.clone()),
             (
@@ -285,8 +414,8 @@ impl PortfolioReport {
                 format!("{:.2} {unit}", r.initial_capital),
             ),
             ("Final Value", format!("{:.2} {unit}", r.final_value)),
-            ("Total Return", format!("{:.2}%", r.total_return * 100.0)),
-            ("CAGR", format!("{:.2}%", r.cagr * 100.0)),
+            (total_return, format!("{:.2}%", r.total_return * 100.0)),
+            (cagr, format!("{:.2}%", r.cagr * 100.0)),
             ("Sharpe Ratio", format_ratio(r.sharpe_ratio)),
             ("Sortino Ratio", format_ratio(r.sortino_ratio)),
             ("Calmar Ratio", format_ratio(r.calmar_ratio)),
@@ -307,6 +436,15 @@ impl PortfolioReport {
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect::<Vec<_>>();
+        if let Some(metrics) = &r.cash_flow_metrics {
+            rows.push(("TWR".into(), format!("{:.2}%", metrics.twr * 100.0)));
+            rows.push((
+                "XIRR".into(),
+                metrics
+                    .xirr
+                    .map_or_else(|| "N/A".into(), |rate| format!("{:.2}%", rate * 100.0)),
+            ));
+        }
         if let Some(reserve) = r.dip_reserve {
             rows.push(("Unspent reserve".into(), format!("{reserve:.2} {unit}")));
             rows.push((
@@ -327,7 +465,7 @@ impl PortfolioReport {
             .map(|(label, value)| match label.as_str() {
                 // Older report-data files stored these labels and hard-coded dollar signs.
                 "Trades" => html_row("Completed trades", value),
-                "Initial Capital" | "Final Value" | "Unspent reserve" => {
+                "Initial Capital" | "Final Value" => {
                     if let Some(amount) = value.strip_prefix('$') {
                         html_row(label, &format!("{amount} units"))
                     } else {
@@ -345,10 +483,13 @@ impl PortfolioReport {
 }
 
 fn equity_unit(quote_currency: Option<&str>) -> &str {
+    known_quote_currency(quote_currency).unwrap_or("units")
+}
+
+fn known_quote_currency(quote_currency: Option<&str>) -> Option<&str> {
     quote_currency
         .map(str::trim)
         .filter(|unit| !unit.is_empty())
-        .unwrap_or("units")
 }
 
 fn html_row(label: &str, value: &str) -> String {
@@ -363,6 +504,8 @@ fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn comparison_section(
@@ -392,8 +535,20 @@ fn comparison_section(
             r.below_minimum_buys
         )?;
     }
+    let warnings: String = results
+        .iter()
+        .flat_map(|result| {
+            result.warnings.iter().map(move |warning| {
+                format!(
+                    "<p><strong>{}</strong>: {}</p>",
+                    escape_html(&result.name),
+                    escape_html(warning)
+                )
+            })
+        })
+        .collect();
     Ok(format!(
-        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs {} ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table></section>",
+        "<section class=\"report-section\"><h2>Strategy comparison</h2>{svg}<table><thead><tr><th>Portfolio</th><th>Final equity</th><th>vs {} ({unit})</th><th>Max drawdown</th><th>Mean asset weight</th><th>Skipped buys</th><th>Below minimum buys</th></tr></thead><tbody>{rows}</tbody></table>{warnings}</section>",
         escape_html(baseline_name)
     ))
 }
@@ -477,6 +632,7 @@ mod tests {
             num_trades: 10,
             executed_orders: Some(12),
             equity_curve: vec![10000.0, 10500.0, 11000.0, 12000.0],
+            cash_flow_metrics: None,
             trade_log: vec![Trade {
                 entry_time: chrono::Utc::now(),
                 exit_time: Some(chrono::Utc::now()),
@@ -518,6 +674,7 @@ mod tests {
             executed_orders: Some(0),
             equity_curve: vec![100.0],
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         };
         let cases = [
             (
@@ -590,6 +747,7 @@ mod tests {
             executed_orders: Some(0),
             equity_curve: vec![100.0, final_value],
             trade_log: Vec::new(),
+            cash_flow_metrics: None,
         };
         let results = vec![result("MomentumSMA", 110.0), result("DipDCA", 120.0)];
 
@@ -630,6 +788,63 @@ mod tests {
                 .get("difference_vs_momentumsma")
                 .is_none()
         );
+        std::fs::remove_file(summary_path).unwrap();
+    }
+
+    #[test]
+    fn escape_html_escapes_special_characters_and_quotes() {
+        assert_eq!(
+            escape_html(r#"<a href="x" title='y'>&</a>"#),
+            "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn below_minimum_without_fills_warns_in_json_and_comparison_html() {
+        use serde_json::{Value, json};
+
+        let result = |name: &str, executed_orders, below_minimum_buys| BacktestResult {
+            strategy_name: name.into(),
+            mean_asset_weight: None,
+            dip_reserve: None,
+            max_reserve_wait_hours: 0,
+            skipped_buys: below_minimum_buys,
+            below_minimum_buys,
+            initial_capital: 100.0,
+            final_value: 100.0,
+            total_return: 0.0,
+            cagr: 0.0,
+            sharpe_ratio: None,
+            sortino_ratio: None,
+            calmar_ratio: None,
+            max_drawdown: 0.0,
+            ulcer_index: 0.0,
+            win_rate: None,
+            profit_factor: None,
+            num_trades: 0,
+            executed_orders,
+            equity_curve: vec![100.0],
+            trade_log: Vec::new(),
+            cash_flow_metrics: None,
+        };
+        let no_fills = result("VolAdjustedDCA<&>", Some(0), 4);
+        let normal = result("DCA", Some(1), 0);
+        let summary_path =
+            std::env::temp_dir().join(format!("qbt-report-warnings-{}.json", std::process::id()));
+
+        json::summary(&summary_path, &[no_fills.clone(), normal.clone()]).unwrap();
+        let summary: Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(
+            summary["portfolios"][0]["warnings"],
+            json!(["no fills: every buy was below min_notional"])
+        );
+        assert!(summary["portfolios"][1].get("warnings").is_none());
+
+        let report = ReportData::new(&[no_fills], true).unwrap();
+        let html = report.render().unwrap();
+        assert!(html.contains("<strong>VolAdjustedDCA&lt;&amp;&gt;</strong>: no fills: every buy was below min_notional"));
+        assert!(html.contains("<tr><td>VolAdjustedDCA&lt;&amp;&gt;</td>"));
         std::fs::remove_file(summary_path).unwrap();
     }
 }

@@ -40,16 +40,7 @@ impl PerformanceMetrics {
         bars_per_year: f64,
         trade_pnls: &[f64],
     ) -> Self {
-        let total_return = equity
-            .last()
-            .map(|e| e / equity.first().unwrap_or(&1.0) - 1.0)
-            .unwrap_or(0.0);
-        let years = equity.len().saturating_sub(1) as f64 / bars_per_year;
-        let cagr = if years > 0.0 && equity.first().map(|e| *e > 0.0).unwrap_or(false) {
-            (equity.last().unwrap() / equity.first().unwrap()).powf(1.0 / years) - 1.0
-        } else {
-            0.0
-        };
+        let (total_return, cagr) = equity_return(equity, bars_per_year);
 
         // Volatility
         let mean_ret = returns.iter().sum::<f64>() / returns.len().max(1) as f64;
@@ -157,6 +148,83 @@ impl PerformanceMetrics {
     }
 }
 
+pub(crate) fn equity_return(equity: &[f64], bars_per_year: f64) -> (f64, f64) {
+    let total_return = equity
+        .last()
+        .map(|e| e / equity.first().unwrap_or(&1.0) - 1.0)
+        .unwrap_or(0.0);
+    let years = equity.len().saturating_sub(1) as f64 / bars_per_year;
+    let cagr = if years > 0.0 && equity.first().map(|e| *e > 0.0).unwrap_or(false) {
+        (equity.last().unwrap() / equity.first().unwrap()).powf(1.0 / years) - 1.0
+    } else {
+        0.0
+    };
+    (total_return, cagr)
+}
+
+pub(crate) fn xirr(flows: &[(f64, f64)]) -> Option<f64> {
+    if flows
+        .iter()
+        .any(|(year, amount)| !year.is_finite() || !amount.is_finite())
+    {
+        return None;
+    }
+    let nonzero = flows.iter().filter(|(_, amount)| *amount != 0.0);
+    let first_year = nonzero.clone().next()?.0;
+    let last_year = nonzero.clone().next_back()?.0;
+    let signs = nonzero.clone().map(|(_, amount)| amount.is_sign_positive());
+    let sign_changes = signs
+        .clone()
+        .zip(signs.skip(1))
+        .filter(|(left, right)| left != right)
+        .count();
+    if first_year == last_year || sign_changes != 1 {
+        return None;
+    }
+    let scale = nonzero
+        .clone()
+        .map(|(_, amount)| amount.abs())
+        .fold(0.0, f64::max);
+    let npv = |rate: f64| {
+        let discount = rate.ln_1p();
+        // Scale all terms by the same positive factor to avoid overflow at the endpoints.
+        let anchor = if discount < 0.0 {
+            last_year
+        } else {
+            first_year
+        };
+        nonzero
+            .clone()
+            .map(|(years, amount)| amount / scale * ((anchor - years) * discount).exp())
+            .sum::<f64>()
+    };
+    let (mut low, mut high) = (-0.999_999, 1_000_000.0);
+    let at_low = npv(low);
+    let at_high = npv(high);
+    if at_low == 0.0 {
+        return Some(low);
+    }
+    if at_high == 0.0 {
+        return Some(high);
+    }
+    if at_low.is_sign_positive() == at_high.is_sign_positive() {
+        return None;
+    }
+    for _ in 0..200 {
+        let middle = (low + high) / 2.0;
+        let value = npv(middle);
+        if value == 0.0 || high - low < 1e-12 {
+            return Some(middle);
+        }
+        if value.is_sign_positive() == at_low.is_sign_positive() {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    Some((low + high) / 2.0)
+}
+
 pub(crate) fn finite_ratio(numerator: f64, denominator: f64) -> Option<f64> {
     if denominator <= 0.0 || !denominator.is_finite() {
         return None;
@@ -219,6 +287,14 @@ impl std::fmt::Display for PerformanceMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xirr_handles_defined_and_undefined_cash_flows() {
+        assert_eq!(xirr(&[(0.0, -1000.0), (0.5, -500.0), (1.0, 0.0)]), None);
+        assert_eq!(xirr(&[(0.0, -1000.0), (0.5, 3000.0), (1.0, -2500.0)]), None);
+        assert_eq!(xirr(&[(0.0, -1000.0), (1.0, 0.0001)]), None);
+        assert!((xirr(&[(0.0, -1000.0), (1.0, 1100.0)]).unwrap() - 0.1).abs() < 1e-9);
+    }
 
     #[test]
     fn test_calculate() {

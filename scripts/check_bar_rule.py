@@ -9,6 +9,7 @@ from pathlib import Path
 binary = Path(sys.argv[1]).resolve()
 fixture = Path("data/bar-rule-hourly.csv").resolve()
 example = json.loads(Path("examples/close-above-open.json").read_text())
+document = Path("examples/rules/close-above-open.json").read_text()
 long_dataset = Path("data/sample_btc_1h.csv").resolve()
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -47,6 +48,14 @@ with tempfile.TemporaryDirectory() as tmp:
     rule.unlink()
     run("replay", "--manifest", "1.json", "--input", fixture, "--ledger", "repeat.csv")
     assert (root / "repeat.csv").read_bytes() == (root / "1.csv").read_bytes()
+    rule.write_text(document)
+    run("run", "--strategy", "@rule.json", "--input", fixture, "--fee", "0", "--slippage", "0",
+        "--ledger", "document.csv", "--save-manifest", "document.json")
+    assert (root / "document.csv").read_bytes() == (root / "1.csv").read_bytes()
+    rule.unlink()
+    run("replay", "--manifest", "document.json", "--input", fixture, "--ledger", "document-repeat.csv")
+    assert (root / "document-repeat.csv").read_bytes() == (root / "document.csv").read_bytes()
+
     for invalid in [{"buy_when": "unknown"}, {"amount": 0}, {"revision": 0}, {"name": "DCA"},
                     {"name": "bad,name"}, {"unrecognized": True}]:
         rule.write_text(json.dumps({**example, **invalid}))

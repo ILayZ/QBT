@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import os
 import re
 from dataclasses import dataclass
 from typing import Annotated
@@ -18,20 +17,6 @@ Credentials = Annotated[HTTPBasicCredentials | None, Depends(basic)]
 
 def token_digest(token):
     return hashlib.sha256(token.encode("ascii")).digest()
-
-
-def access_mode():
-    setting = os.environ.get("QBT_SHARED_ACCESS", "0")
-    if setting not in {"0", "1"}:
-        raise RuntimeError("Set QBT_SHARED_ACCESS to 0 (local) or 1 (shared)")
-    with connect() as db:
-        row = db.execute("SELECT owner_id FROM qbt_projects WHERE id = %s", (LOCAL_PROJECT_ID,)).fetchone()
-    bootstrapped = row["owner_id"] is not None
-    if setting == "1" and not bootstrapped:
-        raise RuntimeError("Bootstrap the Local project owner before enabling shared access")
-    if setting == "0" and bootstrapped:
-        raise RuntimeError("The Local project has an owner; set QBT_SHARED_ACCESS=1")
-    return setting == "1"
 
 
 def authenticate(request: Request, credentials: Credentials):
@@ -68,6 +53,9 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
                       x_qbt_request: Annotated[list[str] | None, Header()] = None):
     if len(request.query_params.getlist("project")) > 1:
         raise HTTPException(422, "Select one project")
+    # A required non-simple header stops cross-site pages from sending writes in either mode.
+    if request.method not in {"GET", "HEAD"} and x_qbt_request != ["1"]:
+        raise HTTPException(403, "Writes require X-QBT-Request: 1")
     if account_id is None:
         if project is not None and project != LOCAL_PROJECT_ID:
             raise HTTPException(404, "Unknown project")
@@ -83,22 +71,21 @@ def authorize_project(request: Request, account_id: AccountID, project: Annotate
         """, (account_id, account_id, project, account_id)).fetchone()
     if row is None:
         raise HTTPException(404, "Unknown project")
-    # A required non-simple header protects mutations made with cached browser credentials.
-    if request.method not in {"GET", "HEAD"} and x_qbt_request != ["1"]:
-        raise HTTPException(403, "Shared writes require X-QBT-Request: 1")
     return ProjectAccess(project, "owner" if row["is_owner"] else "member")
 
 
 Access = Annotated[ProjectAccess, Depends(authorize_project)]
 
 
-def require_project(access: Access):
+def require_project(request: Request, access: Access):
+    request.state.project_id = access.id
     return access.id
 
 
-def require_owner(access: Access):
+def require_owner(request: Request, access: Access):
     if access.role != "owner":
         raise HTTPException(403, "Project owner required")
+    request.state.project_id = access.id
     return access.id
 
 
@@ -151,5 +138,7 @@ def revoke_member(project_id: OwnerProjectID, account_id: UUID):
         if db.execute("SELECT 1 FROM qbt_projects WHERE id = %s AND owner_id = %s",
                       (project_id, account_id)).fetchone():
             raise HTTPException(409, "The project owner cannot be removed")
-        db.execute("DELETE FROM qbt_project_members WHERE project_id = %s AND account_id = %s", (project_id, account_id))
+        db.execute(
+            "DELETE FROM qbt_project_members WHERE project_id = %s AND account_id = %s", (project_id, account_id),
+        )
     return Response(status_code=204)

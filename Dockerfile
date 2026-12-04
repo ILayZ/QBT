@@ -1,23 +1,34 @@
 # syntax=docker/dockerfile:1
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS chef
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1-dev && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --version 0.1.77 --locked
+
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY apps/cli/ apps/cli/
 COPY crates/qbt-engine/ crates/qbt-engine/
 COPY crates/qbt-report/ crates/qbt-report/
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --locked --release --package qbt-cli --jobs 2 \
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+# Keep the compiled dependencies in this layer so the CI cache can export them.
+RUN CARGO_BUILD_JOBS=2 cargo chef cook --locked --release --package qbt-cli --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock ./
+COPY apps/cli/ apps/cli/
+COPY crates/qbt-engine/ crates/qbt-engine/
+COPY crates/qbt-report/ crates/qbt-report/
+RUN cargo build --locked --release --package qbt-cli --jobs 2 \
     && install -Dm0555 target/release/qbt /out/qbt
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 QBT_BINARY=/usr/local/bin/qbt
 WORKDIR /opt/qbt
 RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
-COPY apps/platform/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY apps/platform/requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 COPY --from=build /out/qbt /usr/local/bin/qbt
 COPY apps/platform/ apps/platform/
 COPY apps/web/ apps/web/

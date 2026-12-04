@@ -12,7 +12,7 @@
 quant hobbyists. A single Rust CLI binary reads CSV or Parquet, runs five built-in strategies
 or a named buy rule comparing each hourly close with its open, computes standard risk-adjusted metrics (Sharpe, Sortino, max
 drawdown, profit factor), and outputs a self-contained HTML report — no cloud, no subscriptions,
-no Python environment. Data stays on your machine.
+no Python environment. In local mode your data never leaves your machine.
 
 ## Tagline options
 
@@ -31,7 +31,7 @@ no Python environment. Data stays on your machine.
 - Built-in strategies (DCA, MomentumSMA, VolAdjustedDCA) plus a clear extension point
 - Walk-forward validation with train/test splits and out-of-sample consistency scoring
 - Self-contained HTML report — shareable, no notebook needed
-- CSV or Parquet input; your data never leaves your machine
+- CSV or Parquet input. In local mode your data never leaves your machine.
 - Open-source core (MIT) with a paid Pro tier planned
 
 ## Canonical landing page

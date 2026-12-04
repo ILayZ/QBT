@@ -5,7 +5,8 @@ pub use bar_rule::BarRule;
 mod dca;
 #[cfg(test)]
 mod dip_dca;
-mod indicators;
+pub mod dsl;
+pub mod indicators;
 #[cfg(test)]
 mod momentum_sma;
 #[cfg(test)]
@@ -21,6 +22,7 @@ use self::catalog::{
 };
 #[cfg(test)]
 use crate::data::PriceSeries;
+use crate::data::Timeframe;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -61,6 +63,8 @@ pub enum Strategy {
     },
     /// Version-one hourly bar comparison and fixed buy notional.
     BarRuleV1(BarRule),
+    /// An executable versioned rule document.
+    Rule(dsl::RuleDocument),
     /// Legacy unsupported custom strategy
     Custom {
         name: String,
@@ -117,6 +121,7 @@ impl Strategy {
             Strategy::VolAdjustedDCA { .. } => VOL_ADJUSTED_DCA_ID,
             Strategy::RegimeSwitch { .. } => REGIME_SWITCH_ID,
             Strategy::BarRuleV1(rule) => &rule.name,
+            Strategy::Rule(document) => &document.name,
             Strategy::Custom { name, .. } => name.as_str(),
         }
     }
@@ -169,6 +174,21 @@ impl Strategy {
                 .iter()
                 .map(|bar| rule.signal(bar.open, bar.close))
                 .collect(),
+            Strategy::Rule(_) => {
+                let mut runtime = self.runtime();
+                (0..series.len())
+                    .map(|index| {
+                        runtime.on_bar(&BarContext {
+                            bars: &series.bars[..=index],
+                            index,
+                            portfolio: PortfolioView {
+                                cash: 0.0,
+                                position_quantity: 0.0,
+                            },
+                        })
+                    })
+                    .collect()
+            }
             Strategy::Custom { .. } => {
                 // Placeholder for custom strategies
                 vec![Signal::Hold; series.len()]
@@ -177,12 +197,24 @@ impl Strategy {
     }
 
     pub fn runtime(&self) -> Box<dyn StrategyRuntime> {
-        runtime::for_strategy(self)
+        runtime::for_hourly_strategy(self)
+    }
+
+    pub(crate) fn runtime_for(
+        &self,
+        timeframe: Timeframe,
+    ) -> anyhow::Result<Box<dyn StrategyRuntime>> {
+        runtime::for_strategy(self, timeframe)
+    }
+
+    pub(crate) fn validate_timeframe(&self, timeframe: Timeframe) -> anyhow::Result<()> {
+        runtime::hour_based_bars(self, timeframe).map(|_| ())
     }
 
     pub fn position_policy(&self) -> PositionPolicy {
         match self {
             Strategy::MomentumSMA { .. } | Strategy::RegimeSwitch { .. } => PositionPolicy::Single,
+            Strategy::Rule(document) => document.position,
             _ => PositionPolicy::Accumulate,
         }
     }
@@ -197,6 +229,10 @@ impl Strategy {
     }
 
     pub fn validate_runtime(&self) -> anyhow::Result<()> {
+        self.validate_runtime_for(Timeframe::H1)
+    }
+
+    pub(crate) fn validate_runtime_for(&self, timeframe: Timeframe) -> anyhow::Result<()> {
         if let Strategy::DipDCA {
             daily_allocation,
             lookback_hours,
@@ -208,7 +244,9 @@ impl Strategy {
                 "Daily allocation must be finite and positive"
             );
             anyhow::ensure!(
-                *lookback_hours >= 2 && *drop_fraction > 0.0 && *drop_fraction < 1.0,
+                (!timeframe.is_hourly() || *lookback_hours >= 2)
+                    && *drop_fraction > 0.0
+                    && *drop_fraction < 1.0,
                 "DipDCA requires at least two closes and a drop between 0 and 100 percent"
             );
         }
@@ -225,7 +263,7 @@ impl Strategy {
             );
             anyhow::ensure!(
                 *vol_lookback >= 1,
-                "VolAdjustedDCA volatility lookback must be at least one hour"
+                "VolAdjustedDCA volatility lookback must be at least one bar"
             );
             anyhow::ensure!(
                 vol_multiplier_max.is_finite() && *vol_multiplier_max >= 0.0,

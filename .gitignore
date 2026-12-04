@@ -1,2 +1,9 @@
 /target
 build*.log
+bench-results/
+.e2e/
+out/
+*.egg-info/
+**/__pycache__/
+.venv/
+.worktrees/

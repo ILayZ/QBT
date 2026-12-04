@@ -1,38 +1,132 @@
-import hashlib
 import json
+import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from time import perf_counter
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from psycopg import Error as DatabaseError
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr, create_model, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    Tag,
+    create_model,
+    field_validator,
+    model_validator,
+)
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
-from projects import AccountID, ProjectID, access_mode, router
-from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags, project_quotas
+import rule_drafts
+from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
+from migrations import MIGRATIONS
+from observability import REGISTRY, log_http, request_id, route_label
+from projects import AccountID, ProjectID, router
+from shared import (
+    ARTIFACTS,
+    BINARY,
+    DATASET_LABEL_PATTERN,
+    MAX_DATASET_BYTES,
+    access_mode,
+    build_id,
+    configure_logging,
+    connect,
+    initialize,
+    max_search_trials,
+    option_flags,
+    project_quotas,
+)
 
-MAX_BYTES = 8 * 1024 * 1024
-OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
-TIMESTAMP_EXAMPLE = "2024-01-01T00:00:00Z"
+LOGGER = logging.getLogger("qbt.api")
+MAX_BYTES = MAX_DATASET_BYTES
 DATASET_FORMATS = {
     "text/csv": "csv",
     "application/vnd.apache.parquet": "parquet",
 }
-DATASET_COLUMNS = ("id", "format", "symbol", "quote_currency", "validation")
-DATASET_FIELDS = ", ".join(DATASET_COLUMNS)
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
+UI_CONTENT_SECURITY_POLICY = "default-src 'self'; frame-ancestors 'none'"
 DatasetID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-DatasetLabel = Annotated[str | None, Query(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")]
+DatasetLabel = Annotated[str | None, Query(pattern=DATASET_LABEL_PATTERN)]
+
+
+CLI_SLOT_TIMEOUT_SECONDS = 5
+MAX_RULE_DOCUMENT_BYTES = 64 * 1024
+
+
+def cli_concurrency():
+    try:
+        size = int(os.environ.get("QBT_API_CLI_CONCURRENCY", "2"))
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise ValueError("QBT_API_CLI_CONCURRENCY must be a positive integer")
+    return size
+
+
+CLI_SLOTS = threading.BoundedSemaphore(cli_concurrency())
+
+
+@contextmanager
+def cli_slot():
+    if not CLI_SLOTS.acquire(timeout=CLI_SLOT_TIMEOUT_SECONDS):
+        raise HTTPException(503, "QBT is busy; retry shortly", headers={"Retry-After": "5"})
+    try:
+        yield
+    finally:
+        CLI_SLOTS.release()
+
+
+def validate_rule_document(document):
+    try:
+        encoded = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError) as error:
+        raise HTTPException(422, "Rule document must contain JSON values") from error
+    if len(encoded) > MAX_RULE_DOCUMENT_BYTES:
+        raise HTTPException(413, "Rule document exceeds 64 KiB")
+    if document.get("schema") != "qbt.rule/1":
+        message = "Rule document schema must be 'qbt.rule/1'"
+        return {"valid": False, "errors": [{"path": "schema", "message": message}], "warm_up": None}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "rule.json"
+        path.write_bytes(encoded)
+        try:
+            with cli_slot():
+                result = subprocess.run(
+                    [str(BINARY), "validate-rule", "--input", str(path)],
+                    capture_output=True,
+                    timeout=30,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(503, "Rule validation timed out") from exc
+    if result.returncode not in (0, 1):
+        raise HTTPException(503, "Rule validator unavailable")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(503, "Rule validator returned an invalid response") from exc
+
+
+def rule_error_location(path):
+    return [int(part) if part.isdigit() else part for part in re.findall(r"[^.\[\]]+", path)]
 
 
 def load_strategy_catalog():
@@ -74,8 +168,31 @@ class BarRule(BaseModel):
     amount: float = Field(strict=True, gt=0)
 
 
+def check_rule_document(value):
+    if value.get("schema") != "qbt.rule/1":
+        raise ValueError("Rule document schema must be 'qbt.rule/1'")
+    try:
+        size = len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode())
+    except (TypeError, ValueError) as error:
+        raise ValueError("Rule document must contain JSON values") from error
+    if size > MAX_RULE_DOCUMENT_BYTES:
+        raise ValueError("Rule document exceeds 64 KiB")
+    return value
+
+
+def rule_kind(value):
+    return "document" if isinstance(value, dict) and "schema" in value else "bar_rule"
+
+
+RuleDocument = Annotated[dict[str, Any], AfterValidator(check_rule_document)]
+Rule = Annotated[
+    Annotated[BarRule, Tag("bar_rule")] | Annotated[RuleDocument, Tag("document")],
+    Discriminator(rule_kind),
+]
+
+
 class ExecutionOptions(BaseModel):
-    rule: BarRule | None = None
+    rule: Rule | None = None
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     params: dict[str, StrictInt | StrictFloat | StrictStr] = Field(default_factory=dict)
     capital: float = Field(default=10000, gt=0)
@@ -85,7 +202,6 @@ class ExecutionOptions(BaseModel):
     fee: float = Field(default=0.001, ge=0, lt=1)
     slippage: float = Field(default=0.0005, ge=0, lt=1)
     risk_free: float = 0.03
-
 
     @model_validator(mode="after")
     def validate_rule_selection(self):
@@ -128,7 +244,10 @@ class ExecutionOptions(BaseModel):
                 for bound_name, test in bounds:
                     bound = parameter.get(bound_name)
                     if bound is not None and not test(value, bound):
-                        comparator = {"minimum": "at least", "maximum": "at most", "exclusive_minimum": "greater than", "exclusive_maximum": "less than"}[bound_name]
+                        comparator = {
+                            "minimum": "at least", "maximum": "at most",
+                            "exclusive_minimum": "greater than", "exclusive_maximum": "less than",
+                        }[bound_name]
                         raise ValueError(f"Strategy parameter '{key}' must be {comparator} {bound}")
             if self.strategy == COMPARISON_ID and not any(key in TUNABLE_PARAMETERS[item["id"]] for item in selected):
                 raise ValueError(f"No compared strategy declares parameter '{key}'")
@@ -173,25 +292,97 @@ class Windows(BaseModel):
     step_months: Months
 
 
+class SearchRange(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    start: StrictInt | StrictFloat
+    stop: StrictInt | StrictFloat
+    step: StrictInt | StrictFloat
+
+
+class SearchDomain(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    id: StrictStr = Field(min_length=1, max_length=64)
+    values: list[StrictInt | StrictFloat | StrictStr] | None = Field(default=None, max_length=10_000)
+    range: SearchRange | None = None
+
+
+class SearchGrid(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SearchRandom(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**64 - 1)]
+    samples: Annotated[int, Field(strict=True, ge=1)]
+
+
+class SearchMethod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    grid: SearchGrid | None = None
+    random: SearchRandom | None = None
+
+    @model_validator(mode="after")
+    def one_method(self):
+        if (self.grid is None) == (self.random is None):
+            raise ValueError("Select exactly one search method: grid or random")
+        return self
+
+
+class SearchObjective(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    metric: Literal["total_return", "cagr", "sharpe_ratio", "sortino_ratio", "calmar_ratio",
+                    "max_drawdown", "ulcer_index", "win_rate", "final_value"]
+    direction: Literal["maximize", "minimize"]
+
+
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    space: list[SearchDomain] = Field(min_length=1, max_length=32)
+    method: SearchMethod = Field(default_factory=lambda: SearchMethod(grid=SearchGrid()))
+    objective: SearchObjective
+    max_trials: Annotated[int, Field(strict=True, ge=1)] | None = None
+
+
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset: DatasetID
     options: Options = Field(default_factory=Options)
     windows: Windows | None = None
+    search: SearchRequest | None = None
     origin_run_id: UUID | None = None
+
+
+def allowed_hosts():
+    value = os.environ.get("QBT_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]")
+    return {host.strip().lower() for host in value.split(",") if host.strip()}
+
+
+def host_name(value):
+    if value.startswith("["):
+        return value[:value.find("]") + 1]
+    return value.split(":", 1)[0]
 
 
 @asynccontextmanager
 async def lifespan(app):
+    configure_logging(LOGGER)
     initialize()
     app.state.shared_access = access_mode()
+    app.state.allowed_hosts = allowed_hosts()
     app.state.project_quotas = project_quotas(app.state.shared_access)
+    app.state.max_search_trials = max_search_trials()
     app.state.build = BUILD
+    app.state.rule_draft_limit = rule_drafts.DraftLimit()
     yield
 
 
 app = FastAPI(title="QBT platform", lifespan=lifespan)
 app.include_router(router)
+
+
+@app.exception_handler(DatasetError)
+async def dataset_error(_request, error):
+    return JSONResponse({"detail": error.detail}, status_code=error.status, headers=error.headers)
 
 
 @app.exception_handler(storage.StorageError)
@@ -201,10 +392,47 @@ async def storage_unavailable(_request, _error):
 
 @app.middleware("http")
 async def private_responses(request, call_next):
-    response = await call_next(request)
-    if request.app.state.shared_access:
-        response.headers["Cache-Control"] = "private, no-store"
+    host = host_name(request.headers.get("host", "").lower())
+    if not request.app.state.shared_access and host not in request.app.state.allowed_hosts:
+        response = JSONResponse({"detail": "Host not allowed"}, status_code=400)
+    else:
+        response = await call_next(request)
+    return response_headers(request, response)
+
+
+def response_headers(request, response, *, private=False):
+    if private or request.app.state.shared_access or request.url.path == "/v1/rule-drafts":
+        response.headers.update(PRIVATE_HEADERS)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    path = request.url.path
+    if path in {"/", "/ui"} or path.startswith("/ui/"):
+        response.headers["Content-Security-Policy"] = UI_CONTENT_SECURITY_POLICY
     return response
+
+
+@app.middleware("http")
+async def observe_requests(request, call_next):
+    request.state.request_id = request_id(request)
+    start = perf_counter()
+    status = 500
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            # Raw exception text/tracebacks can contain credentials or request data.
+            LOGGER.error("unexpected_error", extra={
+                "request_id": request.state.request_id, "status": 500,
+                "route": route_label(request), "exception_type": type(error).__name__,
+            })
+            response = response_headers(
+                request, PlainTextResponse("Internal Server Error", status_code=500), private=True,
+            )
+        status = response.status_code
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+    finally:
+        log_http(LOGGER, request, status, start)
 
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -226,104 +454,40 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/readyz", include_in_schema=False)
+def readiness():
+    try:
+        with connect(connect_timeout=3) as db:
+            applied = {row["version"] for row in db.execute("SELECT version FROM qbt_schema_migrations")}
+        ready = applied == {version for version, _, _ in MIGRATIONS} and build_id() == BUILD
+    except (DatabaseError, OSError):
+        ready = False
+    if not ready:
+        raise HTTPException(503, "Platform is not ready")
+    return {"status": "ready"}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics(request: Request):
+    if request.app.state.shared_access:
+        raise HTTPException(404, "Not found")
+    try:
+        content = generate_latest(REGISTRY)
+    except DatabaseError:
+        raise HTTPException(503, "Metrics unavailable") from None
+    return Response(content, headers={**PRIVATE_HEADERS, "Content-Type": CONTENT_TYPE_LATEST})
+
+
 @app.get("/v1/run-options")
 def run_options():
-    return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG}
-
-
-def inspect_dataset(content, file_format):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / f"input.{file_format}"
-        path.write_bytes(content)
-        try:
-            result = subprocess.run([str(BINARY), "inspect-dataset", "--input", str(path)],
-                                    capture_output=True, text=True, errors="replace", timeout=30,
-                                    env={**os.environ, "RUST_BACKTRACE": "0"})
-        except subprocess.TimeoutExpired as exc:
-            raise HTTPException(503, "Dataset validation timed out") from exc
-    if result.returncode:
-        diagnostic = result.stderr.removeprefix("Error: ").strip()
-        summary = diagnostic.split("\n\nCaused by:", 1)[0]
-        if summary.startswith("Missing ") and summary.endswith(" column"):
-            diagnostic = f"{summary}. Use these exact lowercase column names: {OHLCV_COLUMNS}."
-        elif summary.endswith(": invalid timestamp"):
-            timestamp_type = "an ISO 8601 timestamp" if file_format == "csv" else "a datetime column or ISO 8601 text"
-            diagnostic = f"{summary}. Use {timestamp_type}, for example {TIMESTAMP_EXAMPLE}."
-        elif not diagnostic.startswith(("Bar ", "Price series")) and not summary.endswith("must be numeric"):
-            export = "a comma-separated CSV with a header row" if file_format == "csv" else "a Parquet file"
-            diagnostic = f"Export the data as {export} with these columns: {OHLCV_COLUMNS}.\n{diagnostic}".strip()
-        raise HTTPException(422, diagnostic[:2000])
-    return json.loads(result.stdout)
-
-
-def dataset_metadata(row):
-    validation = row.pop("validation")
-    return {**row, **(validation or dict.fromkeys(("schema_version", "timeframe", "row_count", "start", "end")))}
-
-
-def store_dataset(project_id, content, file_format, symbol, quote_currency, quotas):
-    dataset_id = hashlib.sha256(content).hexdigest()
-    with connect() as db:
-        row = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                         (project_id, dataset_id)).fetchone()
-    if row and row["format"] == file_format and row["validation"] is not None:
-        if symbol is None and quote_currency is None:
-            return dataset_metadata(row)
-        validation = row["validation"]
-    else:
-        validation = inspect_dataset(content, file_format)
-
-    store = storage.configured_store() if row is None else None
-    with connect() as db, db.transaction():
-        if quotas["datasets"] is not None or quotas["dataset_bytes"] is not None:
-            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
-                       (str(project_id), "project-quota"))
-            exists = db.execute("SELECT 1 FROM qbt_datasets WHERE project_id = %s AND id = %s",
-                                (project_id, dataset_id)).fetchone()
-            if exists is None:
-                stored = db.execute("""
-                    SELECT count(*) AS dataset_count,
-                           COALESCE(sum(COALESCE(object_size, octet_length(csv))), 0) AS dataset_bytes
-                    FROM qbt_datasets WHERE project_id = %s
-                """, (project_id,)).fetchone()
-                dataset_limit = quotas["datasets"]
-                if dataset_limit is not None and stored["dataset_count"] >= dataset_limit:
-                    raise HTTPException(409, f"Project dataset count limit QBT_MAX_DATASETS_PER_PROJECT={dataset_limit} exceeded")
-                byte_limit = quotas["dataset_bytes"]
-                if byte_limit is not None and stored["dataset_bytes"] + len(content) > byte_limit:
-                    raise HTTPException(413, f"Project dataset bytes limit QBT_MAX_DATASET_BYTES_PER_PROJECT={byte_limit} exceeded")
-        ref = (None, None, None)
-        if store is not None:
-            key = storage.dataset_key(db, project_id, dataset_id)
-            ref = storage.stage(db, store, key, content, storage.DATASET_MEDIA_TYPES[file_format])
-            content = None
-
-        # Backfill metadata even if a concurrent upload recorded the hash.
-        # Keep the winning immutable bytes and let collection remove a losing upload.
-        row = db.execute(f"""
-            INSERT INTO qbt_datasets (project_id, id, csv, format, symbol, quote_currency, validation,
-                                      {storage.REFERENCE_FIELDS})
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (project_id, id) DO UPDATE SET
-                format = EXCLUDED.format,
-                symbol = COALESCE(qbt_datasets.symbol, EXCLUDED.symbol),
-                quote_currency = COALESCE(qbt_datasets.quote_currency, EXCLUDED.quote_currency),
-                validation = COALESCE(qbt_datasets.validation, EXCLUDED.validation)
-            WHERE (qbt_datasets.validation IS NULL OR qbt_datasets.format = EXCLUDED.format)
-                AND (qbt_datasets.symbol IS NULL OR EXCLUDED.symbol IS NULL
-                     OR qbt_datasets.symbol = EXCLUDED.symbol)
-                AND (qbt_datasets.quote_currency IS NULL OR EXCLUDED.quote_currency IS NULL
-                     OR qbt_datasets.quote_currency = EXCLUDED.quote_currency)
-            RETURNING {DATASET_FIELDS}
-        """, (project_id, dataset_id, content, file_format, symbol, quote_currency, Jsonb(validation),
-              *ref)).fetchone()
-        if row is None:
-            raise HTTPException(409, "Conflicting metadata for this dataset")
-    return dataset_metadata(row)
+    return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG,
+            "rule_drafting": rule_drafts.configured_provider() is not None}
 
 
 @app.post("/v1/datasets", status_code=201)
-async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None):
+async def upload(
+    request: Request, project_id: ProjectID, symbol: DatasetLabel = None, quote_currency: DatasetLabel = None,
+):
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     file_format = DATASET_FORMATS.get(media_type)
     if file_format is None:
@@ -336,7 +500,7 @@ async def upload(request: Request, project_id: ProjectID, symbol: DatasetLabel =
     if not content:
         raise HTTPException(422, "Empty dataset")
     return await run_in_threadpool(store_dataset, project_id, bytes(content), file_format, symbol, quote_currency,
-                                   request.app.state.project_quotas)
+                                   request.app.state.project_quotas, cli_slot=cli_slot)
 
 
 @app.get("/v1/datasets")
@@ -345,6 +509,36 @@ def list_datasets(project_id: ProjectID):
         rows = db.execute(f"SELECT {DATASET_FIELDS} FROM qbt_datasets WHERE project_id = %s ORDER BY id",
                           (project_id,)).fetchall()
     return {"datasets": [dataset_metadata(row) for row in rows]}
+
+
+@app.post("/v1/rules/validate")
+def validate_rule(document: dict[str, Any], _project_id: ProjectID):
+    return validate_rule_document(document)
+
+
+class RuleDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request: Annotated[str, Field(strict=True, min_length=1, max_length=2000)]
+
+
+@app.post("/v1/rule-drafts")
+async def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: ProjectID):
+    provider = rule_drafts.configured_provider()
+    if provider is None:
+        raise HTTPException(404, "AI drafting is not configured")
+    prompt = body.request.strip()
+    if not prompt:
+        raise HTTPException(422, "Describe the rule you want to draft")
+    if not request.app.state.rule_draft_limit.take(project_id):
+        raise HTTPException(429, "Too many rule drafts; retry in a minute", headers={"Retry-After": "60"})
+    try:
+        return await rule_drafts.draft(
+            provider, prompt, STRATEGY_CATALOG["rule_document"], validate=validate_rule_document,
+        )
+    except TimeoutError:
+        raise HTTPException(504, "Rule draft provider timed out") from None
+    except rule_drafts.ProviderError:
+        raise HTTPException(502, "Rule draft provider unavailable") from None
 
 
 @app.get("/v1/datasets/{dataset_id}")
@@ -357,16 +551,85 @@ def get_dataset(dataset_id: DatasetID, project_id: ProjectID):
     return dataset_metadata(row)
 
 
+BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24, "4h": 6, "1d": 1}
+
+
+def freeze_search(dataset, options):
+    if options.get("windows") is not None:
+        raise HTTPException(422, "Parameter search cannot be combined with walk-forward")
+    if options["strategy"] in (COMPARISON_ID, USER_RULE):
+        raise HTTPException(422, "Select a single built-in strategy for parameter search")
+    if dataset["validation"] is None:
+        raise HTTPException(422, "Validate this dataset before searching")
+    limit = app.state.max_search_trials
+    search = options["search"]
+    cap_error = f"Search exceeds QBT_MAX_SEARCH_TRIALS={limit}"
+    if search.get("max_trials", limit) > limit or search["method"].get("random", {}).get("samples", 0) > limit:
+        raise HTTPException(422, cap_error)
+    spec = {
+        **search, "version": 1, "strategy": options["strategy"], "fixed": options["params"],
+        "max_trials": search.get("max_trials", limit),
+        "config": {
+            "initial_capital": options["capital"], "trading_fee": options["fee"],
+            "slippage": options["slippage"], "risk_free_rate": options["risk_free"],
+            "timeframe": dataset["validation"]["timeframe"],
+        },
+        "budget": {
+            "daily_limit": options["daily_limit"], "min_notional": options["min_notional"],
+            "include_fees": options["limit_includes_fees"], "entry_amount": options.get("order_amount"),
+        },
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        source = path / ("input." + dataset["format"])
+        source.write_bytes(storage.read_content(dataset, "csv"))
+        spec_file = path / "spec.json"
+        spec_file.write_text(json.dumps(spec))
+        try:
+            with cli_slot():
+                result = subprocess.run(
+                    [str(BINARY), "search", "--validate-only", "--input", str(source),
+                     "--spec", str(spec_file), "--max-candidates", str(limit)],
+                    capture_output=True, timeout=30,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(503, "Search resolution timed out") from exc
+        if result.returncode:
+            error = result.stderr.decode(errors="replace")
+            raise HTTPException(422, cap_error if cap_error in error else error[:2000])
+    metadata = dataset_metadata({
+        field: dataset.get(field) if field == "source" else dataset[field] for field in DATASET_COLUMNS
+    })
+    return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "search": json.loads(result.stdout)})
+
+
 def freeze_run(dataset, options):
+    if "search" in options:
+        return freeze_search(dataset, options)
+
+    rule = options.get("rule")
+    if isinstance(rule, dict) and "schema" in rule:
+        validation = validate_rule_document(rule)
+        if not validation["valid"]:
+            raise HTTPException(422, detail=[
+                {
+                    "loc": ["body", "options", "rule", *rule_error_location(error["path"])],
+                    "msg": error["message"],
+                    "type": "rule_document",
+                }
+                for error in validation["errors"]
+            ])
+    timeframe = (dataset["validation"] or {}).get("timeframe", "1h")
     windows = options.get("windows")
     if windows:
         if options["strategy"] == COMPARISON_ID:
             raise HTTPException(422, "Select one strategy for walk-forward")
         if dataset["validation"] is None:
             raise HTTPException(422, "Validate this dataset before evaluating windows")
-        required = (windows["train_months"] + windows["test_months"]) * 720
+        required = (windows["train_months"] + windows["test_months"]) * 30 * BARS_PER_DAY[timeframe]
         if dataset["validation"]["row_count"] < required:
-            raise HTTPException(422, f"Walk-forward requires at least {required} hourly bars")
+            interval = "hourly" if timeframe == "1h" else timeframe
+            raise HTTPException(422, f"Walk-forward requires at least {required} {interval} bars")
     if dataset["validation"] is None:
         if options.get("rule"):
             raise HTTPException(422, "Validate this dataset before submitting a user rule")
@@ -376,10 +639,15 @@ def freeze_run(dataset, options):
         source.write_bytes(storage.read_content(dataset, "csv"))
         manifest = Path(tmp) / "manifest.json"
         execution = {key: value for key, value in options.items() if key != "windows"}
-        flags = option_flags({**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp))
+        flags = option_flags(
+            {**execution, "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}, Path(tmp),
+        )
+        if timeframe != "1h":
+            flags.extend(["--timeframe", timeframe])
         try:
-            result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
-                                     "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
+            with cli_slot():
+                result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
+                                         "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Run resolution timed out") from exc
         if result.returncode:
@@ -387,8 +655,44 @@ def freeze_run(dataset, options):
         saved = manifest.read_text()
         if windows:
             saved = json.dumps({**json.loads(saved), "windows": windows})
-        metadata = dataset_metadata({field: dataset[field] for field in DATASET_COLUMNS})
+        metadata = dataset_metadata({
+            field: dataset.get(field) if field == "source" else dataset[field]
+            for field in DATASET_COLUMNS
+        })
         return Jsonb({"version": 1, "build": app.state.build, "dataset": metadata, "manifest": saved})
+
+
+def public_snapshot(snapshot):
+    if "manifest" not in snapshot:
+        return snapshot
+    return {**snapshot, "manifest": json.loads(snapshot["manifest"])}
+
+
+def submission_options(submission):
+    options = submission.options.model_dump()
+    if options["rule"] is None:
+        del options["rule"]
+    if submission.windows is not None:
+        options["windows"] = submission.windows.model_dump()
+    if submission.search is not None:
+        options["search"] = submission.search.model_dump(exclude_none=True)
+    return options
+
+
+def submission_dataset(db, project_id, submission):
+    if submission.origin_run_id is not None and db.execute(
+        "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
+        (project_id, submission.origin_run_id),
+    ).fetchone() is None:
+        raise HTTPException(404, "Unknown origin run")
+
+    dataset = db.execute(f"""
+        SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
+        FROM qbt_datasets WHERE project_id = %s AND id = %s
+    """, (project_id, submission.dataset)).fetchone()
+    if dataset is None:
+        raise HTTPException(404, "Unknown dataset")
+    return dataset
 
 
 def replay_existing(db, project_id, key, submission, explicit, options):
@@ -420,7 +724,10 @@ def enforce_active_run_quota(db, project_id, quotas):
 
 
 @app.post("/v1/runs", status_code=202)
-def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annotated[list[str] | None, Header()] = None):
+def submit(
+    request: Request, submission: Submission, project_id: ProjectID,
+    idempotency_key: Annotated[list[str] | None, Header()] = None,
+):
     key = None
     if idempotency_key is not None:
         if len(idempotency_key) != 1:
@@ -429,31 +736,20 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         if not 1 <= len(key) <= 128 or any(not "!" <= char <= "~" or char == "," for char in key):
             raise HTTPException(422, "Idempotency-Key must contain 1–128 visible ASCII characters without commas")
 
-    options = submission.options.model_dump()
-    if options["rule"] is None:
-        del options["rule"]
+    options = submission_options(submission)
     explicit_options = submission.options.model_dump(exclude_unset=True)
-    if submission.windows is not None:
-        options["windows"] = explicit_options["windows"] = submission.windows.model_dump()
+    for evaluation in ("windows", "search"):
+        if evaluation in options:
+            explicit_options[evaluation] = options[evaluation]
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
+                request.state.run_id = replayed["id"]
                 return replayed
 
-        if submission.origin_run_id is not None and db.execute(
-            "SELECT 1 FROM qbt_runs WHERE project_id = %s AND id = %s",
-            (project_id, submission.origin_run_id),
-        ).fetchone() is None:
-            raise HTTPException(404, "Unknown origin run")
-
-        dataset = db.execute(f"""
-            SELECT {DATASET_FIELDS}, csv, {storage.REFERENCE_FIELDS}
-            FROM qbt_datasets WHERE project_id = %s AND id = %s
-        """, (project_id, submission.dataset)).fetchone()
-        if dataset is None:
-            raise HTTPException(404, "Unknown dataset")
+        dataset = submission_dataset(db, project_id, submission)
 
     snapshot = freeze_run(dataset, options)
     with connect() as db:
@@ -461,6 +757,7 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
         if key is not None:
             replayed = replay_existing(db, project_id, key, submission, explicit, options)
             if replayed is not None:
+                request.state.run_id = replayed["id"]
                 return replayed
         enforce_active_run_quota(db, project_id, app.state.project_quotas)
         row = db.execute("""
@@ -469,11 +766,20 @@ def submit(submission: Submission, project_id: ProjectID, idempotency_key: Annot
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
         """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit,
               submission.origin_run_id, "copy" if submission.origin_run_id is not None else None)).fetchone()
+    request.state.run_id = row["id"]
     return {"id": row["id"], "state": row["state"]}
 
 
+@app.post("/v1/runs/validate")
+def validate_run(submission: Submission, project_id: ProjectID):
+    with connect() as db:
+        dataset = submission_dataset(db, project_id, submission)
+    snapshot = freeze_run(dataset, submission_options(submission))
+    return {"valid": True, "resolved_spec": public_snapshot(snapshot.obj) if snapshot is not None else None}
+
+
 @app.post("/v1/runs/{run_id}/repeat", status_code=202)
-def repeat(run_id: UUID, project_id: ProjectID):
+def repeat(request: Request, run_id: UUID, project_id: ProjectID):
     with connect() as db:
         source = db.execute("""
             SELECT build, resolved_spec IS NOT NULL AS frozen FROM qbt_runs WHERE project_id = %s AND id = %s
@@ -485,12 +791,14 @@ def repeat(run_id: UUID, project_id: ProjectID):
         if source["build"] != app.state.build:
             raise HTTPException(409, "The original build is unavailable.")
         enforce_active_run_quota(db, project_id, app.state.project_quotas)
-        return db.execute("""
+        row = db.execute("""
             INSERT INTO qbt_runs (id, project_id, dataset, options, build, resolved_spec, origin_run_id, origin_kind)
             SELECT %s, project_id, dataset, options, build, resolved_spec, id, 'repeat'
             FROM qbt_runs WHERE project_id = %s AND id = %s
             RETURNING id, state
         """, (uuid4(), project_id, run_id)).fetchone()
+    request.state.run_id = row["id"]
+    return row
 
 
 @app.get("/v1/runs")
@@ -506,8 +814,9 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
             cursor = "AND (created_at, id) < (%s, %s)"
             params.extend((anchor["created_at"], before))
         rows = db.execute(f"""
-            SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy, options->'windows' AS windows,
-                   options->'capital' AS capital, options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
+            SELECT id, created_at, state, COALESCE(options->'rule'->>'name', options->>'strategy') AS strategy,
+                   options->'windows' AS windows, options ? 'search' AS search, options->'capital' AS capital,
+                   options->'daily_limit' AS daily_limit, origin_run_id, origin_kind, error_class
             FROM qbt_runs WHERE project_id = %s {cursor}
             ORDER BY created_at DESC, id DESC LIMIT %s
         """, (*params, limit + 1)).fetchall()
@@ -518,8 +827,8 @@ def list_runs(project_id: ProjectID, limit: Annotated[int, Query(ge=1, le=100)] 
 def status(run_id: UUID, project_id: ProjectID, request: Request):
     with connect() as db:
         row = db.execute("""
-            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec, r.origin_run_id, r.origin_kind,
-                   r.attempts AS attempt, r.error_class, r.run_progress,
+            SELECT r.id, r.dataset, r.options, r.build, r.state, r.error, r.resolved_spec,
+                   r.origin_run_id, r.origin_kind, r.attempts AS attempt, r.error_class, r.run_progress,
                    r.state = 'running' AND r.expires_at <= statement_timestamp() AS lease_expired,
                    EXTRACT(EPOCH FROM (COALESCE(r.first_started_at,
                        CASE WHEN r.attempts = 0
@@ -527,16 +836,22 @@ def status(run_id: UUID, project_id: ProjectID, request: Request):
                        END) - r.created_at))::float8 AS queue_seconds,
                    EXTRACT(EPOCH FROM (LEAST(r.finished_at, r.expires_at, statement_timestamp())
                        - r.attempt_started_at))::float8 AS execution_seconds,
-                   CASE WHEN r.resolved_spec IS NULL THEN d.symbol ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
-                   CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
+                   CASE WHEN r.resolved_spec IS NULL THEN d.symbol
+                        ELSE r.resolved_spec #>> '{dataset,symbol}' END AS symbol,
+                   CASE WHEN r.resolved_spec IS NULL THEN d.quote_currency
+                        ELSE r.resolved_spec #>> '{dataset,quote_currency}' END AS quote_currency
             FROM qbt_runs r JOIN qbt_datasets d ON (d.project_id, d.id) = (r.project_id, r.dataset)
             WHERE r.project_id = %s AND r.id = %s
         """, (project_id, run_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Unknown run")
-        links = db.execute("SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,)).fetchall() if row["state"] == "succeeded" else []
+        links = []
+        if row["state"] == "succeeded":
+            links = db.execute(
+                "SELECT name FROM qbt_artifacts WHERE run_id = %s ORDER BY name", (run_id,),
+            ).fetchall()
     if row["resolved_spec"] is not None:
-        row["resolved_spec"]["manifest"] = json.loads(row["resolved_spec"]["manifest"])
+        row["resolved_spec"] = public_snapshot(row["resolved_spec"])
         if row["build"] == app.state.build:
             row["strategy_entry_defaults"] = STRATEGY_ENTRY_DEFAULTS
     snapshot = row.pop("run_progress")

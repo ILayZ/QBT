@@ -1,10 +1,11 @@
 use super::bar_rule::Condition;
 use super::catalog::DEFAULT_ENTRY_AMOUNT;
+use super::indicators::streaming::RollingMax;
+use super::indicators::{Indicator, IndicatorSpec};
 use super::{BarRule, Regime, SELL_ALL, Signal, Strategy};
-#[cfg(test)]
-use super::{rolling_vol, sma};
-use crate::data::Bar;
-use std::collections::VecDeque;
+use crate::data::{Bar, Timeframe};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PortfolioView {
@@ -18,8 +19,10 @@ pub struct BarContext<'a> {
     pub portfolio: PortfolioView,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PositionPolicy {
+    #[default]
     Accumulate,
     Single,
 }
@@ -28,21 +31,27 @@ pub trait StrategyRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal;
 
     fn set_schedule_offset(&mut self, _offset: usize) {}
+
+    fn set_explain(&mut self, _enabled: bool) {}
+
+    fn explain(&self) -> Vec<(String, Option<f64>)> {
+        Vec::new()
+    }
 }
 
 struct DcaRuntime {
-    interval_hours: usize,
+    interval_bars: usize,
     amount: f64,
     schedule_offset: usize,
 }
 
 impl StrategyRuntime for DcaRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
-        if self.interval_hours != 0
+        if self.interval_bars != 0
             && context
                 .index
                 .saturating_sub(self.schedule_offset)
-                .is_multiple_of(self.interval_hours)
+                .is_multiple_of(self.interval_bars)
         {
             Signal::Buy {
                 amount: self.amount,
@@ -58,25 +67,17 @@ impl StrategyRuntime for DcaRuntime {
 }
 
 struct DipDcaRuntime {
-    lookback_hours: usize,
+    peak: RollingMax,
     drop_fraction: f64,
-    peaks: VecDeque<(usize, f64)>,
 }
 
 impl StrategyRuntime for DipDcaRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
         let close = context.bars[context.index].close;
-        let start = (context.index + 1).saturating_sub(self.lookback_hours);
-        while self.peaks.front().is_some_and(|(index, _)| *index < start) {
-            self.peaks.pop_front();
-        }
-        while self.peaks.back().is_some_and(|(_, peak)| *peak <= close) {
-            self.peaks.pop_back();
-        }
-        self.peaks.push_back((context.index, close));
-        if context.index + 1 >= self.lookback_hours
-            && close <= self.peaks[0].1 * (1.0 - self.drop_fraction)
-        {
+        let Some(peak) = self.peak.update(close) else {
+            return Signal::Hold;
+        };
+        if close <= peak * (1.0 - self.drop_fraction) {
             Signal::BuyReserve
         } else {
             Signal::Hold
@@ -84,41 +85,8 @@ impl StrategyRuntime for DipDcaRuntime {
     }
 }
 
-struct SmaRuntime {
-    window: usize,
-    sum: f64,
-    values: Vec<f64>,
-}
-
-impl SmaRuntime {
-    fn new(window: usize) -> Self {
-        Self {
-            window,
-            sum: 0.0,
-            values: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, value: f64) -> f64 {
-        let index = self.values.len();
-        self.sum += value;
-        self.values.push(value);
-        if self.window == 0 {
-            return f64::NAN;
-        }
-        if index >= self.window {
-            self.sum -= self.values[index - self.window];
-        }
-        if index >= self.window - 1 {
-            self.sum / self.window as f64
-        } else {
-            f64::NAN
-        }
-    }
-}
-
 struct MomentumRuntime {
-    sma: SmaRuntime,
+    sma: Box<dyn Indicator>,
     buy_threshold: f64,
     sell_threshold: f64,
 }
@@ -126,7 +94,9 @@ struct MomentumRuntime {
 impl StrategyRuntime for MomentumRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
         let price = context.bars[context.index].close;
-        let average = self.sma.push(price);
+        let Some(average) = self.sma.update(price) else {
+            return Signal::Hold;
+        };
         if price > average * (1.0 + self.buy_threshold) {
             Signal::Buy {
                 amount: DEFAULT_ENTRY_AMOUNT,
@@ -140,8 +110,8 @@ impl StrategyRuntime for MomentumRuntime {
 }
 
 struct RegimeRuntime {
-    fast_sma: SmaRuntime,
-    slow_sma: SmaRuntime,
+    fast_sma: Box<dyn Indicator>,
+    slow_sma: Box<dyn Indicator>,
     buy_regime: Regime,
     sell_regime: Regime,
 }
@@ -149,19 +119,20 @@ struct RegimeRuntime {
 impl StrategyRuntime for RegimeRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
         let close = context.bars[context.index].close;
-        let fast = self.fast_sma.push(close);
-        let slow = self.slow_sma.push(close);
-        let regime = if fast.is_nan() || slow.is_nan() {
-            Regime::Sideways
-        } else {
-            let diff = (fast - slow) / slow;
-            if diff > 0.02 {
-                Regime::Bull
-            } else if diff < -0.02 {
-                Regime::Bear
-            } else {
-                Regime::Sideways
+        let fast = self.fast_sma.update(close);
+        let slow = self.slow_sma.update(close);
+        let regime = match (fast, slow) {
+            (Some(fast), Some(slow)) => {
+                let diff = (fast - slow) / slow;
+                if diff > 0.02 {
+                    Regime::Bull
+                } else if diff < -0.02 {
+                    Regime::Bear
+                } else {
+                    Regime::Sideways
+                }
             }
+            _ => Regime::Sideways,
         };
         if regime == self.buy_regime {
             Signal::Buy {
@@ -176,9 +147,7 @@ impl StrategyRuntime for RegimeRuntime {
 }
 
 struct VolatilityRuntime {
-    window: usize,
-    closes: Vec<f64>,
-    returns: Vec<f64>,
+    volatility: Box<dyn Indicator>,
     base_amount: f64,
     multiplier_max: f64,
     scale: f64,
@@ -187,22 +156,9 @@ struct VolatilityRuntime {
 impl StrategyRuntime for VolatilityRuntime {
     fn on_bar(&mut self, context: &BarContext<'_>) -> Signal {
         let close = context.bars[context.index].close;
-        if let Some(previous) = self.closes.last() {
-            self.returns.push((close - previous) / previous);
-        }
-        self.closes.push(close);
-        let index = self.closes.len() - 1;
-        if self.window == 0 || index < self.window {
+        let Some(volatility) = self.volatility.update(close) else {
             return Signal::Hold;
-        }
-        let chunk = &self.returns[index - self.window..index];
-        let mean = chunk.iter().sum::<f64>() / self.window as f64;
-        let variance = chunk
-            .iter()
-            .map(|value| (value - mean).powi(2))
-            .sum::<f64>()
-            / self.window as f64;
-        let volatility = variance.sqrt();
+        };
         let multiplier = (volatility * self.scale).min(self.multiplier_max);
         Signal::Buy {
             amount: self.base_amount * (1.0 + multiplier),
@@ -256,31 +212,66 @@ impl StrategyRuntime for BuyOnceRuntime {
     }
 }
 
-pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
+fn hour_based_setting(strategy: &Strategy) -> Option<(&'static str, usize, usize)> {
     match strategy {
-        Strategy::DCA {
-            interval_hours,
-            amount,
-        } => Box::new(DcaRuntime {
-            interval_hours: *interval_hours as usize,
+        Strategy::DCA { interval_hours, .. } => Some(("DCA interval", *interval_hours as usize, 1)),
+        Strategy::DipDCA { lookback_hours, .. } => Some(("DipDCA lookback", *lookback_hours, 2)),
+        _ => None,
+    }
+}
+
+pub(super) fn hour_based_bars(strategy: &Strategy, timeframe: Timeframe) -> Result<usize> {
+    let Some((setting, hours, minimum)) = hour_based_setting(strategy) else {
+        return Ok(0);
+    };
+    let seconds = (hours as u128) * 3_600;
+    let bar_seconds = timeframe.seconds() as u128;
+    ensure!(
+        seconds.is_multiple_of(bar_seconds) && seconds >= bar_seconds,
+        "{setting} of {hours} h is not a whole number of {timeframe} bars"
+    );
+    let bars = usize::try_from(seconds / bar_seconds).with_context(|| {
+        format!("{setting} of {hours} h exceeds the supported number of {timeframe} bars")
+    })?;
+    ensure!(
+        bars >= minimum,
+        "{setting} of {hours} h must span at least {minimum} {timeframe} bars"
+    );
+    Ok(bars)
+}
+
+pub(super) fn for_strategy(
+    strategy: &Strategy,
+    timeframe: Timeframe,
+) -> Result<Box<dyn StrategyRuntime>> {
+    Ok(build_runtime(
+        strategy,
+        hour_based_bars(strategy, timeframe)?,
+    ))
+}
+
+pub(super) fn for_hourly_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
+    let hours = hour_based_setting(strategy).map_or(0, |(_, hours, _)| hours);
+    build_runtime(strategy, hours)
+}
+
+fn build_runtime(strategy: &Strategy, hour_based_bars: usize) -> Box<dyn StrategyRuntime> {
+    match strategy {
+        Strategy::DCA { amount, .. } => Box::new(DcaRuntime {
+            interval_bars: hour_based_bars,
             amount: *amount,
             schedule_offset: 0,
         }),
-        Strategy::DipDCA {
-            lookback_hours,
-            drop_fraction,
-            ..
-        } => Box::new(DipDcaRuntime {
-            lookback_hours: *lookback_hours,
+        Strategy::DipDCA { drop_fraction, .. } => Box::new(DipDcaRuntime {
+            peak: RollingMax::new(hour_based_bars),
             drop_fraction: *drop_fraction,
-            peaks: VecDeque::new(),
         }),
         Strategy::MomentumSMA {
             lookback,
             buy_threshold,
             sell_threshold,
         } => Box::new(MomentumRuntime {
-            sma: SmaRuntime::new(*lookback as usize),
+            sma: IndicatorSpec::Sma { period: *lookback }.build(),
             buy_threshold: *buy_threshold,
             sell_threshold: *sell_threshold,
         }),
@@ -290,9 +281,10 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
             vol_multiplier_max,
             vol_scale,
         } => Box::new(VolatilityRuntime {
-            window: *vol_lookback as usize,
-            closes: Vec::new(),
-            returns: Vec::new(),
+            volatility: IndicatorSpec::RollingVol {
+                period: *vol_lookback,
+            }
+            .build(),
             base_amount: *base_amount,
             multiplier_max: *vol_multiplier_max,
             scale: *vol_scale,
@@ -303,8 +295,8 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
             buy_regime,
             sell_regime,
         } => Box::new(RegimeRuntime {
-            fast_sma: SmaRuntime::new(*fast_sma as usize),
-            slow_sma: SmaRuntime::new(*slow_sma as usize),
+            fast_sma: IndicatorSpec::Sma { period: *fast_sma }.build(),
+            slow_sma: IndicatorSpec::Sma { period: *slow_sma }.build(),
             buy_regime: *buy_regime,
             sell_regime: *sell_regime,
         }),
@@ -314,6 +306,7 @@ pub(crate) fn for_strategy(strategy: &Strategy) -> Box<dyn StrategyRuntime> {
             condition: *buy_when,
             amount: *amount,
         }),
+        Strategy::Rule(document) => Box::new(super::dsl::DslRuntime::new(document)),
         Strategy::Custom { .. } => Box::new(HoldRuntime),
     }
 }
@@ -330,6 +323,7 @@ pub(crate) fn buy_and_hold_runtime(amount: f64) -> Box<dyn StrategyRuntime> {
 mod tests {
     use super::*;
     use crate::data::PriceSeries;
+    use crate::strategy::indicators::{rolling_vol, sma};
     use chrono::{TimeZone, Utc};
 
     fn bars(closes: &[f64]) -> Vec<Bar> {
@@ -363,9 +357,12 @@ mod tests {
         let closes = [100.0, 100.1, 99.7, 101.3, 98.2, 102.0, 101.9, 97.4];
         for window in [0, 1, 2, 4, 9] {
             let expected = sma(&closes, window);
-            let mut state = SmaRuntime::new(window);
+            let mut state = IndicatorSpec::Sma {
+                period: window as u32,
+            }
+            .build();
             for (index, value) in closes.iter().enumerate() {
-                let actual = state.push(*value);
+                let actual = state.update(*value).unwrap_or(f64::NAN);
                 if expected[index].is_nan() {
                     assert!(actual.is_nan());
                 } else {
@@ -375,9 +372,10 @@ mod tests {
 
             let expected = rolling_vol(&closes, window);
             let mut state = VolatilityRuntime {
-                window,
-                closes: Vec::new(),
-                returns: Vec::new(),
+                volatility: IndicatorSpec::RollingVol {
+                    period: window as u32,
+                }
+                .build(),
                 base_amount: 1.0,
                 multiplier_max: 1.0,
                 scale: 10.0,
@@ -399,6 +397,12 @@ mod tests {
 
     #[test]
     fn runtimes_only_decide_from_closed_bar_prefixes() {
+        let rule = BarRule {
+            name: "PrefixRule".into(),
+            revision: 1,
+            buy_when: Condition::CloseAboveOpen,
+            amount: 10.0,
+        };
         let strategies = [
             Strategy::DCA {
                 interval_hours: 3,
@@ -426,12 +430,8 @@ mod tests {
                 buy_regime: Regime::Bull,
                 sell_regime: Regime::Bear,
             },
-            Strategy::BarRuleV1(BarRule {
-                name: "PrefixRule".into(),
-                revision: 1,
-                buy_when: Condition::CloseAboveOpen,
-                amount: 10.0,
-            }),
+            Strategy::Rule((&rule).into()),
+            Strategy::BarRuleV1(rule),
         ];
         let original = bars(&[100.0, 101.0, 99.0, 102.0, 98.0, 103.0]);
         for strategy in &strategies {

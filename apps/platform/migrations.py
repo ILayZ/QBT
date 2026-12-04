@@ -112,6 +112,16 @@ ACTIVE_RUN_QUOTA = """
         WHERE state IN ('queued', 'running');
 """
 
+DATASET_SOURCE = "ALTER TABLE qbt_datasets ADD COLUMN IF NOT EXISTS source jsonb;"
+
+RUN_STATE_AND_CLAIM_INDEX = """
+    ALTER TABLE qbt_runs ADD CONSTRAINT qbt_runs_state_check
+        CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) NOT VALID;
+    ALTER TABLE qbt_runs VALIDATE CONSTRAINT qbt_runs_state_check;
+    CREATE INDEX IF NOT EXISTS qbt_runs_claim ON qbt_runs (build, created_at, id)
+        WHERE state IN ('queued', 'running');
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
@@ -119,6 +129,8 @@ MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (4, "object_storage", storage.initialize_storage),
     (5, "workers", WORKERS),
     (6, "active_run_quota", ACTIVE_RUN_QUOTA),
+    (7, "dataset_source", DATASET_SOURCE),
+    (8, "run_state_and_claim_index", RUN_STATE_AND_CLAIM_INDEX),
 )
 
 

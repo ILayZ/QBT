@@ -1,0 +1,78 @@
+"""Platform test hooks and lifecycle of the live API/worker stack."""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+import pytest
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        # test_compose.py also runs on the bare CI host, where pytest is not installed.
+        if item.path.name == "test_compose.py":
+            item.add_marker(pytest.mark.compose)
+
+
+def pytest_sessionfinish(session):
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if os.environ.get("QBT_TEST_FORBID_SKIPS") == "1" and reporter and reporter.stats.get("skipped"):
+        reporter.write_line("QBT_TEST_FORBID_SKIPS=1: skipped tests fail this run", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def wait_until_ready(processes=(), api_log=None):
+    for _ in range(100):
+        if any(process.poll() is not None for process in processes):
+            return False
+        try:
+            with urlopen("http://127.0.0.1:8765/healthz", timeout=1) as response:
+                if response.status == 200 and (
+                    api_log is None or "Uvicorn running on" in api_log.read_text(errors="replace")
+                ):
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+@pytest.fixture(scope="session")
+def platform_services(tmp_path_factory):
+    if os.environ.get("QBT_TEST_REUSE_SERVICES") == "1":
+        if not wait_until_ready():
+            pytest.fail("The external QBT API did not become ready on 127.0.0.1:8765")
+        yield
+        return
+
+    root = Path(__file__).resolve().parents[2]
+    directory = tmp_path_factory.mktemp("platform")
+    logs = {"api": directory / "api.log", "worker": directory / "worker.log"}
+    commands = {
+        "api": [sys.executable, "-m", "uvicorn", "api:app", "--app-dir", "apps/platform",
+                "--host", "127.0.0.1", "--port", "8765"],
+        "worker": [sys.executable, "apps/platform/worker.py"],
+    }
+    processes = []
+    try:
+        for name, command in commands.items():
+            with logs[name].open("wb") as stream:
+                processes.append(subprocess.Popen(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT))
+
+        if not wait_until_ready(processes, logs["api"]):
+            log_text = "\n".join(f"{name}:\n{path.read_text(errors='replace')}" for name, path in logs.items())
+            pytest.fail(f"Platform did not become ready:\n{log_text}")
+        yield
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()

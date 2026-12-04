@@ -14,6 +14,8 @@ The worker executes one simulation at a time with two CPUs, 1 GiB of memory, and
 
 Open http://127.0.0.1:8765 in a browser to upload CSV or Parquet data or select a saved dataset, choose a strategy or compare all five, and download results. Open a previous result from Run history or bookmark its URL. History includes runs submitted directly through the API. Use `GET /v1/runs?limit=20` to list recent runs and pass the returned `next` ID as `before` for the following page. The form loads the running build’s strategy catalog from `GET /v1/run-options` and shows the fields for the selected strategy. Comparison shows all available strategy fields. The endpoint includes the existing JSON Schema and a `strategy_catalog` entry identical to `qbt strategies --json`. Strategy IDs and aliases are case-insensitive. Fixed algorithm settings are listed in `fixed_parameters`.
 
+The run-options `strategy_catalog` includes `rule_document`, which describes the `qbt.rule/1` schema, operators, indicators, and limits. Submit a document in run options as `{"strategy":"UserRule","rule":{...}}`; documents are limited to 64 KiB and validated by the engine. `POST /v1/rules/validate?project=<id>` accepts a rule document and returns `valid`, field-level `errors`, and `warm_up` without creating a run. Invalid rule logic, including a missing or unsupported `schema`, returns HTTP 200 with `valid: false` from this endpoint; payloads over 64 KiB return HTTP 413. Run submissions return HTTP 422 with validation locations under `options.rule`. Legacy bar-rule JSON remains supported.
+
 In a second shell, upload the sample and submit a comparison. These examples use jq.
 
 ```bash
@@ -27,15 +29,17 @@ curl -fsS "$base/v1/runs/$run/artifacts/orders.csv" -o orders.csv
 curl -fsS "$base/v1/runs/$run/artifacts/manifest.json" -o manifest.json
 ```
 
-Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `POST /v1/datasets` with `Content-Type: text/csv` or `application/vnd.apache.parquet`. QBT validates the bars before saving them. Invalid data returns HTTP 422 with a diagnostic. Failed simulations expose their errors through the run status endpoint.
+Interactive endpoint documentation is at `/docs`. Send raw data up to 8 MiB to `POST /v1/datasets` with `Content-Type: text/csv` or `application/vnd.apache.parquet`. QBT detects and validates consecutive bars for one symbol at intervals of 1m, 5m, 15m, 30m, 1h, 4h or 1d. A single bar defaults to 1h. Invalid data returns HTTP 422 with a diagnostic. Failed simulations expose their errors through the run status endpoint.
 
 The catalog uses the SHA-256 of the uploaded bytes as the dataset ID. Uploading the same bytes to the same project returns the existing ID. Changing the bytes creates a new entry. Optional `symbol` and `quote_currency` query parameters can fill missing metadata. Changing a recorded value for the same ID within a project returns HTTP 409. Values must start with an ASCII letter or digit and may include periods, underscores, colons, slashes and hyphens, up to 64 characters.
 
-Use `GET /v1/datasets` to list saved datasets and `GET /v1/datasets/{id}` for one entry. The response includes format, symbol, quote currency, validation schema version, timeframe, row count and inclusive UTC start and end. Datasets saved before validation have null validation fields and their IDs remain usable. Reuploading their original bytes records validation metadata if the bars pass.
+Use `GET /v1/datasets` to list saved datasets and `GET /v1/datasets/{id}` for one entry. The response includes format, symbol, quote currency, validation schema version, timeframe, row count, inclusive UTC start and end, and `source`. An ordinary upload has `source: null` until an operator imports the same bytes from Binance. Datasets saved before validation have null validation fields and their IDs remain usable. Reuploading their original bytes records validation metadata if the bars pass.
 
 To retry a submission safely, send an optional `Idempotency-Key` header with `POST /v1/runs`. Use one case-sensitive key of 1 to 128 visible ASCII characters without commas, such as a UUID. The key applies within the selected project. A retry with the same dataset ID and validated options, including defaults, returns HTTP 202 with the original run ID and its current state, even after completion. Reusing a key with a different dataset or options returns HTTP 409. Each request without the header creates a new run. Keys are retained with their runs.
 
 For validated datasets, submission resolves the CLI manifest before returning 202. Run details expose `resolved_spec` with its schema version, binary SHA-256, dataset metadata at submission, and engine manifest. The worker replays that manifest against the saved bytes. Repeating the original validated request with the same key returns its existing run even if defaults changed, provided the request still passes validation.
+
+Send the same request body and credentials to `POST /v1/runs/validate` to resolve the specification without creating a run or consuming a quota slot. It returns HTTP 200 with `valid: true` and `resolved_spec` in the same format as run details. Valid submissions against legacy datasets can return a null snapshot. The [local MCP server](../mcp/README.md) exposes validation, submission, polling, cancellation, and artifact reads to MCP clients.
 
 Use **Repeat exactly** or `POST /v1/runs/{id}/repeat` to enqueue a new run with the original snapshot. A different active build or missing snapshot returns 409. **Edit a copy** loads the saved options into the current form for a new submission. You can also submit a copy with a top-level `origin_run_id` from the same project. The origin is part of the idempotent request. Run details and history expose `origin_run_id` and `origin_kind` for new copies and repeats. Historical jobs and submissions against unvalidated legacy datasets use the original execution path and expose a null snapshot. Reupload the dataset to validate it before creating a new reproducible run.
 
@@ -43,12 +47,33 @@ The default deployment stores inputs, job state and artifacts together in Postgr
 
 Choose **Walk-forward** under Evaluation, or submit one strategy and a top-level `"windows": {"train_months": 1, "test_months": 2, "step_months": 1}` with the usual dataset and options. The API requires a validated dataset covering at least one complete window. The worker replays the saved manifest and publishes the HTML report, window metrics in `summary.json`, and replay manifest. The results table shows inclusive UTC test boundaries. Each row starts with fresh capital, budget and indicators. The aggregate return is the arithmetic mean of those independent returns. Use exact repeat, editable copy, cancellation and history as for other runs.
 
+### Parameter search
+
+Choose **Parameter search** under Evaluation and select one built-in strategy on a validated dataset. A search saves ranked trials in `search.json` and an HTML heatmap. History, editable copy, exact repeat, cancellation and project quotas work as with other runs. Exact repeat uses the same saved spec and binary.
+
+```bash
+curl -fsS http://127.0.0.1:8765/v1/runs \
+  -H 'Content-Type: application/json' -H 'X-QBT-Request: 1' \
+  --data '{
+    "dataset": "YOUR_VALIDATED_DATASET_SHA256",
+    "options": {"strategy": "MomentumSMA", "capital": 1800},
+    "search": {
+      "space": [{"id": "lookback", "values": [10, 20]}, {"id": "buy_threshold", "values": [0.01, 0.02]}],
+      "method": {"grid": {}},
+      "objective": {"metric": "sharpe_ratio", "direction": "maximize"}
+    }
+  }'
+```
+
+For seeded sampling replace the method with `{"random":{"seed":7,"samples":4}}`. To pin a tunable parameter outside the searched dimensions, use `options.params`. The operator can set `QBT_MAX_SEARCH_TRIALS` (default 200): the candidate count, requested maximum, and sample count may not exceed this limit. Searches do not combine with walk-forward.
+
+
 The workspace polls run status once a second while the selected run is queued or running. `GET /v1/runs/{id}` includes:
 
 | Field | Meaning |
 | --- | --- |
 | `progress.stage` | `queued`, `loading`, `running`, `simulating`, `rendering`, `publishing`, `retrying`, `published`, `failed`, or `cancelled` |
-| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count hourly bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows. The three fields are null during stages without measured progress. |
+| `progress.unit`, `completed`, `total` | Measured simulation counts. Single runs count bars, comparisons count portfolios including benchmarks, and walk-forward runs count test windows, and searches count completed trials. The three fields are null during stages without measured progress. |
 | `attempt` | Zero until first claim. Increases when a worker takes over an expired attempt. |
 | `queue_seconds` | Time from submission to first claim, or elapsed wait while queued. Cancelling a queued run freezes its wait. |
 | `execution_seconds` | Elapsed time for the current or final attempt, starting at claim and ending at publication, failure, cancellation or lease expiry. |
@@ -63,6 +88,7 @@ The worker accepts these environment variables, in seconds.
 | `QBT_WORKER_LEASE_SECONDS` | 30 | Time a claim remains valid after its last renewal |
 | `QBT_WORKER_HEARTBEAT_SECONDS` | 1 | Interval for renewing the lease and detecting cancellation |
 | `QBT_WORKER_TIMEOUT_SECONDS` | 300 | Hard execution limit for the CLI |
+| `QBT_WORKER_IDLE_MAX_SECONDS` | 2 | Longest sleep between polls while idle; polling starts at 0.5 and doubles. Must be at least 0.5 |
 
 Use a heartbeat shorter than the lease. Increase the timeout for simulations that need more than five minutes. For Compose, set these variables in the shell or the project's `.env` file before starting the stack.
 
@@ -84,6 +110,7 @@ services:
 | `QBT_MAX_DATASETS_PER_PROJECT` | 100 | Maximum number of distinct stored datasets per project. A new upload over this limit returns HTTP 409. |
 | `QBT_MAX_DATASET_BYTES_PER_PROJECT` | 1073741824 | Maximum total stored dataset bytes per project (1 GiB). A new upload over this limit returns HTTP 413. |
 | `QBT_MAX_ACTIVE_RUNS_PER_PROJECT` | 10 | Maximum queued and running runs per project. New submissions and repeats over this limit return HTTP 429. |
+| `QBT_API_CLI_CONCURRENCY` | 2 | Maximum concurrent `qbt` processes in the API for validation and submission. A request waiting 5 seconds for a slot returns HTTP 503 with `Retry-After: 5`. Must be a positive integer. |
 
 Reuploading an existing dataset and retrying an existing run with its `Idempotency-Key` remain successful at the limit. Quota checks and writes are serialized per project in PostgreSQL, so concurrent requests cannot exceed a configured limit.
 
@@ -91,9 +118,9 @@ Use **Cancel run** in the workspace or `POST /v1/runs/{id}/cancel` to cancel a q
 
 ## Project access
 
-Local mode requires no credentials and keeps the existing URLs. The schema upgrade assigns existing datasets and runs to the reserved **Local** project in one transaction, keeping their IDs, links, idempotency keys, options, saved manifests, windows and artifact bytes. The CLI build requirement for an exact repeat still applies.
+Local mode requires no credentials and keeps the existing URLs. Requests that write data must include `X-QBT-Request: 1` in both modes. Local mode also rejects requests whose `Host` is not listed in `QBT_ALLOWED_HOSTS` (default `127.0.0.1,localhost,[::1]`) with HTTP 400; add your hostname there when you reach the API through another name. The schema upgrade assigns existing datasets and runs to the reserved **Local** project in one transaction, keeping their IDs, links, idempotency keys, options, saved manifests, windows and artifact bytes. The CLI build requirement for an exact repeat still applies.
 
-Shared mode uses HTTP Basic authentication with an account UUID as the username and an operator-issued token as the password. `GET /v1/projects` returns the account's project IDs and roles. Add `?project=<id>` to dataset, run and membership requests. Run details return artifact URLs with the project already selected. Include `X-QBT-Request: 1` on shared requests that write data. The workspace handles project selection and this write header automatically. Authentication is required by the shared workspace and private APIs. `/healthz`, `/v1/run-options` and the API schema expose service and catalog information publicly.
+Shared mode uses HTTP Basic authentication with an account UUID as the username and an operator-issued token as the password. `GET /v1/projects` returns the account's project IDs and roles. Add `?project=<id>` to dataset, run and membership requests. Run details return artifact URLs with the project already selected. Include `X-QBT-Request: 1` on requests that write data. The workspace handles project selection and this write header automatically. Authentication is required by the shared workspace and private APIs. `/healthz`, `/v1/run-options` and the API schema expose service and catalog information publicly.
 
 | Resource and action within the selected project | Owner | Member | Account outside project |
 | --- | --- | --- | --- |
@@ -132,6 +159,22 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
 
 `apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. For rollback before shared writes, restore the pre-upgrade backup into a fresh database and start the previous image against it, following the restore procedure below.
 
+## Import Binance spot candles
+
+Operators can import hourly Binance spot candles into an existing project. Run the command with the platform Python dependencies, `DATABASE_URL`, and `QBT_BINARY` set as for the API. `QBT_BINARY` defaults to `target/release/qbt`. Use the deployment's shared access, quota, and object storage settings. The command needs HTTPS access to `api.binance.com`.
+
+```bash
+python apps/platform/manage_market_data.py import \
+  --project 00000000-0000-0000-0000-000000000001 \
+  --symbol BTCUSDT --interval 1h \
+  --start 2024-01-01T00:00:00Z --end 2024-02-01T00:00:00Z \
+  --dataset-symbol BTC --quote-currency USDT
+```
+
+For Compose, run the same command with `docker compose exec -T api` before `python`. The example project ID selects the reserved Local project. The requested range includes `--start` and excludes `--end`. The command prints dataset JSON after validation and storage. Its `source` records the Binance symbol and interval, adapter and version, requested range, first and last candle times, row count, and CSV SHA-256. Identical CSV bytes in the same project reuse the dataset ID and preserve any recorded source. Failed imports leave the dataset catalog unchanged. Runs use the saved CSV bytes and can replay offline.
+
+The test fixtures split five recorded hourly candles into overlapping pages. The conflict fixture changes the 02:00 close. [Recorded BTCUSDT candles](https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&startTime=1704067200000&endTime=1704081600000&limit=5)
+
 ## Private object storage
 
 Set `QBT_OBJECT_BUCKET` on the API and worker to put new dataset and artifact bytes in a private S3-compatible bucket. Leave it unset for an installation that stores all bytes in PostgreSQL. For AWS S3, configure the bucket's region and credentials through the standard AWS SDK environment or credential chain. For another S3-compatible provider, set `QBT_OBJECT_ENDPOINT` to its trusted HTTP or HTTPS endpoint. Both processes must use the same bucket and endpoint. With Compose, use an override to set these variables and attach the worker to a network that can reach an external bucket. The default worker network is internal.
@@ -148,13 +191,23 @@ Existing rows stay readable after enabling the bucket. Run the migration in batc
 docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
 ```
 
-Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and checks live references again while holding the same per-key database lock used for publication. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
+Run collection periodically as a maintenance command. The default 24-hour grace period gives abandoned objects time to settle after interrupted requests. Collection skips active uploads and rechecks live references under the per-key database lock. For dataset uploads, that lock stays on the same connection across staging and publication; the project quota lock is acquired only after object storage I/O finishes. Closing the connection releases the key lock on success or failure. Use an identity with `ListBucket` and `DeleteObject` for the namespace, and retain the database namespace when restoring a backup.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
 ```
 
 Pair PostgreSQL backups with bucket backups or retained object versions. Retain the referenced object generations for at least as long as the database restore window. Exclude current object generations from age-based expiration. When restoring to a separate deployment, use a separate bucket copy. Pause collection during recovery and verify the restored database's referenced objects against their recorded sizes and hashes before resuming it.
+
+## Retention
+
+Back up the database before deleting run history: retention is permanent. Use `manage_retention.py` to preview or delete finished runs older than the selected number of days, optionally scoped to a project. After deletion, run `manage_objects.py collect` to remove unreferenced bucket objects. Scheduling with cron or systemd is up to the operator.
+
+```bash
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --dry-run
+docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --project PROJECT_UUID
+docker compose exec -T worker python apps/platform/manage_objects.py collect --grace-hours 24
+```
 
 ## Stop, back up, and restore
 
@@ -197,7 +250,18 @@ docker compose exec -T postgres psql -U qbt -d qbt \
   -c "SELECT state, count(*) FROM qbt_runs WHERE state IN ('queued', 'running') GROUP BY state;"
 ```
 
-Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
+Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
+
+## Dependencies
+
+The image installs `requirements.lock`, which pins every package with hashes. Edit `requirements.txt`, then regenerate the lock on Linux with Python 3.12 so platform markers match the image:
+
+```bash
+docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
+  sh -c "pip install pip-tools && pip-compile --generate-hashes --strip-extras --output-file requirements.lock requirements.txt"
+```
+
+Base images are pinned by digest in `Dockerfile` and `compose.yaml`. Dependabot proposes weekly updates against `develop`.
 
 ## Machine-readable results
 
@@ -209,3 +273,82 @@ Portfolio and walk-forward summaries include `sharpe_ratio`, `sortino_ratio`,
 `calmar_ratio`, `win_rate`, and `profit_factor`. Win rate is a fraction. Undefined
 ratios are `null`. The profit factor is `"infinite"` when there are realized gains
 and zero realized losses. See the [performance ratio definitions](../../README.md#performance-ratios).
+
+## Observability
+
+Use these endpoints on the default loopback listener:
+
+```bash
+curl -fsS http://127.0.0.1:8765/healthz
+curl -fsS http://127.0.0.1:8765/readyz
+curl -fsS http://127.0.0.1:8765/metrics
+```
+
+- `/healthz` checks the database connection. The Compose API healthcheck uses `/readyz`, which also verifies the CLI SHA-256 and exact migration set. It returns HTTP 503 on a missing or newer migration: mixed schema/application versions are intentionally not treated as ready. It rehashes the CLI only when the file metadata changes, comparing the result to the build loaded at startup.
+- `/metrics` is an unauthenticated, instance-wide scrape in local mode only: it is not project scoped and is unavailable in shared mode. Keep it on loopback (`127.0.0.1`, the Compose default). Do not expose it through a public reverse proxy or bind a local-mode API directly to a public interface. The worker does not listen for HTTP.
+- `qbt_runs{state}` and `qbt_run_failures{error_class}` are current counts of stored runs; retention can decrease them. `qbt_queue_oldest_seconds` is zero when no run is queued. `qbt_run_duration_seconds{state}` is the mean elapsed time from first start to finish, including any retry delays, for stored runs with both timestamps. `qbt_http_requests_total{method,route,status}` counts responses using route templates, and `qbt_http_request_seconds` measures time to response headers. HTTP measurements reset on API restart.
+
+The API echoes a single `X-Request-ID` of 1–128 visible ASCII characters, or generates an ID if it is absent or invalid. API request logs include that ID, the method, route template, status and elapsed time. The API and worker both log the run and project IDs where available, so use the run ID to trace a request into the worker. Use opaque request IDs, not credentials. An unexpected API error before response headers also logs its exception type and request ID, without raw exception text. The worker logs claims, publication, terminal failures with their class, and lost leases. Its `storage_retry` event uses separate `storage_operation`, `storage_failure` and `exception_type` fields, without logging backend messages, credentials, or URLs. Logs stay plain text by default. Launch both services with `QBT_LOG_FORMAT=json` for JSON lines for the `qbt.api` and `qbt.worker` loggers, for example `QBT_LOG_FORMAT=json docker compose up -d`. Uvicorn and third-party libraries keep their own logging configuration. When running Uvicorn directly, use `--no-access-log` to avoid its separate log of raw URLs.
+
+## Platform tests
+
+The runtime and development lock files target Linux with Python 3.12 (the
+container and CI environment). On other hosts, use a Linux container for the
+locked installation. From the repository root, install the platform and test
+dependencies:
+
+```bash
+python -m pip install --require-hashes -r apps/platform/requirements.lock
+python -m pip install --require-hashes -r apps/platform/requirements-dev.lock
+ruff check apps sdk scripts
+```
+
+When changing `requirements-dev.in`, regenerate its lock with the runtime lock
+as a constraint so the test and runtime environments agree on shared packages:
+
+```bash
+docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
+  sh -c 'pip install pip-tools && pip-compile --generate-hashes --no-emit-index-url --strip-extras \
+    -c requirements.lock --output-file=requirements-dev.lock requirements-dev.in'
+```
+
+Use a disposable PostgreSQL instance and a built release CLI (or set `QBT_BINARY`
+to its path). Generate the comparison fixtures before running the live suite:
+
+```bash
+bash scripts/e2e_verify.sh
+DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt python -m pytest apps/platform -m 'not compose and not s3'
+```
+
+Select dependencies with the `db`, `browser`, `s3` and `compose` markers. Test
+modules declare them with `pytestmark` or a decorator; only `test_compose.py` is
+marked in `conftest.py` because it also runs on hosts without pytest. For
+example, `-m 'not db and not browser and not s3 and not compose'` selects cases
+that need no external test service. Browser tests use Chromium. The S3 and
+Compose scenarios need independently running services; CI configures those
+separately. Pytest starts a local API and worker for live tests unless
+`QBT_TEST_REUSE_SERVICES=1` is set. With `QBT_TEST_FORBID_SKIPS=1`, any skipped
+test fails the run. Behind an HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` so
+the readiness checks reach the local API. The test scripts can still run directly.
+
+### Optional AI rule drafts
+
+Configure `QBT_LLM_URL` (the provider's OpenAI-compatible API base, such as a
+`/v1` URL), `QBT_LLM_MODEL`, and, if required, `QBT_LLM_API_KEY` on the API
+service. Keep the key server-side. A provider with an API key must use HTTPS
+unless it is local (loopback HTTP); remote HTTP with a key disables drafting. The API
+POSTs to `<base>/chat/completions` without following redirects. Leaving either
+URL or model unset disables drafting.
+
+The **Draft with AI** action sends the typed request, the public rule catalog
+and an example to that provider, not the current rule, project ID, dataset,
+run history or account credentials. Do not put secrets in your request.
+The response is bounded, parsed as JSON and checked by QBT's rule validator.
+A draft does not start a run. Review or edit it and use the normal backtest
+form to submit; exact repeats use the saved rules without contacting the
+provider. The API allows ten requests per project per minute per API process,
+and applies one 30-second deadline across the entire provider exchange.
+
+`QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
+selects a local JSON completion fixture rather than contacting a provider;
+a missing fixture disables drafting in that mode.

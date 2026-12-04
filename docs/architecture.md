@@ -12,9 +12,9 @@ QBT is a local-first backtesting platform. The Rust engine implements strategy d
 | `apps/platform` | Web form and history, project membership, dataset catalog, submission, leases, cancellation and artifact publication |
 | PostgreSQL and optional private object storage | Project-scoped catalog and transactional publication state. Dataset and artifact bytes may use private object storage. |
 
-The [platform service guide](../apps/platform/README.md) documents the deployed HTTP contract. A client uploads CSV or Parquet bytes to `POST /v1/datasets`. Validation currently requires consecutive hourly bars for one symbol. Submission to `POST /v1/runs` resolves settings against the dataset and engine build. The same project-scoped idempotency key and validated input return the existing run. Run details expose the effective spec, progress and published artifacts. A worker claims a lease, executes outside the claim transaction, then publishes only while it owns the attempt. Cancellation revokes the attempt. Exact repeat uses the frozen definition and dataset and requires the matching build.
+The [platform service guide](../apps/platform/README.md) documents the deployed HTTP contract. A client uploads CSV or Parquet bytes to `POST /v1/datasets`. QBT detects and validates consecutive bars for one symbol at intervals of 1m, 5m, 15m, 30m, 1h, 4h or 1d. A single bar defaults to 1h. Submission to `POST /v1/runs` resolves settings against the dataset and engine build. The same project-scoped idempotency key and validated input return the existing run. Run details expose the effective spec, progress and published artifacts. A worker claims a lease, executes outside the claim transaction, then publishes only while it owns the attempt. Cancellation revokes the attempt. Exact repeat uses the frozen definition and dataset and requires the matching build.
 
-Single and comparison runs preserve signal-at-close and next-open-fill timing. Compared strategies have independent accounts. Ledgers record fills and skips, fees, budget effects and cash. Existing fixed-parameter window evaluation starts each test with fresh capital and indicator state. Undefined ratios are null in JSON. HTML, summaries, equity, ledgers and replay manifests are outputs of the same simulation. User-defined named bar rules already run through the CLI and platform. Keep the [existing rule example](../examples/close-above-open.json) as a compatibility fixture.
+Single and comparison runs preserve signal-at-close and next-open-fill timing. Compared strategies have independent accounts. Ledgers record fills and skips, fees, budget effects and cash. Existing fixed-parameter window evaluation starts each test with fresh capital; indicators warm up on the preceding train bars. Undefined ratios are null in JSON. HTML, summaries, equity, ledgers and replay manifests are outputs of the same simulation. User-defined named bar rules already run through the CLI and platform. Keep the [existing rule example](../examples/close-above-open.json) as a compatibility fixture.
 
 ## Research architecture decision
 
@@ -33,6 +33,24 @@ The November 29 comparison covered NautilusTrader, QuantConnect/LEAN, VectorBT, 
 ### Reproducing a research experiment
 
 Freeze dataset versions, engine identity, strategy schema and parameters, interval, evaluation mode, execution policy and capital/budgets when accepting a run. A batch adds the objective, parameter domain, seed and trial limit. An optimized window adds the train/test boundaries, selected trial and frozen winning parameters for each fold. Store these identifiers and the artifact checksums alongside the published result. Repeating an experiment reuses this specification. Editing a copy resolves a new one. Read old manifests using their original defaults and reject unsupported versions explicitly.
+
+### Dataset I/O compatibility
+
+QBT uses the Arrow/Parquet 59 writer for dataset output. It preserves the
+legacy float column-order metadata understood by Polars 0.42, so datasets can
+move between the old and new binaries without rewriting existing files. Do
+not move to an Arrow writer that emits newer column-order tags until the
+supported legacy readers handle them, or equivalent compatible output has
+passed both cross-version round-trip tests.
+
+Parquet input is capped at 10 million rows per file (about 19 years of
+one-minute bars). CSV has no equivalent row cap. Both loaders reject
+duplicate required OHLCV column names.
+
+For CSV numeric cells, QBT parses integer tokens before decimal tokens, so
+integer `-0` loads as positive zero while explicit `-0.0` keeps its sign.
+Polars inferred a type for the whole column, so integer `-0` in a mixed
+decimal column can change that dataset's bar digest.
 
 ### Delivery and verification
 

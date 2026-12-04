@@ -1,5 +1,11 @@
 pub mod backtest;
 pub mod data;
+pub mod diagnostics;
 pub mod metrics;
+pub mod paper;
+pub mod portfolio;
+pub mod rng;
 pub mod run;
+pub mod search;
 pub mod strategy;
+pub mod stress;

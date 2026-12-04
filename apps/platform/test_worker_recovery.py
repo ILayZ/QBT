@@ -14,12 +14,15 @@ from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from fastapi import HTTPException, Request
+from psycopg.errors import IntegrityError
 from psycopg.types.json import Jsonb
 
-from api import app, cancel, status
-from shared import ARTIFACTS, LOCAL_PROJECT_ID, connect, initialize
-from worker import MAX_ATTEMPTS, claim, finish, read_progress, renew
+from shared import LOCAL_PROJECT_ID, connect, initialize
+from shared import STANDARD_ARTIFACTS as ARTIFACTS
+from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
+from worker import main as worker_main
 
 LEASE = 2
 HEARTBEAT = 0.1
@@ -79,13 +82,20 @@ def waiting_on_lock(application_name, count):
     return waiting == count
 
 
+@pytest.mark.db
 class WorkerRecoveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # api runs the CLI on import; deferring it keeps collection free of a built binary.
+        from api import app
+
         initialize()
         app.state.shared_access = False
 
     def setUp(self):
+        from api import app, cancel, status
+
+        self.app, self.cancel, self.status = app, cancel, status
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
@@ -97,7 +107,10 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.run_id = uuid4()
         dataset = self.run_id.hex
         with connect() as db:
-            db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)", (LOCAL_PROJECT_ID, dataset, b"x\n1\n"))
+            db.execute(
+                "INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)",
+                (LOCAL_PROJECT_ID, dataset, b"x\n1\n"),
+            )
             db.execute("INSERT INTO qbt_runs (id, project_id, dataset, build, options) VALUES (%s, %s, %s, %s, %s)",
                        (self.run_id, LOCAL_PROJECT_ID, dataset, self.build, Jsonb({})))
         self.addCleanup(self.remove_run, dataset)
@@ -126,8 +139,8 @@ class WorkerRecoveryTest(unittest.TestCase):
         worker.wait(timeout=10)
 
     def run_status(self):
-        request = Request({"type": "http", "app": app})
-        return status(self.run_id, LOCAL_PROJECT_ID, request)
+        request = Request({"type": "http", "app": self.app})
+        return self.status(self.run_id, LOCAL_PROJECT_ID, request)
 
     def run_state(self):
         with connect() as db:
@@ -316,7 +329,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         with patch.dict(os.environ, PGAPPNAME=self.run_id.hex), ThreadPoolExecutor(max_workers=2) as workers:
             with connect() as locker:
                 self.lock_run(locker)
-                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
+                cancel_run = workers.submit(self.cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
@@ -335,7 +348,7 @@ class WorkerRecoveryTest(unittest.TestCase):
                 self.lock_run(locker)
                 publish = workers.submit(finish, attempt, self.work)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 1))
-                cancel_run = workers.submit(cancel, self.run_id, LOCAL_PROJECT_ID)
+                cancel_run = workers.submit(self.cancel, self.run_id, LOCAL_PROJECT_ID)
                 wait_until(lambda: waiting_on_lock(self.run_id.hex, 2))
             self.assertTrue(publish.result())
             with self.assertRaises(HTTPException) as raised:
@@ -389,6 +402,45 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assertEqual(self.artifacts(), {})
         self.assertFalse(process_is_running(pid))
         self.assertIsNone(worker.poll())
+
+    def test_unexpected_iteration_error_is_logged_and_loop_continues(self):
+        settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
+        with patch("worker.claim", side_effect=[IntegrityError("duplicate key"), None]), \
+                self.assertLogs("qbt.worker", level="ERROR") as logs:
+            self.assertFalse(run_once(self.build, settings))
+            self.assertFalse(run_once(self.build, settings))
+        self.assertIn("Worker iteration failed", logs.output[0])
+
+    def test_lost_lease_is_logged(self):
+        settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
+        run = claim(self.build, 20)
+        self.assertIsNotNone(run)
+        self.cancel(self.run_id, LOCAL_PROJECT_ID)
+        with self.assertLogs("qbt.worker", level="WARNING") as logs:
+            process(run, settings)
+        self.assertEqual(logs.records[0].getMessage(), "lost_lease")
+        self.assertEqual(logs.records[0].run_id, str(self.run_id))
+        self.assertEqual(logs.records[0].project_id, str(LOCAL_PROJECT_ID))
+        self.assertEqual(self.run_state()["state"], "cancelled")
+
+
+class WorkerShutdownTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "SIGTERM handler requires POSIX")
+    def test_shutdown_survives_suppressed_system_exit(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+
+        def interrupt_iteration(*_):
+            with self.assertRaises(SystemExit):
+                signal.raise_signal(signal.SIGTERM)
+            return False
+
+        with patch("worker.initialize"), patch("worker.build_id"), \
+                patch("worker.run_once", side_effect=interrupt_iteration) as iteration, \
+                patch("worker.Poller.wait", side_effect=AssertionError("Worker ignored SIGTERM")), \
+                self.assertRaises(SystemExit) as stopped:
+            worker_main()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        iteration.assert_called_once()
 
 
 if __name__ == "__main__":
