@@ -2,8 +2,8 @@ use crate::{
     backtest::{BacktestConfig, BacktestResult, Backtester, BuyBudget},
     data::{Bar, PriceSeries},
     rng::SplitMix64,
-    search::{MAX_WORKERS, SearchDataset, TrialMetrics, build_strategy, validate_parameter_ids},
-    strategy::catalog::{ORDER_AMOUNT, STRATEGIES},
+    search::{MAX_WORKERS, SearchDataset, TrialMetrics, validate_parameter_ids},
+    strategy::catalog::{ORDER_AMOUNT, STRATEGIES, builtin_strategy_for},
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -274,7 +274,13 @@ pub fn run_stress(
         "Set budget.entry_amount instead of order_amount"
     );
     validate_parameter_ids(definition, spec.fixed.keys().map(String::as_str))?;
-    let strategy = build_strategy(definition.id, &spec.fixed, spec.budget.entry_amount)?;
+    let timeframe = spec.config.timeframe;
+    let mut parameters: std::collections::HashMap<_, _> = spec.fixed.clone().into_iter().collect();
+    if let Some(amount) = spec.budget.entry_amount {
+        parameters.insert(ORDER_AMOUNT.to_owned(), Value::from(amount));
+    }
+    let strategy = builtin_strategy_for(definition.id, &parameters, timeframe)?;
+    strategy.validate_runtime_for(timeframe)?;
     let mut ids = HashSet::new();
     let mut configs = Vec::new();
     for scenario in &spec.scenarios {

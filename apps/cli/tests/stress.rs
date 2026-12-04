@@ -175,3 +175,85 @@ fn invalid_inputs_leave_no_outputs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn non_hourly_stress_sizes_vol_adjusted_buys_and_accepts_one_hour_dip() -> Result<()> {
+    let dir = TestDir::new()?;
+    let prices = fs::read_to_string(dir.0.join("prices.csv"))?;
+    let quarter_hours = prices
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == 0 {
+                line.to_owned()
+            } else {
+                let (_, values) = line.split_once(',').unwrap();
+                let minute = (i - 1) * 15;
+                format!(
+                    "2024-01-01T{:02}:{:02}:00Z,{values}",
+                    minute / 60,
+                    minute % 60
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.0.join("quarter.csv"), quarter_hours)?;
+    let daily = prices
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == 0 {
+                line.to_owned()
+            } else {
+                let (_, values) = line.split_once(',').unwrap();
+                format!("2024-01-{i:02}T00:00:00Z,{values}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.0.join("daily.csv"), daily)?;
+
+    for (timeframe, input, amount_per_bar) in [
+        ("15m", "quarter.csv", 1.0),
+        ("1h", "prices.csv", 4.0),
+        ("1d", "daily.csv", 96.0),
+    ] {
+        let s = json!({
+            "version": 1, "strategy": "VolAdjustedDCA",
+            "fixed": {"vol_lookback": 2, "vol_scale": 0.0},
+            "config": {"timeframe": timeframe, "initial_capital": 1000, "trading_fee": 0.0, "slippage": 0.0},
+            "budget": {"entry_amount": 96.0},
+            "scenarios": [{"id": "neutral"}]
+        });
+        let name = format!("{timeframe}.json");
+        let result = dir.run(input, &s, &name, &[])?;
+        assert!(
+            result.status.success(),
+            "{timeframe}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let out = dir.read(&name)?;
+        // Volatility is available after two returns. Three signals then fill
+        // at the next opens (120, 60 and 90), and the last close is 45.
+        let expected = 1000.0 + amount_per_bar * (45.0 / 120.0 + 45.0 / 60.0 + 45.0 / 90.0 - 3.0);
+        let actual = out["baseline"]["final_value"].as_f64().unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "{timeframe}: {actual} != {expected}"
+        );
+        assert_eq!(out["baseline"], out["scenarios"][0]["result"]);
+    }
+
+    let mut dip = spec();
+    dip["strategy"] = json!("DipDCA");
+    dip["config"]["timeframe"] = json!("15m");
+    dip["fixed"]["dip_lookback"] = json!(1);
+    let result = dir.run("quarter.csv", &dip, "dip.json", &[])?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
