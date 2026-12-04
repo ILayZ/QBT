@@ -106,6 +106,18 @@ def test_exported_report_renders_offline(tmp_path, offline_report_browser, exit_
         chart = page.locator("section").filter(has=page.get_by_role("heading", name=chart_title, exact=True))
         expect(chart.locator("svg")).to_be_visible()
         expect(chart.get_by_text("Equity (EUR)", exact=True)).to_be_visible()
+        # Plotters uses two-point polylines for axes, ticks and legend swatches.
+        # The series have one vertex per bar, including the horizontal Cash curve.
+        series = chart.locator("svg polyline").evaluate_all(
+            """lines => lines.map(line => ({
+                points: line.points.numberOfItems,
+                width: line.getBBox().width,
+                height: line.getBBox().height,
+            })).filter(line => line.points > 2)""",
+        )
+        assert sorted(line["points"] for line in series) == sorted(map(len, curves.values())), series
+        assert all(line["width"] > 0 for line in series), series
+        assert any(line["height"] > 0 for line in series), series
         for name, (final, expected_fills, win_rate, factor, html_win, html_factor) in expected.items():
             row = by_name[name]
             fills = [order for order in ledger if order["strategy"] == name and order["status"] == "filled"]
