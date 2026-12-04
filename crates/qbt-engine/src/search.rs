@@ -183,6 +183,16 @@ fn default_max_trials() -> usize {
 }
 
 impl SearchSpec {
+    /// Resolve and validate the space without simulating any strategy.
+    pub fn shape(&self, platform_limit: Option<usize>) -> Result<(usize, usize)> {
+        let candidates = self.prepare(platform_limit)?.candidate_count;
+        let trials = match self.method {
+            SearchMethod::Grid {} => candidates,
+            SearchMethod::Random { samples, .. } => samples,
+        };
+        Ok((candidates, trials))
+    }
+
     pub fn domain_values(&self) -> Result<Vec<Vec<Value>>> {
         self.space
             .iter()
@@ -207,7 +217,7 @@ impl SearchSpec {
             .with_context(|| format!("Unknown built-in strategy: {}", self.strategy))
     }
 
-    fn prepare(&self) -> Result<PreparedSearch> {
+    fn prepare(&self, platform_limit: Option<usize>) -> Result<PreparedSearch> {
         ensure!(
             self.version == 1,
             "Unsupported search spec version {}",
@@ -302,6 +312,16 @@ impl SearchSpec {
             .iter()
             .try_fold(1usize, |count, domain| count.checked_mul(domain.len()));
         let candidate_count = candidate_count.context("Search candidate count overflow")?;
+        if let Some(limit) = platform_limit {
+            let samples = match self.method {
+                SearchMethod::Grid {} => candidate_count,
+                SearchMethod::Random { samples, .. } => samples,
+            };
+            ensure!(
+                self.max_trials <= limit && candidate_count <= limit && samples <= limit,
+                "Search exceeds QBT_MAX_SEARCH_TRIALS={limit}"
+            );
+        }
         match self.method {
             SearchMethod::Grid {} => ensure!(
                 candidate_count <= self.max_trials,
@@ -328,7 +348,7 @@ impl SearchSpec {
     }
 }
 
-fn validate_parameter_ids<'a>(
+pub(crate) fn validate_parameter_ids<'a>(
     definition: &StrategyDefinition,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
@@ -342,7 +362,7 @@ fn validate_parameter_ids<'a>(
     Ok(())
 }
 
-fn build_strategy(
+pub(crate) fn build_strategy(
     name: &str,
     parameters: &BTreeMap<String, Value>,
     entry_amount: Option<f64>,
@@ -442,7 +462,7 @@ fn decode_candidate(index: usize, domains: &[Vec<Value>]) -> Vec<Value> {
 }
 
 impl TrialMetrics {
-    fn from_result(result: &BacktestResult) -> Self {
+    pub(crate) fn from_result(result: &BacktestResult) -> Self {
         Self {
             total_return: result.total_return,
             cagr: result.cagr,
@@ -483,7 +503,7 @@ pub fn run_trials(
         (1..=MAX_WORKERS).contains(&workers),
         "workers must be between 1 and {MAX_WORKERS}"
     );
-    let prepared = spec.prepare()?;
+    let prepared = spec.prepare(None)?;
     let indices = candidate_indices(spec, prepared.candidate_count);
     let mut trials = indices
         .into_iter()
@@ -627,7 +647,7 @@ mod tests {
     #[test]
     fn grid_decoding_varies_last_domain_fastest() {
         let search = spec(SearchMethod::Grid {});
-        let prepared = search.prepare().unwrap();
+        let prepared = search.prepare(None).unwrap();
         let decoded: Vec<_> = (0..6)
             .map(|index| decode_candidate(index, &prepared.domains))
             .collect();

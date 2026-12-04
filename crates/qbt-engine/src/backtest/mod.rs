@@ -378,7 +378,11 @@ pub struct OrderEvent {
     pub cash: f64,
 }
 
-fn validate_cash_flows(flows: &[CashFlow], series: &PriceSeries, trade_from: usize) -> Result<()> {
+pub(crate) fn validate_cash_flows(
+    flows: &[CashFlow],
+    series: &PriceSeries,
+    trade_from: usize,
+) -> Result<()> {
     for flow in flows {
         ensure!(
             flow.amount.is_finite() && flow.amount != 0.0,
@@ -498,6 +502,53 @@ impl Backtester {
         );
         progress(total);
         Ok(metrics)
+    }
+
+    pub(crate) fn decision_trace(
+        &self,
+        bars: &[Bar],
+        mut run: StrategyRun<'_>,
+        budget: &BuyBudget,
+    ) -> Result<Vec<crate::diagnostics::Decision>> {
+        // This is a diagnostic probe, not the production causal view. The reference
+        // exposes the whole input, and each independent rerun only its own prefix.
+        // Execution still uses the next open inside that run's actual input.
+        run.runtime.set_explain(true);
+        let mut sim = Simulation::new(&self.config, run, budget, 0, &bars[0])?;
+        let mut decisions = Vec::with_capacity(bars.len());
+        let last = bars.len() - 1;
+        for index in 0..last {
+            sim.step_with_signal(
+                bars,
+                index,
+                bars,
+                |_| Ok(()),
+                |signal, runtime| {
+                    decisions.push(crate::diagnostics::Decision {
+                        index,
+                        timestamp: bars[index].timestamp,
+                        signal,
+                        explain: runtime.explain(),
+                    });
+                },
+            )?;
+        }
+        let context = BarContext {
+            bars,
+            index: last,
+            portfolio: PortfolioView {
+                cash: sim.portfolio.cash,
+                position_quantity: sim.portfolio.position_quantity,
+            },
+        };
+        let signal = sim.runtime.on_bar(&context);
+        decisions.push(crate::diagnostics::Decision {
+            index: last,
+            timestamp: bars[last].timestamp,
+            signal,
+            explain: sim.runtime.explain(),
+        });
+        Ok(decisions)
     }
 
     /// Run multiple parameter sets in parallel
@@ -854,7 +905,24 @@ impl Simulation {
         &mut self,
         bars: &[Bar],
         signal_index: usize,
+        record: impl FnMut(OrderEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.step_with_signal(
+            bars,
+            signal_index,
+            &bars[..=signal_index],
+            record,
+            |_, _| {},
+        )
+    }
+
+    fn step_with_signal(
+        &mut self,
+        bars: &[Bar],
+        signal_index: usize,
+        decision_bars: &[Bar],
         mut record: impl FnMut(OrderEvent) -> Result<()>,
+        observe: impl FnOnce(crate::strategy::Signal, &dyn StrategyRuntime),
     ) -> Result<()> {
         let Self {
             config,
@@ -889,11 +957,12 @@ impl Simulation {
             position_quantity: portfolio.position_quantity,
         };
         let context = BarContext {
-            bars: &bars[..=signal_index],
+            bars: decision_bars,
             index: signal_index,
             portfolio: position_view,
         };
         let signal = runtime.on_bar(&context);
+        observe(signal, runtime.as_ref());
         if signal_index < *trade_from {
             return Ok(());
         }

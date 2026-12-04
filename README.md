@@ -84,6 +84,27 @@ qbt search \
 
 The DCA run writes `report.html` in the repository directory. Change `--output` to choose another report path.
 
+### Paper sessions (recorded feeds)
+
+`qbt paper` simulates one strategy on recorded CSV or Parquet bars. It has no
+live data or exchange access, does not place real orders, and needs no credentials.
+
+```bash
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv \
+  --strategy MomentumSMA --max-bars 2000
+qbt paper --session paper-demo --feed data/sample_btc_1h.csv
+```
+
+Start in an empty session directory and pass strategy/account/budget options
+(or `--manifest` to reuse a saved run's spec) only on the first invocation.
+Resume with the same or an overlapping feed; older rows are skipped, an
+identical last bar is not applied twice, and a conflicting last bar is rejected.
+Use one process per session directory. The command appends to `bars.csv` and
+`orders.csv`, saves `session.json` every 100 newly accepted bars by default
+(`--checkpoint-every`), and checkpoints at the end. On restart, rows written
+past the checkpoint are discarded and can be replayed from the feed. Keep all
+three files together. Each invocation prints one JSON summary.
+
 ### `search`
 
 `qbt search` evaluates a bounded parameter grid or seeded random sample for one built-in strategy. The spec accepts optional `config` and `budget` objects (the same defaults as `run`), fixed strategy parameters, and domains expressed as explicit `values` or a numeric `range`:
@@ -137,6 +158,26 @@ timestamp,open,high,low,close,volume
 The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
 ## Commands
+
+### `stress`
+
+Run one built-in strategy against fee and slippage shocks or seeded historical blocks.
+
+```bash
+qbt stress --input data/sample_btc_1h.csv --spec stress-spec.json --output stress.json --report stress.html --workers 4
+```
+
+```json
+{ "version": 1, "strategy": "DCA", "fixed": {}, "config": {}, "budget": {},
+  "scenarios": [
+    {"id": "neutral"},
+    {"id": "double_fees", "fee_multiplier": 2},
+    {"id": "bootstrap_1d", "bootstrap": {"block_bars": 24, "samples": 200, "seed": 42}}
+  ]
+}
+```
+
+Omitted configuration and budget fields use the default run values. The baseline uses the original bars and costs. Bootstrap draws contiguous historical blocks with replacement and rebases each appended OHLC bar onto the previous synthetic close, keeping the original timestamps. The JSON records the dataset and binary fingerprints, ordered sample metrics and errors, and nearest-rank percentiles over defined values only. Changing worker count does not change the result. Output paths must be new. These historical resamples are not price forecasts.
 
 ### `run`
 
