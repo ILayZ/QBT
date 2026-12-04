@@ -1,3 +1,4 @@
+mod paper;
 mod portfolio;
 
 use anyhow::{Context, Result};
@@ -35,6 +36,8 @@ pub struct Cli {
 pub enum Command {
     /// Run a backtest on a price series
     Run(RunArgs),
+    /// Run or resume a paper session on a recorded feed
+    Paper(paper::PaperArgs),
     /// Backtest multiple symbols on one shared cash account
     Portfolio(portfolio::PortfolioArgs),
     /// Validate and describe an OHLCV dataset
@@ -729,6 +732,29 @@ struct ReportPaths<'a> {
     report_data: Option<&'a Path>,
 }
 
+const ORDER_HEADER: &str =
+    "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash";
+
+fn write_order_event(
+    mut writer: impl std::io::Write,
+    name: &str,
+    e: &qbt_engine::backtest::OrderEvent,
+) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "{},{},{},{},{},{},{},{},{}",
+        name,
+        e.signal_time.to_rfc3339(),
+        e.execution_time.to_rfc3339(),
+        e.side,
+        e.status,
+        e.price,
+        e.quantity,
+        e.fee,
+        e.cash
+    )
+}
+
 fn render(
     spec: &RunSpec,
     series: &PriceSeries,
@@ -745,28 +771,13 @@ fn render(
         .transpose()?
         .map(BufWriter::new);
     if let Some(w) = &mut ledger {
-        writeln!(
-            w,
-            "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash"
-        )?;
+        writeln!(w, "{ORDER_HEADER}")?;
     }
     let results = spec.execute_with_progress(
         series,
         |name, e| {
             if let Some(w) = &mut ledger {
-                writeln!(
-                    w,
-                    "{},{},{},{},{},{},{},{},{}",
-                    name,
-                    e.signal_time.to_rfc3339(),
-                    e.execution_time.to_rfc3339(),
-                    e.side,
-                    e.status,
-                    e.price,
-                    e.quantity,
-                    e.fee,
-                    e.cash
-                )?;
+                write_order_event(w, name, &e)?;
             }
             Ok(())
         },
