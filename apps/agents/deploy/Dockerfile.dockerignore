@@ -1,0 +1,9 @@
+**
+!apps/
+!apps/agents/
+!apps/agents/**
+!apps/platform/
+!apps/platform/requirements.lock
+**/__pycache__/
+**/.env*
+**/*.sqlite

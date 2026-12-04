@@ -1,0 +1,53 @@
+"""Small, paper-only protocol shared by the runtime and venue adapters."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal, Protocol
+
+OrderSide = Literal["buy", "sell"]
+OrderStatus = Literal["open", "partially_filled", "filled", "canceled", "rejected"]
+
+
+class VenueError(RuntimeError):
+    """The paper venue did not produce a usable answer."""
+
+
+class VenueUnavailable(VenueError):
+    """The outcome is unknown or temporarily unavailable; reconcile before retry."""
+
+
+class VenueRejected(VenueError):
+    """The venue confirmed that it rejected this operation."""
+
+
+@dataclass(frozen=True)
+class OrderIntent:
+    """A limit order already approved by deterministic runtime policy."""
+
+    client_order_id: str
+    symbol: str
+    side: OrderSide
+    quantity: Decimal
+    limit_price: Decimal
+
+
+@dataclass(frozen=True)
+class VenueOrder:
+    """Venue snapshot with cumulative fills, not an incremental fill event."""
+
+    client_order_id: str
+    symbol: str
+    status: OrderStatus
+    filled_quantity: Decimal
+    average_fill_price: Decimal | None = None
+    venue_order_id: str | None = None
+
+
+class PaperVenue(Protocol):
+    """Execution capability for simulated funds only."""
+
+    def submit(self, order: OrderIntent) -> VenueOrder: ...
+
+    def lookup(self, client_order_id: str, symbol: str) -> VenueOrder | None: ...
+
+    def cancel(self, client_order_id: str, symbol: str) -> VenueOrder: ...

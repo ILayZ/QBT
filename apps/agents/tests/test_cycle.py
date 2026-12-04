@@ -1,0 +1,111 @@
+"""Cross-component tests of the trusted policy/venue boundary."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
+from unittest import TestCase
+
+from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
+from apps.agents.paper import Bar
+from apps.agents.runtime import GuardError, Lease
+from apps.agents.venue_contract import OrderIntent
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.sent = []
+        self.pending = None
+        self.decisions = {}
+        self.snapshot = {
+            "config": {"symbol": "BTC/USD", "paper_account_id": "paper-a", "max_observation_age_seconds": 120},
+            "cash": D("1000"),
+            "position": D("0"),
+            "paused": False,
+            "orders": [],
+        }
+
+    def status(self, sid):
+        return self.snapshot
+
+    def reconcile(self, lease, venue):
+        pass
+
+    def reconcile_balances(self, lease, cash, qty):
+        return (cash, qty) == (self.snapshot["cash"], self.snapshot["position"])
+
+    def observation_seen(self, sid, oid):
+        return oid in self.decisions
+
+    def record_decision(self, lease, obs, intent, state, reason):
+        self.decisions[obs.id] = (state, reason, intent)
+
+    def queue(self, lease, obs, side, qty, price, intent):
+        self.pending = OrderIntent("fixture", self.snapshot["config"]["symbol"], side, qty, price)
+        self.decisions[obs.id] = ("queued", "approved", intent)
+        return self.pending.client_order_id
+
+    def dispatch_one(self, lease, venue):
+        self.sent.append(self.pending)
+        return self.pending.client_order_id
+
+
+class Policy:
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def propose(self, snap):
+        self.calls += 1
+        return self.value
+
+
+class CycleTests(TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        self.runtime = FakeRuntime()
+        self.market = DecisionInput("BTC/USD", Bar(self.now - timedelta(seconds=2), D("98"), D("100")),
+                                    0, D("100"), D("99"), self.now - timedelta(seconds=1), True)
+        self.lease = Lease("session", "worker-a", 1)
+        self.limits = RiskLimits(D("0.5"), D("0.01"), D("0.01"))
+        self.account = PaperBalances("paper-a", D("1000"), D("0"))
+
+    def run_with(self, provider, market=None, account=None):
+        return run_cycle(self.runtime, self.lease, object(), provider, market or self.market,
+                         account or self.account, self.limits, now=self.now)
+
+    def test_paper_allocation_and_idempotence(self):
+        p = Policy({"action": "target_weight", "weight": "0.4"})
+        self.assertEqual(self.run_with(p).state, "queued")
+        self.assertEqual(self.runtime.sent, [OrderIntent("fixture", "BTC/USD", "buy", D(4), D(100))])
+        self.assertEqual(self.run_with(p).reason, "already_decided")
+        self.assertEqual(p.calls, 1)
+
+    def test_closed_stale_identity_and_mismatch_fail_before_provider(self):
+        p = Policy({"action": "hold"})
+        self.assertEqual(self.run_with(p, replace(self.market, market_open=False)).reason, "market_closed")
+        stale = replace(self.market, quote_time=self.now - timedelta(minutes=3))
+        self.assertEqual(self.run_with(p, stale).reason, "stale_or_future_data")
+        self.assertEqual(self.run_with(p, account=replace(self.account, cash=D("900"))).reason, "balance_mismatch")
+        with self.assertRaises(GuardError):
+            self.run_with(p, account=replace(self.account, account_id="another-paper-account"))
+        self.assertEqual(p.calls, 0)
+        self.assertEqual(self.runtime.sent, [])
+
+    def test_bad_output_holds_without_retaining_body(self):
+        p = Policy({"secret": "not for journal", "action": "unknown"})
+        self.assertEqual(self.run_with(p).reason, "provider_failure")
+        self.assertNotIn("not for journal", repr(self.runtime.decisions))
+        self.assertEqual(self.runtime.sent, [])
+
+    def test_price_shock_does_not_increase_allowed_weight(self):
+        p = Policy({"action": "target_weight", "weight": "0.5"})
+        r = self.run_with(p, replace(self.market, buy_limit=D("110")))
+        self.assertEqual(r.reason, "estimated_fill_weight_cap")
+        self.assertEqual(self.runtime.sent, [])
+
+    def test_recovered_outbox_does_not_send_on_another_tick(self):
+        self.runtime.snapshot["orders"] = [{"state": "queued"}]
+        p = Policy({"action": "hold"})
+        self.assertEqual(self.run_with(p).reason, "outbox_or_order_pending")
+        self.assertEqual(p.calls, 0)
+        self.assertEqual(self.runtime.sent, [])
