@@ -16,13 +16,13 @@ from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
-from shared import ARTIFACTS, BINARY, build_id, connect, initialize, option_flags
+from shared import ARTIFACTS, BINARY, build_id, configure_logging, connect, initialize, option_flags
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("qbt.worker")
 
 
 @dataclass(frozen=True)
@@ -78,9 +78,16 @@ class Poller:
         self.idle = min(self.idle * 2, self.settings.idle_max)
 
 
+def log_run(level, event, run, error_class=None, **details):
+    fields = {"run_id": str(run["id"]), "project_id": str(run["project_id"]), **details}
+    if error_class is not None:
+        fields["error_class"] = error_class
+    LOGGER.log(level, event, extra=fields)
+
+
 def claim(build, lease):
     with connect(connect_timeout=5) as db:
-        db.execute("""
+        failed = db.execute("""
             WITH exhausted AS (
                 SELECT id FROM qbt_runs
                 WHERE state = 'running' AND expires_at <= clock_timestamp() AND attempts >= %s
@@ -89,9 +96,9 @@ def claim(build, lease):
             UPDATE qbt_runs r SET state = 'failed', error = 'Worker retry limit reached',
                 error_class = 'retry_limit', finished_at = r.expires_at,
                 attempt = NULL, expires_at = NULL, run_progress = NULL
-            FROM exhausted WHERE r.id = exhausted.id
-        """, (MAX_ATTEMPTS,))
-        return db.execute("""
+            FROM exhausted WHERE r.id = exhausted.id RETURNING r.id, r.project_id
+        """, (MAX_ATTEMPTS,)).fetchall()
+        run = db.execute("""
             WITH candidate AS (
                 SELECT id FROM qbt_runs
                 WHERE build = %s AND attempts < %s
@@ -105,6 +112,11 @@ def claim(build, lease):
             FROM candidate WHERE r.id = candidate.id
             RETURNING r.id, r.project_id, r.dataset, r.options, r.attempt, r.resolved_spec
         """, (build, MAX_ATTEMPTS, uuid4(), lease)).fetchone()
+    for row in failed:
+        log_run(logging.WARNING, "failed", row, "retry_limit")
+    if run is not None:
+        log_run(logging.INFO, "claimed", run)
+    return run
 
 
 def reconcile(build, lease):
@@ -116,7 +128,7 @@ def reconcile(build, lease):
             ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
         """, (WORKER_ID, build))
         db.execute("DELETE FROM qbt_workers WHERE last_seen < clock_timestamp() - interval '1 day'")
-        db.execute("""
+        failed = db.execute("""
             WITH stranded AS (
                 SELECT r.id, r.build, r.state, r.expires_at FROM qbt_runs r
                 WHERE (r.state = 'queued' AND r.created_at <= clock_timestamp() - %s * interval '1 second'
@@ -132,8 +144,10 @@ def reconcile(build, lease):
                 error_class = 'build_unavailable',
                 finished_at = CASE WHEN stranded.state = 'running' THEN stranded.expires_at ELSE clock_timestamp() END,
                 attempt = NULL, expires_at = NULL, run_progress = NULL
-            FROM stranded WHERE r.id = stranded.id
-        """, (grace, grace, grace))
+            FROM stranded WHERE r.id = stranded.id RETURNING r.id, r.project_id
+        """, (grace, grace, grace)).fetchall()
+    for row in failed:
+        log_run(logging.WARNING, "failed", row, "build_unavailable")
 
 
 def lock_attempt(db, run):
@@ -287,25 +301,33 @@ def finish(run, work, error=None, *, error_class=None, settings=None):
 
 
 def process(run, settings):
+    def report_failure(error, error_class):
+        if finish(run, None, str(error), error_class=error_class):
+            log_run(logging.WARNING, "failed", run, error_class)
+        else:
+            log_run(logging.WARNING, "lost_lease", run)
+
     error_class = "worker_io"
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             if not simulate(run, work, settings):
-                LOGGER.warning("Lost lease for run %s", run["id"])
+                log_run(logging.WARNING, "lost_lease", run)
+                return
+            error_class = "publication"
+            if finish(run, work, settings=settings):
+                log_run(logging.INFO, "published", run)
             else:
-                error_class = "publication"
-                if not finish(run, work, settings=settings):
-                    LOGGER.warning("Lost lease for run %s", run["id"])
+                log_run(logging.WARNING, "lost_lease", run)
     except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
-        LOGGER.warning("Worker object operation failed for run %s: %s", run["id"], exc)
+        log_run(logging.WARNING, "storage_retry", run, **exc.log_details())
     except subprocess.TimeoutExpired as exc:
-        finish(run, None, str(exc), error_class="execution_timeout")
+        report_failure(exc, "execution_timeout")
     except ValueError as exc:
-        finish(run, None, str(exc), error_class="engine_error")
+        report_failure(exc, "engine_error")
     except OSError as exc:
-        finish(run, None, str(exc), error_class=error_class)
+        report_failure(exc, error_class)
 
 
 def step(build, settings, reconcile_now=True):
@@ -330,8 +352,7 @@ def run_once(build, settings, reconcile_now=True):
 
 
 def main():
-    logging.basicConfig(level=os.environ.get("QBT_LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging(LOGGER)
     try:
         settings = Settings.from_environment()
     except ValueError as exc:
