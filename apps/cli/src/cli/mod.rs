@@ -15,7 +15,7 @@ use qbt_engine::strategy::catalog::{
 use qbt_engine::strategy::{BarRule, Strategy, dsl};
 use qbt_report::json::DatasetMetadata;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{RunManifest, bars_hash, distinct_paths, executable_hash};
@@ -288,20 +288,20 @@ pub struct WalkForwardArgs {
     #[argh(option)]
     pub quote_currency: Option<String>,
     /// trailing lookback for DipDCA in hours
-    #[argh(option, default = "DEFAULT_DIP_LOOKBACK")]
-    pub dip_lookback: usize,
+    #[argh(option)]
+    pub dip_lookback: Option<usize>,
     /// percent below trailing high required by DipDCA
-    #[argh(option, default = "DEFAULT_DIP_PERCENT")]
-    pub dip_percent: f64,
+    #[argh(option)]
+    pub dip_percent: Option<f64>,
     /// built-in strategy name or @path to a user rule JSON file
     #[argh(option, default = r#""MomentumSMA".to_string()"#)]
     pub strategy: String,
     /// DCA interval in hours
-    #[argh(option, default = "DEFAULT_DCA_INTERVAL")]
-    pub dca_interval: u32,
+    #[argh(option)]
+    pub dca_interval: Option<u32>,
     /// DCA amount
-    #[argh(option, default = "DEFAULT_DCA_AMOUNT")]
-    pub dca_amount: f64,
+    #[argh(option)]
+    pub dca_amount: Option<f64>,
     /// order amount or daily DipDCA reserve allocation. VolAdjustedDCA divides this amount among the day's bars
     #[argh(option)]
     pub order_amount: Option<f64>,
@@ -843,10 +843,10 @@ impl WalkForwardArgs {
             anyhow::ensure!(!path.try_exists()?, "Choose a new manifest path");
         }
         let spec = SimulationOptions {
-            dca_interval: self.dca_interval,
-            dca_amount: self.dca_amount,
-            dip_lookback: self.dip_lookback,
-            dip_percent: self.dip_percent,
+            dca_interval: self.dca_interval.unwrap_or(DEFAULT_DCA_INTERVAL),
+            dca_amount: self.dca_amount.unwrap_or(DEFAULT_DCA_AMOUNT),
+            dip_lookback: self.dip_lookback.unwrap_or(DEFAULT_DIP_LOOKBACK),
+            dip_percent: self.dip_percent.unwrap_or(DEFAULT_DIP_PERCENT),
             parameters: self.param.clone(),
             config: BacktestConfig {
                 initial_capital: self.capital,
@@ -919,14 +919,35 @@ impl WalkForwardArgs {
             "Search spec strategy must equal --strategy ({})",
             self.strategy
         );
+        let definition = STRATEGIES
+            .iter()
+            .find(|definition| same_builtin(definition.id, &self.strategy))
+            .context("Optimization requires a built-in strategy")?;
+        let mut overrides = [
+            ("dca_interval", self.dca_interval.map(Value::from)),
+            ("dca_amount", self.dca_amount.map(Value::from)),
+            ("dip_lookback", self.dip_lookback.map(Value::from)),
+            ("dip_percent", self.dip_percent.map(Value::from)),
+        ]
+        .into_iter()
+        .filter_map(|(id, value)| {
+            value
+                .filter(|_| definition.supports_parameter(id))
+                .map(|value| (id, value))
+        })
+        .collect::<BTreeMap<_, _>>();
         for raw in &self.param {
             let (id, value) = raw.split_once('=').context("--param expects key=value")?;
             if id != "order_amount" {
-                search.fixed.insert(
-                    id.to_owned(),
-                    parse_parameter_value_for(id, value, self.timeframe)?,
-                );
+                overrides.insert(id, parse_parameter_value_for(id, value, self.timeframe)?);
             }
+        }
+        for (id, value) in overrides {
+            anyhow::ensure!(
+                !search.space.iter().any(|domain| domain.id == id),
+                "Walk-forward override '{id}' conflicts with a search dimension; remove one"
+            );
+            search.fixed.insert(id.to_owned(), value);
         }
         search.config = spec.config.clone();
         search.budget = spec.budget.clone();

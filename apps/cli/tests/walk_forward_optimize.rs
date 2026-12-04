@@ -233,3 +233,131 @@ fn rejects_incompatible_optimization_specs_before_any_output() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn explicit_dca_interval_controls_optimized_orders_and_survives_replay() -> Result<()> {
+    let dir = TestDir::new()?;
+    let mut spec = json!({
+        "version": 1,
+        "strategy": "DCA",
+        "fixed": {"dca_interval": 36},
+        "space": [{"id": "dca_amount", "values": [100]}],
+        "objective": {"metric": "total_return", "direction": "maximize"}
+    });
+    dir.put("search.json", &spec)?;
+    let args = ["--strategy", "DCA", "--dca-interval", "48"];
+    dir.pass(
+        &[
+            WALK,
+            &args,
+            &[
+                "--optimize",
+                "search.json",
+                "--save-manifest",
+                "m.json",
+                "--summary",
+                "optimized.json",
+                "--output",
+                "optimized.html",
+            ],
+        ]
+        .concat(),
+    )?;
+    dir.pass(
+        &[
+            WALK,
+            &args,
+            &[
+                "--dca-amount",
+                "100",
+                "--summary",
+                "fixed.json",
+                "--output",
+                "fixed.html",
+            ],
+        ]
+        .concat(),
+    )?;
+    dir.pass(
+        &[
+            WALK,
+            &[
+                "--strategy",
+                "DCA",
+                "--dca-amount",
+                "100",
+                "--summary",
+                "default.json",
+                "--output",
+                "default.html",
+            ],
+        ]
+        .concat(),
+    )?;
+    dir.pass(&[
+        "replay",
+        "--input",
+        "prices.csv",
+        "--manifest",
+        "m.json",
+        "--summary",
+        "replay.json",
+        "--output",
+        "replay.html",
+    ])?;
+    assert_eq!(dir.read("optimized.json")?, dir.read("replay.json")?);
+    assert_eq!(dir.read("optimized.html")?, dir.read("replay.html")?);
+
+    let optimized: Value = serde_json::from_slice(&dir.read("optimized.json")?)?;
+    let fixed: Value = serde_json::from_slice(&dir.read("fixed.json")?)?;
+    let default: Value = serde_json::from_slice(&dir.read("default.json")?)?;
+    assert_eq!(optimized["search"]["fixed"]["dca_interval"], 48);
+    let folds = optimized["windows"].as_array().unwrap();
+    assert!(!folds.is_empty());
+    for (i, fold) in folds.iter().enumerate() {
+        assert_eq!(fold["selected"]["parameters"]["dca_interval"], 48);
+        assert_eq!(
+            fold["executed_orders"],
+            fixed["windows"][i]["executed_orders"]
+        );
+        assert_eq!(fold["final_equity"], fixed["windows"][i]["final_equity"]);
+        assert_ne!(
+            fold["executed_orders"],
+            default["windows"][i]["executed_orders"]
+        );
+    }
+
+    spec["fixed"] = json!({});
+    spec["space"] = json!([{"id": "dca_interval", "values": [24,48]}]);
+    dir.put("search.json", &spec)?;
+    let result = dir.qbt(
+        &[
+            WALK,
+            &args,
+            &["--optimize", "search.json", "--output", "conflict.html"],
+        ]
+        .concat(),
+    )?;
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("override 'dca_interval' conflicts with a search dimension")
+    );
+    assert!(!dir.0.join("conflict.html").exists());
+    // Unspecified CLI defaults must not conflict with a dimension.
+    dir.pass(
+        &[
+            WALK,
+            &[
+                "--strategy",
+                "DCA",
+                "--optimize",
+                "search.json",
+                "--output",
+                "no-conflict.html",
+            ],
+        ]
+        .concat(),
+    )?;
+    Ok(())
+}
