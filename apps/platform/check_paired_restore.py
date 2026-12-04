@@ -241,9 +241,12 @@ def main():
                 created_buckets.append(bucket)
             fixture.verify(*dbs, *buckets)
         except Exception:
-            for log in fixture.log_handles:
+            for log in fixture.logs:
                 print(f"--- {log.name} ---", file=sys.stderr)
-                print("\n".join(log.read_text(errors="replace").splitlines()[-25:]), file=sys.stderr)
+                try:
+                    print("\n".join(log.read_text(errors="replace").splitlines()[-25:]), file=sys.stderr)
+                except OSError as error:
+                    print(f"Could not read log: {error.strerror}", file=sys.stderr)
             raise
         finally:
             for bucket in reversed(created_buckets):

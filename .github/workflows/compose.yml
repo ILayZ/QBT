@@ -138,6 +138,7 @@ jobs:
             cd "$work"
             echo '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0  rustfs.zip' | sha256sum -c -
             unzip -q rustfs.zip rustfs
+            chmod +x rustfs
           )
           mkdir "$work/objects"
           export QBT_TEST_RESTORE_S3_ENDPOINT=http://127.0.0.1:19003
