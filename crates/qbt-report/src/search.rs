@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
-const MAX_SLICES: usize = 50;
+pub const MAX_SLICES: usize = 50;
 
 #[derive(Debug)]
 pub struct Heatmap {

@@ -282,8 +282,8 @@ export function createRuleEditor(root, ruleCatalog, {readOnly = false} = {}) {
     });
   }
 
-  function load(doc) {
-    baseRevision = Number.isSafeInteger(doc?.revision) ? doc.revision : null;
+  function load(doc, {draft = false} = {}) {
+    baseRevision = !draft && Number.isSafeInteger(doc?.revision) ? doc.revision : null;
     current = isRecord(doc) ? structuredClone(doc) : {
       schema, name: "CustomRule", revision: 1, position: "accumulate",
       entry: {amount: 100, when: defaultExpr("bool")},

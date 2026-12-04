@@ -26,7 +26,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg.errors import ForeignKeyViolation
 from psycopg.types.json import Jsonb
 
-from shared import ARTIFACTS, BINARY, LOCAL_PROJECT_ID, connect
+from shared import BINARY, LOCAL_PROJECT_ID, connect
+from shared import STANDARD_ARTIFACTS as ARTIFACTS
 
 pytestmark = [pytest.mark.db, pytest.mark.browser]
 

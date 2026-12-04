@@ -1,5 +1,6 @@
 pub mod backtest;
 pub mod data;
+pub mod diagnostics;
 pub mod metrics;
 pub mod paper;
 pub mod portfolio;
