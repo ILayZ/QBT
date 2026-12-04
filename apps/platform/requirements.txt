@@ -1,5 +1,5 @@
 fastapi>=0.165.0,<1
-uvicorn>=0.30,<1
+uvicorn>=0.55.0,<1
 psycopg[binary]>=3.3.9,<4
 boto3>=1.39,<2
 prometheus-client>=0.20,<1
