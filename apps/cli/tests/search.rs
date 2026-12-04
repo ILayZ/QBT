@@ -302,3 +302,72 @@ fn invalid_dip_lookback_is_rejected_before_output() -> Result<()> {
     assert!(!dir.0.join("search.json").exists());
     Ok(())
 }
+
+#[test]
+fn quarter_hour_dip_search_validates_and_runs_with_trial_progress() -> Result<()> {
+    let dir = TestDir::new()?;
+    fs::write(
+        dir.0.join("quarter-hour.csv"),
+        concat!(
+            "timestamp,open,high,low,close,volume\n",
+            "2024-01-01T00:00:00Z,100,100,100,100,10\n",
+            "2024-01-01T00:15:00Z,100,100,95,95,10\n",
+            "2024-01-01T00:30:00Z,95,95,90,90,10\n",
+            "2024-01-01T00:45:00Z,90,96,90,96,10\n",
+        ),
+    )?;
+    let config = qbt_engine::backtest::BacktestConfig {
+        timeframe: qbt_engine::data::Timeframe::M15,
+        ..Default::default()
+    };
+    dir.write_spec(
+        "dip.json",
+        &json!({
+            "version": 1,
+            "strategy": "DipDCA",
+            "config": config,
+            "space": [{"id": "dip_lookback", "values": [1, 2]}],
+            "objective": {"metric": "final_value", "direction": "maximize"},
+        }),
+    )?;
+    let input = [
+        "search",
+        "--input",
+        "quarter-hour.csv",
+        "--spec",
+        "dip.json",
+    ];
+    let validated = dir.qbt(&[input.as_slice(), &["--validate-only"]].concat())?;
+    assert!(
+        validated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let progress = dir.0.join("progress.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_qbt"))
+        .args(input)
+        .args(["--output", "search.json", "--workers", "2"])
+        .env("QBT_PROGRESS_FILE", &progress)
+        .current_dir(&dir.0)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let search: Value = serde_json::from_slice(&fs::read(dir.0.join("search.json"))?)?;
+    assert_eq!(search["trials"][0]["parameters"]["dip_lookback"], 1);
+    assert_eq!(search["trials"][1]["parameters"]["dip_lookback"], 2);
+    assert!(
+        search["trials"].as_array().unwrap().iter().all(|trial| {
+            trial["error"].is_null() && trial["metrics"]["final_value"].is_number()
+        })
+    );
+    let snapshot: Value = serde_json::from_slice(&fs::read(progress)?)?;
+    assert_eq!(snapshot["stage"], "simulating");
+    assert_eq!(
+        snapshot["work"],
+        json!({"unit":"trials", "completed":2, "total":2})
+    );
+    Ok(())
+}

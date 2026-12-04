@@ -16,7 +16,7 @@ from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
-from shared import ARTIFACTS, BINARY, build_id, configure_logging, connect, initialize, option_flags
+from shared import ARTIFACTS, BINARY, STANDARD_ARTIFACTS, build_id, configure_logging, connect, initialize, option_flags
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
@@ -188,8 +188,9 @@ def read_progress(path):
         return {"stage": stage}
     if stage == "simulating" and isinstance(work, dict):
         unit, completed, total = (work.get(key) for key in ("unit", "completed", "total"))
-        if (unit in ("bars", "portfolios", "windows") and type(completed) is int and type(total) is int
-                and 0 <= completed < total <= 2**53 - 1):
+        if (unit in ("bars", "portfolios", "windows", "trials") and type(completed) is int and type(total) is int
+                and 0 <= completed <= total <= 2**53 - 1 and total > 0
+                and (completed < total or unit == "trials")):
             return {"stage": stage, "unit": unit, "completed": completed, "total": total}
     return None
 
@@ -202,29 +203,50 @@ def simulate(run, work, settings):
         """, (run["project_id"], run["dataset"])).fetchone()
     source = work / f"input.{dataset['format']}"
     source.write_bytes(storage.read_content(dataset, "csv"))
-    manifest = work / "manifest.json"
-    if run["resolved_spec"] is None:
-        options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
-        cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options, work)]
-    else:
-        manifest.write_text(run["resolved_spec"]["manifest"])
-        cmd = [str(BINARY), "replay", "--manifest", str(manifest)]
-    cmd.extend(["--input", str(source), "--output", str(work / "report.html"),
-                "--summary", str(work / "summary.json")])
-    if "windows" not in run["options"]:
-        cmd.extend(["--ledger", str(work / "orders.csv"), "--equity", str(work / "equity.json")])
     renew_timeout = min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)
     if not renew(run, settings.lease, timeout=renew_timeout):
         return False
 
+    deadline = time.monotonic() + settings.timeout
+    progress_path = work / "progress.json"
+    if "search" in run["options"]:
+        spec = work / "spec.json"
+        spec.write_text(json.dumps(run["resolved_spec"]["search"]))
+        result = work / "search.json"
+        cmd = [str(BINARY), "search", "--input", str(source), "--spec", str(spec),
+               "--output", str(result), "--workers", "2"]
+        if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+            return False
+        progress_path.unlink(missing_ok=True)
+        if not renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "rendering"}):
+            return False
+        cmd = [str(BINARY), "search-report", "--input", str(result), "--output", str(work / "report.html")]
+    else:
+        manifest = work / "manifest.json"
+        if run["resolved_spec"] is None:
+            options = {**run["options"], "symbol": dataset["symbol"], "quote_currency": dataset["quote_currency"]}
+            cmd = [str(BINARY), "run", "--save-manifest", str(manifest), *option_flags(options, work)]
+        else:
+            manifest.write_text(run["resolved_spec"]["manifest"])
+            cmd = [str(BINARY), "replay", "--manifest", str(manifest)]
+        cmd.extend(["--input", str(source), "--output", str(work / "report.html"),
+                    "--summary", str(work / "summary.json")])
+        if "windows" not in run["options"]:
+            cmd.extend(["--ledger", str(work / "orders.csv"), "--equity", str(work / "equity.json")])
+    if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+        return False
+    return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
+
+
+def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(cmd, settings.timeout)
     launch = cmd
     if sys.platform == "linux":
         launcher = Path(__file__).with_name("run_cli.py")
         launch = [sys.executable, str(launcher), str(os.getpid()), *cmd]
 
-    progress_path = work / "progress.json"
     last_progress = None
-    deadline = time.monotonic() + settings.timeout
     env = {**os.environ, "QBT_PROGRESS_FILE": str(progress_path)}
     with subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env) as proc:
         # A blocked database connection must not extend the subprocess timeout.
@@ -252,7 +274,7 @@ def simulate(run, work, settings):
                 raise subprocess.TimeoutExpired(cmd, settings.timeout)
             if proc.returncode:
                 raise ValueError(stderr.decode(errors="replace")[-2000:] or f"QBT exited {proc.returncode}")
-            return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
+            return True
         finally:
             alarm.cancel()
             alarm.join()
@@ -272,7 +294,12 @@ def stage_run_artifacts(db, store, run, work, names, settings):
 
 
 def finish(run, work, error=None, *, error_class=None, settings=None):
-    names = ("report.html", "summary.json", "manifest.json") if "windows" in run["options"] else ARTIFACTS
+    if "search" in run["options"]:
+        names = ("report.html", "search.json")
+    elif "windows" in run["options"]:
+        names = ("report.html", "summary.json", "manifest.json")
+    else:
+        names = STANDARD_ARTIFACTS
     store = storage.configured_store() if error is None else None
     with connect(connect_timeout=5) as db, db.transaction():
         if store is not None:

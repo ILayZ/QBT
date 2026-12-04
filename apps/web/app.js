@@ -1,22 +1,27 @@
 import {createComparison} from "./comparison.js";
 import {createRuleEditor} from "./rule-editor.js";
+import {setupRuleDrafts} from "./rule-drafts.js";
 import {renderSettings} from "./run-settings.js";
 
 const form = document.querySelector("form");
 const el = id => document.getElementById(id);
 const comparison = createComparison(el("comparison"));
 const settings = el("run-settings");
-const labels = {"report.html": "Download HTML report", "summary.json": "Download portfolio summary", "equity.json": "Download equity curves", "orders.csv": "Download order ledger", "manifest.json": "Download replay manifest"};
+const labels = {"report.html": "Download HTML report", "summary.json": "Download portfolio summary", "equity.json": "Download equity curves", "orders.csv": "Download order ledger", "manifest.json": "Download replay manifest", "search.json": "Download search results"};
 const pageParams = new URLSearchParams(location.search);
 let active = null;
 let timer;
 let generation = 0;
 let selectedRun;
 let copySource;
+let copiedSearchFixed;
+const defaultSearch = {space: [], method: {grid: {}}, objective: {metric: "sharpe_ratio", direction: "maximize"}};
+el("search-request").value = JSON.stringify(defaultSearch, null, 2);
 let cleanDraft;
 let optionsReady = false;
 let ruleEditor;
 let ruleEditorFields;
+let ruleDrafts;
 let ruleCatalog;
 let ruleStrategy;
 let ruleValid = false;
@@ -173,7 +178,7 @@ async function loadHistory(append = false) {
       const row = document.createElement("li");
       row.dataset.id = run.id;
       const link = runLink(run.id,
-        (run.windows ? "Walk-forward · " : "") + (run.strategy === "all" ? "All strategies" : run.strategy) + " · " + run.id.slice(0, 8));
+        (run.search ? "Search · " : run.windows ? "Walk-forward · " : "") + (run.strategy === "all" ? "All strategies" : run.strategy) + " · " + run.id.slice(0, 8));
       const details = document.createElement("span");
       const daily = run.daily_limit == null ? "" : " · daily limit " + run.daily_limit;
       details.textContent = new Date(run.created_at).toLocaleString() + " · capital " + run.capital + daily;
@@ -223,7 +228,7 @@ const errorLabels = {
   retry_limit: "Worker retry limit reached",
   worker_io: "Worker input/output error",
 };
-const unitLabels = {bars: "bars", portfolios: "portfolios", windows: "windows"};
+const unitLabels = {bars: "bars", portfolios: "portfolios", windows: "windows", trials: "trials"};
 
 function duration(seconds) {
   if (seconds < 1) return "<1 s";
@@ -243,7 +248,7 @@ function renderProgress(run) {
   const stageText = attempt + stage + takeover;
   if (el("progress-stage").textContent !== stageText) el("progress-stage").textContent = stageText;
   const active = run.state === "queued" || run.state === "running";
-  const measured = active && progress.unit && progress.total > 0 && progress.completed < progress.total;
+  const measured = active && progress.unit && progress.total > 0 && (progress.completed < progress.total || progress.unit === "trials");
   const meter = el("progress-meter");
   const count = el("progress-count");
   meter.hidden = !active;
@@ -301,11 +306,30 @@ async function refresh() {
     for (const [name, url] of Object.entries(run.artifacts)) {
       const link = document.createElement("a");
       link.href = url;
-      link.textContent = run.options.windows && name === "summary.json" ? "Download window metrics" : labels[name] || name;
+      link.textContent = run.options.search && name === "report.html" ? "Download HTML heatmap" :
+        run.options.windows && name === "summary.json" ? "Download window metrics" : labels[name] || name;
       el("artifacts").append(link);
     }
     el("windows-result").hidden = true;
-    if (run.options.windows) {
+    el("search-result").hidden = true;
+    if (run.options.search) {
+      comparison.reset();
+      if (run.artifacts["search.json"]) {
+        const data = await request(run.artifacts["search.json"]);
+        if (current !== generation) return;
+        const byId = new Map(data.trials.map(trial => [trial.id, trial]));
+        const rows = data.ranking.slice(0, 10).map(id => {
+          const trial = byId.get(id);
+          const row = document.createElement("tr");
+          for (const value of [id, JSON.stringify(trial.parameters), trial.score ?? "N/A"]) {
+            row.insertCell().textContent = value;
+          }
+          return row;
+        });
+        el("search-rows").replaceChildren(...rows);
+        el("search-result").hidden = false;
+      }
+    } else if (run.options.windows) {
       comparison.reset();
       if (run.artifacts["summary.json"]) {
         const data = await request(run.artifacts["summary.json"]);
@@ -342,6 +366,7 @@ function updateRunActions() {
   el("repeat-run").disabled = working;
   el("start").disabled = !optionsReady || working || (editingRuleDocument() && !ruleValid);
   el("download-rule").disabled = !editingRuleDocument() || !ruleValid || working;
+  ruleDrafts?.update();
   el("validate-dataset").disabled = working || !el("file").files.length;
 }
 
@@ -355,6 +380,7 @@ function selectRun(id) {
   ++generation;
   clearTimeout(timer);
   el("windows-result").hidden = true;
+  el("search-result").hidden = true;
   comparison.reset();
   active = id;
   selectedRun = null;
@@ -401,7 +427,7 @@ el("repeat-run").onclick = async () => {
 function draftValues() {
   const values = [];
   for (const control of form.elements) {
-    if (control instanceof HTMLSelectElement) values.push(control.value);
+    if (control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) values.push(control.value);
     if (control instanceof HTMLInputElement) {
       if (control.type === "file") values.push(control.files[0]);
       else values.push(["checkbox", "radio"].includes(control.type) ? control.checked : control.value);
@@ -432,7 +458,9 @@ el("edit-copy").onclick = async () => {
     const dirty = values.length !== cleanDraft.length || values.some((value, index) => value !== cleanDraft[index]);
     if (dirty && !window.confirm("Replace the current draft with a copy of this run?")) return;
     const windows = source.options.windows;
-    el("evaluation").value = windows ? "windows" : "standard";
+    el("evaluation").value = source.options.search ? "search" : windows ? "windows" : "standard";
+    el("search-request").value = JSON.stringify(source.options.search ?? defaultSearch, null, 2);
+    copiedSearchFixed = source.options.search ? {strategy: source.options.strategy, values: source.options.params} : null;
     el("evaluation").dispatchEvent(new Event("change"));
     if (windows) {
       el("train-months").value = windows.train_months;
@@ -440,6 +468,7 @@ el("edit-copy").onclick = async () => {
       el("step-months").value = windows.step_months;
     }
     if (rule?.schema) {
+      ruleDrafts?.reset();
       ruleEditor.load(rule);
     } else if (rule) {
       el("rule-name").value = rule.name;
@@ -675,6 +704,23 @@ async function setup() {
     ruleEditorFields = el("document-editor-fields");
     ruleEditor = createRuleEditor(ruleEditorFields, ruleCatalog);
     ruleEditor.onChange(scheduleRuleValidation);
+    if (schema.rule_drafting === true) {
+      ruleDrafts = setupRuleDrafts({
+        request,
+        current: () => editingRuleDocument() && !working ? JSON.stringify(ruleEditor.document()) : null,
+        apply(result) {
+          clearTimeout(ruleValidationTimer);
+          ruleValidation?.abort();
+          ruleValidation = null;
+          ruleEditor.load(result.document, {draft: true});
+          const fieldErrors = ruleEditor.numberErrors();
+          ruleValid = result.valid === true && !fieldErrors.length;
+          ruleEditor.showErrors(result.diagnostics?.length ? result.diagnostics : fieldErrors);
+          el("rule-validation-status").textContent = ruleValid ? "Rule is valid." : "Correct the highlighted rule fields.";
+          updateRunActions();
+        },
+      });
+    }
     el("download-rule").onclick = () => {
       if (!ruleValid || !editingRuleDocument() || working) return;
       const rule = ruleEditor.document();
@@ -710,22 +756,33 @@ async function setup() {
       ruleEditorFields?.remove();
     }
     const selected = catalog.strategies.find(item => item.id === strategy.value);
+    const searching = el("evaluation").value === "search";
+    const ids = (selected?.tunable_parameters ?? []).map(parameter => parameter.id).filter(id => id !== "order_amount");
+    el("search-parameters").textContent = ids.length ? "Tunable parameter IDs: " + ids.join(", ") : "No search parameters available.";
     for (const {field, input} of parameters) {
-      const applies = strategy.value === catalog.comparison_id || selected?.parameter_ids.includes(input.name);
+      const applies = (!searching || input.name === "order_amount") &&
+        (strategy.value === catalog.comparison_id || selected?.parameter_ids.includes(input.name));
       field.hidden = !applies;
       input.disabled = !applies;
     }
   }
   el("evaluation").onchange = () => {
     const windows = el("evaluation").value === "windows";
+    const searching = el("evaluation").value === "search";
     el("window-options").disabled = !windows;
     el("window-options").hidden = !windows;
-    strategy.options[strategy.options.length - 1].disabled = windows;
-    if (windows && strategy.value === catalog.comparison_id) strategy.value = catalog.default_strategy;
+    el("search-options").disabled = !searching;
+    el("search-options").hidden = !searching;
+    for (const option of strategy.options) {
+      option.disabled = ((windows || searching) && option.value === catalog.comparison_id) ||
+        (searching && [catalog.user_rule_id, DOCUMENT_STRATEGY].includes(option.value));
+    }
+    if (strategy.selectedOptions[0]?.disabled) strategy.value = catalog.default_strategy;
     showStrategyFields();
     showCoverage();
   };
   strategy.addEventListener("change", () => {
+    ruleDrafts?.reset();
     showStrategyFields();
     scheduleRuleValidation();
   });
@@ -812,6 +869,23 @@ async function submitRun(event, project) {
   const payload = {dataset: datasetId, options};
   const windows = selectedWindows();
   if (windows) payload.windows = windows;
+  if (el("evaluation").value === "search") {
+    try {
+      payload.search = JSON.parse(el("search-request").value);
+      if (!payload.search || typeof payload.search !== "object" || Array.isArray(payload.search)) {
+        throw new Error("Expected an object");
+      }
+      const seed = payload.search.method?.random?.seed;
+      if (typeof seed === "number" && Number.isInteger(seed) && !Number.isSafeInteger(seed)) {
+        throw new Error("Use the API to submit a random seed outside JavaScript’s exact integer range.");
+      }
+      if (copiedSearchFixed?.strategy === options.strategy) options.params = copiedSearchFixed.values;
+    } catch (err) {
+      el("error").textContent = "Enter a search specification as a JSON object. " + err.message;
+      el("search-request").focus();
+      return;
+    }
+  }
   const progress = el("submission-progress");
   el("validation-message").textContent = "";
   setSubmitting(true);

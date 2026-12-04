@@ -21,6 +21,7 @@ fn main() -> Result<()> {
         Command::ValidateRule(args) => args.execute(),
         Command::Replay(args) => args.execute(),
         Command::Run(args) => args.execute(),
+        Command::Paper(args) => args.execute(),
         Command::CheckLookahead(args) => finish_lookahead(&args.execute()?),
         Command::Portfolio(args) => args.execute(),
         Command::WalkForward(args) => args.execute(),

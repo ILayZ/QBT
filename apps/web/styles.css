@@ -67,3 +67,6 @@ a{color:var(--accent)}nav a{display:block;border-top:1px solid var(--line);paddi
 .rule-document [aria-invalid=true]{border-color:#b42318}
 .rule-document input[type=radio]{display:inline;width:auto;margin:0 .4rem 0 0;padding:0}
 .rule-document .field-error{display:block;font-size:.875rem;color:#b42318;margin-top:.35rem;overflow-wrap:anywhere}
+
+#search-options { min-inline-size: 0; }
+#search-request { display: block; width: 100%; resize: vertical; font: .9rem/1.5 ui-monospace, monospace; }

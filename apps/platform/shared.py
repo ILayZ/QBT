@@ -15,7 +15,7 @@ BINARY = Path(os.environ.get("QBT_BINARY", "target/release/qbt")).resolve()
 LOCAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
 MAX_DATASET_BYTES = 8 * 1024 * 1024
 DATASET_LABEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$"
-ARTIFACTS = {
+STANDARD_ARTIFACTS = {
     "report.html": "text/html",
     "orders.csv": "text/csv",
     "summary.json": "application/json",
@@ -77,6 +77,19 @@ def access_mode():
     if setting == "0" and bootstrapped:
         raise RuntimeError("The Local project has an owner; set QBT_SHARED_ACCESS=1")
     return setting == "1"
+
+
+ARTIFACTS = {**STANDARD_ARTIFACTS, "search.json": "application/json"}
+
+
+def max_search_trials():
+    try:
+        value = int(os.environ.get("QBT_MAX_SEARCH_TRIALS", "200"))
+    except ValueError:
+        value = 0
+    if not 1 <= value <= 10_000:
+        raise ValueError("QBT_MAX_SEARCH_TRIALS must be between 1 and 10000")
+    return value
 
 
 def project_quotas(shared_access):

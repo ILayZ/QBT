@@ -64,8 +64,9 @@ export function renderSettings(section, run, ruleCatalog) {
 
   const manifest = run.resolved_spec?.manifest;
   const spec = manifest?.spec;
+  const search = run.resolved_spec?.search;
   const {options} = run;
-  section.querySelector("p").hidden = Boolean(spec);
+  section.querySelector("p").hidden = Boolean(spec || search);
   const windows = spec ? manifest.windows : options.windows;
   const strategy = options.strategy === "all" ? "Compare all strategies" : options.strategy;
   addSetting(settings, "Strategy", options.rule?.name ?? strategy);
@@ -82,16 +83,23 @@ export function renderSettings(section, run, ruleCatalog) {
     }
     ruleView.hidden = false;
   }
-  addSetting(settings, "Evaluation", windows ? "Walk-forward" : "Full dataset");
-  addFields(settings, executionFields, spec?.config, options);
-  addFields(settings, budgetFields, spec?.budget, options);
+  addSetting(settings, "Evaluation", search ? "Parameter search" : windows ? "Walk-forward" : "Full dataset");
+  addFields(settings, executionFields, spec?.config ?? search?.config, options);
+  addFields(settings, budgetFields, spec?.budget ?? search?.budget, options);
   if (windows) {
     addSetting(settings, "History offset (30-day months)", windows.train_months);
     addSetting(settings, "Test length (30-day months)", windows.test_months);
     addSetting(settings, "Window step (30-day months)", windows.step_months);
   }
 
-  if (spec) {
+  if (search) {
+    const values = document.createElement("dl");
+    addSetting(values, "Search space", JSON.stringify(search.space));
+    addSetting(values, "Method", JSON.stringify(search.method));
+    addSetting(values, "Objective", JSON.stringify(search.objective));
+    addSetting(values, "Fixed parameters", JSON.stringify(search.fixed));
+    strategies.append(values);
+  } else if (spec) {
     for (const strategy of spec.strategies) {
       const [name, fields] = Object.entries(strategy)[0];
       const heading = document.createElement("h4");

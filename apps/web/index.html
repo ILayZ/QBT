@@ -32,11 +32,16 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <button type="button" id="validate-dataset" disabled>Validate and save dataset</button>
 <p id="validation-message" aria-live="polite"></p>
 <label for="evaluation">Evaluation</label>
-<select id="evaluation"><option value="standard">Full dataset</option><option value="windows">Walk-forward</option></select>
+<select id="evaluation"><option value="standard">Full dataset</option><option value="windows">Walk-forward</option><option value="search">Parameter search</option></select>
 <fieldset id="window-options" hidden disabled><legend>Windows (30-day months)</legend>
 <label>History offset <input id="train-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
 <label>Test length <input id="test-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
 <label>Window step <input id="step-months" type="number" min="1" max="4294967295" step="1" required value="1"></label>
+</fieldset>
+<fieldset id="search-options" hidden disabled><legend>Parameter search</legend>
+<label for="search-request">Search specification (JSON)</label>
+<textarea id="search-request" rows="8" aria-describedby="search-parameters"></textarea>
+<p id="search-parameters"></p>
 </fieldset>
 <p id="copy-note" aria-live="polite"></p>
 <label for="strategy">Strategy</label>
@@ -52,6 +57,14 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <p>Qualifying orders execute at the next hourly open.</p>
 </fieldset>
 <fieldset id="document-editor" disabled hidden><legend>Build a rule</legend>
+<div id="rule-draft-panel" hidden>
+<label for="rule-draft-prompt">Draft with AI</label>
+<textarea id="rule-draft-prompt" rows="3" maxlength="2000" aria-describedby="rule-draft-disclosure"></textarea>
+<p id="rule-draft-disclosure">Your request and the rule catalog go to the configured AI provider. Do not include secrets.</p>
+<button type="button" id="rule-draft-submit">Generate draft</button>
+<p id="rule-draft-status" role="status"></p>
+<ul id="rule-draft-notes"></ul>
+</div>
 <div id="document-editor-fields"></div>
 <p id="rule-validation-status" aria-live="polite"></p>
 <button type="button" id="download-rule">Download rule JSON</button>
@@ -106,6 +119,12 @@ Use ISO 8601 timestamps such as <code>2024-01-01T00:00:00Z</code>. QBT normalize
 <div class="comparison-scroll" tabindex="0"><table><thead><tr>
 <th>First test bar (UTC)</th><th>Last test bar (UTC)</th><th>Initial capital</th><th>Final equity</th><th>Return</th><th>Max drawdown</th>
 </tr></thead><tbody id="window-rows"></tbody></table></div>
+</section>
+<section class="comparison" id="search-result" aria-labelledby="search-title" hidden>
+<h2 id="search-title">Top parameter trials</h2>
+<div class="comparison-scroll" tabindex="0"><table><thead><tr>
+<th>Trial ID</th><th>Parameters</th><th>Score</th>
+</tr></thead><tbody id="search-rows"></tbody></table></div>
 </section>
 <section class="comparison" id="comparison" aria-labelledby="comparison-title" hidden>
 <h2 id="comparison-title">Strategy comparison</h2>
