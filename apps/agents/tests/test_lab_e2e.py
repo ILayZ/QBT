@@ -38,12 +38,31 @@ class AgentLabEndToEnd(unittest.TestCase):
             self.assertEqual(set(c["participants"]), {"agent", "dca", "rule"})
             funding = {x["metrics"]["contributed"] for x in c["participants"].values()}
             self.assertEqual(len(funding), 1)
+            recorded = c["participants"]["agent"]["events"]
+            actions = {e["bar"]: e["proposal"] for e in recorded if e["event"] in ("proposal", "decision")}
+            self.assertEqual([actions[i] for i in range(c["dataset"]["bars"])], c["spec"]["agent_actions"])
+            self.assertTrue(any(
+                e["bar"] == 29 and e["outcome"] == "idle" for e in recorded if e["event"] == "proposal"
+            ))
             g = json.loads(gate.read_bytes())
             self.assertFalse(g["automatic_promotion"])
             self.assertEqual(len(g["holdouts"]), 2)
             rendered = report.read_text(encoding="utf-8").lower()
             self.assertIn("agent lab", rendered)
             self.assertIn("holdout", rendered)
+            self.assertIn("training scores [0, 10)", rendered)
+            self.assertIn("independently funded account", rendered)
+            self.assertIn("outcome: <code>idle</code>", rendered)
+            alternate = json.loads((FIXTURE / "shadow-spec.json").read_text())
+            alternate["train"] = [1, 9]
+            alternate["holdouts"] = [[10, 19], [21, 29]]
+            alternate["thresholds"]["min_bars"] = 8
+            settings = folder / "alternate.json"
+            settings.write_text(json.dumps(alternate))
+            gate.write_bytes(run("lab_gate", "run", "--bars", bars, "--spec", settings))
+            self.assertEqual(json.loads(gate.read_bytes())["uncovered_ranges"], [[0, 1], [9, 10], [19, 21], [29, 30]])
+            gapped_html = run("lab_report", "--comparison", comparison, "--gate", gate).decode()
+            self.assertIn("Bars not evaluated by the gate:</strong> [0, 1), [9, 10), [19, 21), [29, 30)", gapped_html)
             for forbidden in ('<script', 'src="http', 'href="http', '@import'):
                 self.assertNotIn(forbidden, rendered)
 

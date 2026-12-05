@@ -10,7 +10,8 @@ from decimal import Decimal
 from html import escape
 from pathlib import Path
 
-from .lab import MAX_ARTIFACT_BYTES, MAX_EVENTS_PER_POLICY, read_input
+from .lab import COMPARISON_KIND, MAX_ARTIFACT_BYTES, MAX_EVENTS_PER_POLICY, SCHEMA_VERSION, read_input
+from .lab_gate import GATE_KIND, GATE_SCHEMA_VERSION, LEGACY_GATE_KIND, MAX_HOLDOUTS, uncovered_ranges
 from .paper import MAX_BARS, load_json
 
 POLICIES = ("dca", "rule", "agent")
@@ -22,7 +23,6 @@ METRICS = (
     ("fees", "Fees paid", False),
     ("twr", "Time-weighted return", True),
 )
-MAX_HOLDOUTS = 100
 DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,40})(?:\.[0-9]{1,128})?\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 STYLE = """
@@ -68,7 +68,11 @@ def _object(value: object, field: str) -> dict:
 def _text(value: object, field: str, limit: int = 160) -> str:
     if (
         not isinstance(value, str) or not 1 <= len(value) <= limit
-        or any(ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF for char in value)
+        or any(
+            code < 32 or 127 <= code <= 159 or 0xD800 <= code <= 0xDFFF
+            or code in (0x061C, 0x200E, 0x200F) or 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069
+            for code in map(ord, value)
+        )
     ):
         raise ValueError(f"{field} must be a valid bounded text field")
     return value
@@ -92,7 +96,8 @@ def _display_decimal(value: object, field: str, *, percent: bool = False) -> str
         # Decimal's scaleb uses the ambient context; move the point without
         # relying on its precision or ambient rounding.
         sign, digits, exponent = d.as_tuple()
-        return f"{Decimal((sign, digits, exponent + 2)):.2f}%"
+        whole, _, fraction = format(Decimal((sign, digits, exponent + 2)), "f").partition(".")
+        return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}%"
     return format(d, "f")
 
 
@@ -113,9 +118,11 @@ def _digest(value: object, field: str) -> str:
     return value
 
 
-def _check_version(document: dict, field: str) -> None:
-    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
+def _check_version(document: dict, field: str, current: int) -> int:
+    version = document.get("schema_version")
+    if type(version) is not int or version not in (1, current):
         raise ValueError(f"unsupported {field} schema version")
+    return version
 
 
 def _event_style(kind: str, event: dict) -> tuple[str, str]:
@@ -124,6 +131,8 @@ def _event_style(kind: str, event: dict) -> tuple[str, str]:
         return "forced", "Deadline"
     if "fill" in normalized or "execut" in normalized:
         return "fill", "Fill"
+    if kind == "proposal" and event.get("outcome") == "idle":
+        return "proposal", "Idle proposal"
     if "defer" in normalized or event.get("outcome") == "defer":
         return "defer", "Deferral"
     if "propos" in normalized or "decision" in normalized:
@@ -149,8 +158,8 @@ def _event_html(kind: str, event: dict) -> str:
 
 def _comparison(document: object) -> tuple[dict, str, dict, list[str], list[str]]:
     doc = _object(document, "comparison")
-    _check_version(doc, "comparison")
-    if doc.get("kind") != "qbt.agent_lab.comparison":
+    version = _check_version(doc, "comparison", SCHEMA_VERSION)
+    if doc.get("kind") != COMPARISON_KIND:
         raise ValueError("expected an Agent Lab comparison artifact")
     dataset = _object(doc.get("dataset"), "dataset")
     spec = _object(doc.get("spec"), "spec")
@@ -171,8 +180,6 @@ def _comparison(document: object) -> tuple[dict, str, dict, list[str], list[str]
         metrics = _object(participant.get("metrics"), f"{key} metrics")
         metric_rows = []
         for field, name, percent in METRICS:
-            if field == "twr" and field not in metrics:
-                continue
             formatted = _display_decimal(metrics.get(field), f"{key} {field}", percent=percent)
             metric_rows.append(f"<dt>{name}</dt><dd>{escape(formatted)}</dd>")
         cards.append(f"<article><h3>{LABELS[key]}</h3><dl>{''.join(metric_rows)}</dl></article>")
@@ -213,7 +220,7 @@ def _comparison(document: object) -> tuple[dict, str, dict, list[str], list[str]
             else '<td class="note">No recorded event</td>' for key in POLICIES
         ]
         timeline.append(f'<tr><th scope="row">Bar {bar}<br><time datetime="{ts}">{ts}</time></th>{"".join(cells)}</tr>')
-    return {"symbol": symbol, "bars": bar_count}, dataset_sha, spec, cards, timeline
+    return {"symbol": symbol, "bars": bar_count, "schema_version": version}, dataset_sha, spec, cards, timeline
 
 
 def _fingerprint_spec(spec: object) -> dict:
@@ -225,14 +232,15 @@ def _fingerprint_spec(spec: object) -> dict:
 
 def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar_count: int) -> str:
     doc = _object(document, "gate")
-    _check_version(doc, "gate")
-    if doc.get("kind") != "agent_lab_shadow_gate" or doc.get("automatic_promotion") is not False:
+    version = _check_version(doc, "gate", GATE_SCHEMA_VERSION)
+    expected_kind = GATE_KIND if version >= 2 else LEGACY_GATE_KIND
+    if doc.get("kind") != expected_kind or doc.get("automatic_promotion") is not False:
         raise ValueError("expected a shadow-only Agent Lab gate artifact")
     sha = _digest(doc.get("dataset_sha256"), "gate dataset hash")
     if comparison_sha != sha:
         raise ValueError("gate dataset hash does not match the comparison")
-    gate_spec = _object(doc.get("spec"), "gate spec").get("lab_spec")
-    if _fingerprint_spec(gate_spec) != _fingerprint_spec(comparison_spec):
+    gate_spec = _object(doc.get("spec"), "gate spec")
+    if _fingerprint_spec(gate_spec.get("lab_spec")) != _fingerprint_spec(comparison_spec):
         raise ValueError("gate lab spec does not match the comparison")
     selected = doc.get("selected")
     if not isinstance(selected, str) or selected not in ("rule", "agent"):
@@ -252,6 +260,24 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
     train_start, previous_end = [_index(x, "training window", bar_count) for x in train_window]
     if train_start >= previous_end:
         raise ValueError("training window is empty or reversed")
+    windows = [(train_start, previous_end)]
+    training = _object(train.get("scores"), "training scores")
+    training_rows = []
+    for policy in POLICIES:
+        scores = _object(training.get(policy), f"{policy} training scores")
+        cells = "".join(
+            f'<td>{_display_decimal(scores.get(key), f"{policy} training {key}", percent=percent)}</td>'
+            for key, _, percent in METRICS
+        )
+        training_rows.append(f'<tr><th scope="row">{LABELS[policy]}</th>{cells}</tr>')
+    headers = "".join(f'<th scope="col">{name}</th>' for _, name, _ in METRICS)
+    thresholds = _object(gate_spec.get("thresholds"), "gate thresholds")
+    advantage_limit = _display_decimal(thresholds.get("min_return_advantage"), "min_return_advantage", percent=True)
+    drawdown_limit = _display_decimal(
+        thresholds.get("min_drawdown_reduction"), "min_drawdown_reduction", percent=True,
+    )
+    shortfall_limit = _display_decimal(thresholds.get("max_return_shortfall"), "max_return_shortfall", percent=True)
+    minimum_bars = _index(thresholds.get("min_bars"), "minimum window size", bar_count)
     for h in holdouts:
         h = _object(h, "holdout")
         interval = h.get("window")
@@ -261,6 +287,7 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         if start >= end or start < previous_end:
             raise ValueError("holdout window is empty, reversed, or overlaps training/another holdout")
         previous_end = end
+        windows.append((start, end))
         passed = h.get("passed")
         if type(passed) is not bool:
             raise ValueError("holdout passed must be boolean")
@@ -280,11 +307,38 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         )
     if (verdict == "review") != all(passes):
         raise ValueError("gate verdict disagrees with its holdouts")
+    gaps = uncovered_ranges(windows, bar_count)
+    if version >= 2:
+        recorded = doc.get("uncovered_ranges")
+        if (
+            not isinstance(recorded, list) or recorded != gaps
+            or any(type(index) is not int for interval in recorded for index in interval)
+        ):
+            raise ValueError("gate uncovered ranges disagree with its windows")
+    omitted = ", ".join(f"[{start}, {end})" for start, end in gaps) if gaps else "None"
+    calendar = (
+        "Contribution dates stay aligned to the full-sample calendar; only contributions "
+        "that can complete within a window are included."
+        if version >= 2 else "Legacy gate: the contribution calendar restarted at each window."
+    )
     label = "Eligible for human review" if verdict == "review" else "Rejected on holdout"
     return (
         '<section aria-labelledby="gate"><h2 id="gate">Shadow gate</h2>'
         f'<p><strong>{label}</strong> · Selected on training: {LABELS[selected]}</p>'
-        '<p class="note">Positive deltas favor the challenger; both are percentage-point differences. '
+        '<p class="note">Each training or holdout window is resimulated from an independently funded account '
+        f'with no carried positions. {calendar} Results are not slices of the full-sample timeline.</p>'
+        '<p class="note">Training ranks the two challengers by TWR, then lower drawdown, then the rule on '
+        'an exact tie. DCA-relative pass criteria apply only on held-out data.</p>'
+        f'<p><strong>Bars not evaluated by the gate:</strong> {omitted}.</p>'
+        f'<h3>Training scores [{train_start}, {windows[0][1]})</h3>'
+        '<div class="scroll" tabindex="0" role="region" aria-label="Training scores"><table>'
+        f'<thead><tr><th scope="col">Policy</th>{headers}</tr></thead><tbody>{"".join(training_rows)}</tbody>'
+        '</table></div>'
+        '<h3>Holdout criteria</h3>'
+        f'<p>Minimum window: {minimum_bars} bars. Pass if TWR advantage is at least {advantage_limit}, '
+        f'or if drawdown reduction is at least {drawdown_limit} and TWR shortfall is no more than '
+        f'{shortfall_limit}. These thresholds and deltas are in percentage points.</p>'
+        '<p class="note">Positive deltas favor the challenger. '
         'This artifact does not authenticate precommitment and never promotes a policy.</p>'
         '<div class="scroll" tabindex="0" role="region" aria-label="Holdout results"><table>'
         '<thead><tr><th scope="col">Bars</th><th scope="col">DCA TWR</th>'
@@ -299,6 +353,10 @@ def render_report(comparison: object, gate: object | None = None) -> str:
     common, sha, spec, cards, timeline = _comparison(comparison)
     gate_content = _gate_html(gate, sha, spec, common["bars"]) if gate is not None else ""
     title = f"Agent Lab · {escape(common['symbol'])}"
+    legacy = (
+        '<p class="note">Legacy comparison: proposals with no pending contribution were not journaled. '
+        'Regenerate the comparison to show them.</p>' if common["schema_version"] == 1 else ""
+    )
     prov_fields = (
         ("initial_cash", "Initial cash"), ("contribution", "Contribution per cycle"),
         ("fee_fraction", "Fee"), ("slippage_fraction", "Slippage"), ("rule_dip_fraction", "Dip threshold"),
@@ -323,13 +381,16 @@ def render_report(comparison: object, gate: object | None = None) -> str:
         f'<div class="grid">{"".join(cards)}</div></section>{gate_content}'
         '<section aria-labelledby="timeline"><h2 id="timeline">Side-by-side decision timeline</h2>'
         f'<p class="note">{common["bars"]} bars with recorded events; indices are zero-based. '
-        'A decision is not a fill. A deadline enforces the comparison policy, not a broker order.</p>'
+        'An idle proposal has no pending contribution. A decision is not a fill. '
+        f'A deadline enforces the comparison policy, not a broker order.</p>{legacy}'
         '<div class="scroll" tabindex="0" role="region" aria-label="Decision timeline"><table class="timeline">'
         '<thead><tr><th scope="col">Bar / timestamp</th><th scope="col">Plain DCA</th>'
         '<th scope="col">Deferral rule</th><th scope="col">Recorded agent</th></tr></thead>'
         f'<tbody>{"".join(timeline)}</tbody></table></div></section>'
         '<section aria-labelledby="scope"><h2 id="scope">Provenance and scope</h2>'
-        f'{provenance}<p class="note">Read-only display of local research artifacts after structure validation. '
+        f'{provenance}<p class="note">Initial cash stays uninvested. Returns, drawdown and exposure are '
+        'measured on the whole account, so the cash reserve affects the holdout verdict.</p>'
+        '<p class="note">Read-only display of local research artifacts after structure validation. '
         'Use comparator replay for execution evidence and gate replay for holdout evidence. '
         'Paper simulation only; no model, broker, promotion, or market-data requests.</p></section>'
         '</main></body></html>\n'

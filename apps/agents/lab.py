@@ -5,7 +5,16 @@ import csv
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_DOWN, ROUND_HALF_EVEN, Decimal, localcontext
+from decimal import (
+    ROUND_DOWN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from pathlib import Path
 from sys import stdout
 
@@ -23,11 +32,12 @@ from .paper import (
     read_bars,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+COMPARISON_KIND = "qbt.agent_lab.comparison"
 MAX_DECISIONS_PER_POLICY = 50_000
 # Each bar has one observation, and can introduce at most one contribution
-# and one eventual fill/dust event per policy.
-MAX_EVENTS_PER_POLICY = 3 * MAX_BARS + MAX_DECISIONS_PER_POLICY
+# one eventual fill/dust, and one idle proposal per policy.
+MAX_EVENTS_PER_POLICY = 4 * MAX_BARS + MAX_DECISIONS_PER_POLICY
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_INPUT_BYTES = 2 * 1024 * 1024
 QUANTITY_STEP = Decimal("0.00000001")
@@ -66,7 +76,7 @@ def validate_bars(bars: list[Bar], data_sha: str) -> None:
         prior = bar.timestamp
 
 
-def _validate_spec(raw: object, size: int) -> dict:
+def validate_spec(raw: object, size: int) -> dict:
     if (
         not isinstance(raw, dict) or set(raw) != SPEC_FIELDS
         or type(raw.get("version")) is not int or raw["version"] != 1
@@ -92,7 +102,9 @@ def _validate_spec(raw: object, size: int) -> dict:
     return {**raw, "agent_actions": list(actions), **{key: decimal_text(value) for key, value in values.items()}}
 
 
-def _simulate(bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str) -> dict:
+def _simulate(
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool,
+) -> dict:
     n = len(bars)
     cash = Decimal(spec["initial_cash"])
     contribution = Decimal(spec["contribution"])
@@ -111,10 +123,9 @@ def _simulate(bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], p
     def emit(idx: int, kind: str, **fields: object) -> None:
         events.append({"bar": idx, "timestamp": bars[idx].time, "event": kind, **fields})
 
-    with localcontext() as ctx:
-        ctx.prec = 64
-        ctx.rounding = ROUND_HALF_EVEN
-        ctx.clear_traps()
+    with localcontext(Context(
+        prec=64, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow],
+    )):
         for i, bar in enumerate(bars):
             # External contributions arrive at the open. Isolate the previous-close
             # to current-open return before introducing the external cash.
@@ -165,11 +176,14 @@ def _simulate(bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], p
                 else ("buy" if bar.close <= bar.open * (ONE - rule_dip) else "defer") if policy == "rule"
                 else spec["agent_actions"][i]
             )
+            if audit_idle and not pending:
+                emit(i, "proposal", proposal=action, outcome="idle", reason="no_pending_contribution")
             held = []
             for item in pending:
                 forced = action == "defer" and i == item.due_at_close
                 approved = action == "buy" or forced
-                emit(i, "decision", contribution_bar=item.start, due_bar=item.due_at_close + 1, action=action,
+                emit(i, "decision", contribution_bar=item.start, due_bar=item.due_at_close + 1,
+                     **({} if audit_idle else {"action": action}),
                      proposal=action, outcome="buy" if approved else "defer",
                      reason="deadline" if forced else "policy",
                      execute_bar=i + 1 if approved else None)
@@ -198,23 +212,43 @@ def _simulate(bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], p
     return {"metrics": metrics, "events": events}
 
 
-def compare(bars: list[Bar], data_sha: str, spec: dict) -> dict:
+def contribution_schedule(size: int, spec: dict, start_bar: int) -> tuple[Contribution, ...]:
+    """Build the local schedule, keeping the contribution calendar on absolute bars."""
+    every = spec["every_bars"]
+    horizon = spec["max_deferral_bars"]
+    last_possible = size - horizon - 2
+    first = (-start_bar) % every
+    return tuple(Contribution(i, i + horizon) for i in range(first, last_possible + 1, every))
+
+
+def compare(bars: list[Bar], data_sha: str, spec: dict, *, start_bar: int = 0) -> dict:
     """Compare three isolated policies, returning a versioned offline artifact."""
+    return _compare(bars, data_sha, spec, SCHEMA_VERSION, start_bar)
+
+
+def _compare(bars: list[Bar], data_sha: str, spec: dict, schema_version: int, start_bar: int) -> dict:
     validate_bars(bars, data_sha)
-    spec = _validate_spec(spec, len(bars))
-    last_possible = len(bars) - spec["max_deferral_bars"] - 2
-    scheduled = tuple(
-        Contribution(i, i + spec["max_deferral_bars"]) for i in range(0, last_possible + 1, spec["every_bars"])
-    )
+    if type(start_bar) is not int or not 0 <= start_bar <= MAX_BARS - len(bars):
+        raise InvalidInput("start_bar must fit the bounded source bar indices")
+    spec = validate_spec(spec, len(bars))
+    scheduled = contribution_schedule(len(bars), spec, start_bar)
+    if not scheduled:
+        raise InvalidInput("window contains no aligned contribution with a complete deferral cycle")
     if len(scheduled) * (spec["max_deferral_bars"] + 1) > MAX_DECISIONS_PER_POLICY:
         raise InvalidInput(f"comparison may exceed {MAX_DECISIONS_PER_POLICY} decisions per policy")
     return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "qbt.agent_lab.comparison",
+        "schema_version": schema_version,
+        "kind": COMPARISON_KIND,
         "spec": spec,
-        "dataset": {"sha256": data_sha, "bars": len(bars), "first": bars[0].time, "last": bars[-1].time},
+        "dataset": {
+            "sha256": data_sha, "bars": len(bars), "first": bars[0].time, "last": bars[-1].time,
+            **({"start_bar": start_bar} if schema_version >= 2 else {}),
+        },
         "schedule": [{"bar": p.start, "due_bar": p.due_at_close + 1} for p in scheduled],
-        "participants": {policy: _simulate(bars, spec, scheduled, policy) for policy in ("dca", "rule", "agent")},
+        "participants": {
+            policy: _simulate(bars, spec, scheduled, policy, audit_idle=schema_version >= 2)
+            for policy in ("dca", "rule", "agent")
+        },
     }
 
 
@@ -238,7 +272,14 @@ def verify_report(bars: list[Bar], data_sha: str, report: bytes) -> bytes:
     artifact = load_json(report.decode("utf-8"))
     if not isinstance(artifact, dict) or not isinstance(artifact.get("spec"), dict):
         raise InvalidInput("report must be a versioned Agent Lab comparison")
-    encoded = encode_comparison(compare(bars, data_sha, artifact["spec"]))
+    version = artifact.get("schema_version")
+    if type(version) is not int or version not in (1, SCHEMA_VERSION):
+        raise InvalidInput("unsupported Agent Lab comparison schema version")
+    dataset = artifact.get("dataset")
+    if not isinstance(dataset, dict):
+        raise InvalidInput("comparison dataset must be an object")
+    start = dataset.get("start_bar") if version >= 2 else 0
+    encoded = encode_comparison(_compare(bars, data_sha, artifact["spec"], version, start))
     if encoded != report:
         raise InvalidInput("report does not match the dataset or deterministic replay")
     return encoded

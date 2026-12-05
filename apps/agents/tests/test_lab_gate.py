@@ -1,12 +1,15 @@
 """Chronological selection and exact replay tests for the Agent Lab gate."""
 
 import copy
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
-from apps.agents.lab_gate import encode, evaluate, verify
-from apps.agents.paper import Bar, InvalidInput
+from apps.agents.lab import compare
+from apps.agents.lab_gate import LEGACY_GATE_KIND, encode, evaluate, verify
+from apps.agents.paper import Bar, InvalidInput, read_bars
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 BARS = [Bar(START + timedelta(hours=i), Decimal(100 + i), Decimal(100 + i)) for i in range(12)]
@@ -48,9 +51,9 @@ class Fixture:
             8: {"dca": metrics("0.02", "0.1"), "rule": metrics("0.016", "0.07"), "agent": metrics("0.2", "0.04")},
         }
 
-    def __call__(self, bars, sha, spec):
+    def __call__(self, bars, sha, spec, *, start_bar):
         start = int((bars[0].timestamp - START).total_seconds() // 3600)
-        self.calls.append((start, len(bars), spec["agent_actions"], sha))
+        self.calls.append((start, len(bars), spec["agent_actions"], sha, start_bar))
         return {"schema_version": 1, "participants": {k: {"metrics": v} for k, v in self.scores[start].items()}}
 
 
@@ -106,6 +109,63 @@ class LabGateTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidInput, "strictly increase"):
             evaluate(bars, "a" * 64, SPEC, comparator=fixture)
         self.assertEqual(fixture.calls, [])
+
+    def test_reports_leading_internal_and_trailing_uncovered_bars(self):
+        bars = [Bar(START + timedelta(hours=i), Decimal(100), Decimal(100)) for i in range(20)]
+        spec = copy.deepcopy(SPEC)
+        spec["lab_spec"]["agent_actions"] = ["defer"] * len(bars)
+        spec["train"] = [1, 5]
+        spec["holdouts"] = [[7, 11], [14, 18]]
+        report = evaluate(bars, "a" * 64, spec)
+        self.assertEqual(report["uncovered_ranges"], [[0, 1], [5, 7], [11, 14], [18, 20]])
+        self.assertEqual(verify(bars, "a" * 64, encode(report)), encode(report))
+
+
+    def test_holdout_contributions_stay_on_full_sample_calendar(self):
+        bars = [Bar(START + timedelta(hours=i), Decimal(100), Decimal(100)) for i in range(25)]
+        spec = copy.deepcopy(SPEC)
+        spec["lab_spec"].update(every_bars=3, agent_actions=["defer"] * len(bars))
+        spec["train"] = [0, 7]
+        spec["holdouts"] = [[7, 15], [16, 25]]
+        schedule = []
+        full = compare(bars, "a" * 64, spec["lab_spec"])
+        full_bars = {p["bar"] for p in full["schedule"]}
+
+        def inspect(bars, sha, spec, *, start_bar):
+            artifact = compare(bars, sha, spec, start_bar=start_bar)
+            schedule.append([start_bar + p["bar"] for p in artifact["schedule"]])
+            return artifact
+
+        evaluate(bars, "a" * 64, spec, comparator=inspect)
+        self.assertEqual(schedule, [[0, 3], [9, 12], [18, 21]])
+        self.assertTrue(all(set(window) <= full_bars for window in schedule))
+        spec["lab_spec"]["every_bars"] = 25
+        with self.assertRaisesRegex(InvalidInput, "no aligned contribution"):
+            evaluate(bars, "a" * 64, spec)
+
+    def test_idle_cash_can_change_an_absolute_holdout_threshold_result(self):
+        fixture = Path(__file__).resolve().parents[1] / "examples" / "agent-lab"
+        bars, digest = read_bars(fixture / "bars.csv")
+        spec = json.loads((fixture / "shadow-spec.json").read_text())
+        spec["lab_spec"]["initial_cash"] = "100"
+        funded = evaluate(bars, digest, spec)
+        spec["lab_spec"]["initial_cash"] = "100000"
+        reserve_heavy = evaluate(bars, digest, spec)
+        self.assertEqual(funded["selected"], reserve_heavy["selected"])
+        self.assertTrue(funded["holdouts"][-1]["passed"])
+        self.assertFalse(reserve_heavy["holdouts"][-1]["passed"])
+
+    def test_training_ranks_challengers_even_if_dca_wins_training(self):
+        fixture = Fixture()
+        fixture.scores[0]["dca"]["twr"] = "0.2"
+        result = evaluate(BARS, "a" * 64, SPEC, comparator=fixture)
+        self.assertEqual(result["verdict"], "review")
+        self.assertEqual(result["selected"], "rule")
+        self.assertEqual(len(fixture.calls), 3)
+        # Aligned/legacy offsets are the same for this fixture's even windows.
+        result.update(schema_version=1, kind=LEGACY_GATE_KIND)
+        del result["uncovered_ranges"]
+        self.assertEqual(verify(BARS, "a" * 64, encode(result), comparator=fixture), encode(result))
 
     def test_exact_replay_rejects_tampered_metrics_or_different_source(self):
         fixture = Fixture()

@@ -8,13 +8,15 @@ from collections.abc import Callable
 from decimal import Decimal, localcontext
 from pathlib import Path
 
-from .lab import MAX_INPUT_BYTES, compare, read_input, validate_bars
+from .lab import MAX_INPUT_BYTES, compare, contribution_schedule, read_input, validate_bars, validate_spec
+from .lab import SCHEMA_VERSION as LAB_SCHEMA_VERSION
 from .paper import Bar, InvalidInput, decimal_text, hash_bytes, json_bytes, load_json, parse_decimal, read_bars
 
-_COMPARE_KEYS = {
-    "version", "symbol", "initial_cash", "contribution", "every_bars", "max_deferral_bars",
-    "fee_fraction", "slippage_fraction", "rule_dip_fraction", "agent_actions",
-}
+GATE_SCHEMA_VERSION = 2
+GATE_KIND = "qbt.agent_lab.shadow_gate"
+LEGACY_GATE_KIND = "agent_lab_shadow_gate"
+MAX_HOLDOUTS = 16
+
 _THRESHOLD_KEYS = {"min_bars", "min_return_advantage", "min_drawdown_reduction", "max_return_shortfall"}
 _METRICS = {"twr", "max_drawdown", "mean_exposure", "final_equity", "fees"}
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,40})(?:\.[0-9]{1,128})?")
@@ -38,8 +40,7 @@ def _window(raw: object, length: int, minimum: int, label: str) -> tuple[int, in
 def _metrics(comparison: dict, participant: str) -> dict[str, str]:
     try:
         values = comparison["participants"][participant]["metrics"]
-        result = {key: values[key] for key in _METRICS if key != "twr"}
-        result["twr"] = values["twr"]
+        result = {key: values[key] for key in _METRICS}
     except (KeyError, TypeError) as error:
         raise InvalidInput(f"missing comparator metrics for {participant}") from error
     if any(not isinstance(value, str) or _DECIMAL.fullmatch(value) is None for value in result.values()):
@@ -56,6 +57,7 @@ def _compute(
     bounds: tuple[int, int],
     lab_spec: dict,
     comparator: Callable,
+    schema_version: int,
 ) -> tuple[str, dict[str, dict[str, str]]]:
     start, end = bounds
     segment = bars[start:end]
@@ -66,10 +68,27 @@ def _compute(
         "bounds": [start, end],
         "bars": [[b.time, decimal_text(b.open), decimal_text(b.close)] for b in segment],
     }))
-    result = comparator(segment, digest, {**lab_spec, "agent_actions": lab_spec["agent_actions"][start:end]})
-    if not isinstance(result, dict) or type(result.get("schema_version")) is not int or result["schema_version"] != 1:
+    result = comparator(
+        segment, digest, {**lab_spec, "agent_actions": lab_spec["agent_actions"][start:end]},
+        start_bar=start if schema_version >= 2 else 0,
+    )
+    version = result.get("schema_version") if isinstance(result, dict) else None
+    if type(version) is not int or version not in (1, LAB_SCHEMA_VERSION):
         raise InvalidInput("unsupported comparator artifact version")
     return digest, {name: _metrics(result, name) for name in ("dca", "rule", "agent")}
+
+
+def uncovered_ranges(windows: list[tuple[int, int]], length: int) -> list[list[int]]:
+    """Find omitted half-open ranges in already validated, ordered windows."""
+    cursor = 0
+    gaps = []
+    for start, end in windows:
+        if start > cursor:
+            gaps.append([cursor, start])
+        cursor = end
+    if cursor < length:
+        gaps.append([cursor, length])
+    return gaps
 
 
 def evaluate(
@@ -80,20 +99,20 @@ def evaluate(
     comparator: Callable | None = None,
 ) -> dict:
     """Select one challenger on training data and assess it on every holdout."""
+    return _evaluate(bars, data_sha, spec, comparator, GATE_SCHEMA_VERSION)
+
+
+def _evaluate(
+    bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
+) -> dict:
     validate_bars(bars, data_sha)
     raw = _mapping(spec, {"version", "lab_spec", "train", "holdouts", "thresholds"}, "gate spec")
-    lab_spec = _mapping(raw["lab_spec"], _COMPARE_KEYS, "lab_spec")
-    if any(type(s["version"]) is not int or s["version"] != 1 for s in (raw, lab_spec)):
-        raise InvalidInput("unsupported gate or comparator spec version")
-    actions = lab_spec["agent_actions"]
-    if (not isinstance(actions, list) or len(actions) != len(bars)
-            or any(action not in ("buy", "defer") for action in actions)):
-        raise InvalidInput("lab_spec must have one buy/defer action per source bar")
+    if type(raw["version"]) is not int or raw["version"] != 1:
+        raise InvalidInput("unsupported gate spec version")
+    lab_spec = validate_spec(raw["lab_spec"], len(bars))
     limits = _mapping(raw["thresholds"], _THRESHOLD_KEYS, "thresholds")
     minimum = limits["min_bars"]
     horizon = lab_spec["max_deferral_bars"]
-    if type(horizon) is not int or horizon < 0:
-        raise InvalidInput("max_deferral_bars must be a nonnegative integer")
     if type(minimum) is not int or not max(3, horizon + 2) <= minimum <= len(bars):
         raise InvalidInput("min_bars must allow a full deferral cycle and at least three bars")
     advantage = parse_decimal(limits["min_return_advantage"], "min_return_advantage", positive=True)
@@ -104,24 +123,30 @@ def evaluate(
 
     train = _window(raw["train"], len(bars), minimum, "train")
     windows = raw["holdouts"]
-    if not isinstance(windows, list) or not 2 <= len(windows) <= 16:
-        raise InvalidInput("declare between two and sixteen holdouts")
+    if not isinstance(windows, list) or not 2 <= len(windows) <= MAX_HOLDOUTS:
+        raise InvalidInput(f"declare between two and {MAX_HOLDOUTS} holdouts")
     holdouts = [_window(item, len(bars), minimum, "holdout") for item in windows]
     for previous, following in zip([train, *holdouts[:-1]], holdouts, strict=True):
         if previous[1] > following[0]:
             raise InvalidInput("training and holdouts must be chronologically ordered and disjoint")
+    if schema_version >= 2:
+        for start, end in [train, *holdouts]:
+            if not contribution_schedule(end - start, lab_spec, start):
+                raise InvalidInput(f"window [{start}, {end}) has no aligned contribution with a complete cycle")
     if comparator is None:
         comparator = compare
 
     with localcontext() as ctx:
         ctx.prec = 200
-        train_sha, scores = _compute(bars, train, lab_spec, comparator)
+        train_sha, scores = _compute(bars, train, lab_spec, comparator, schema_version)
+        # Training ranks only the challengers. DCA-relative pass criteria are
+        # applied out of sample; exact ties favor the deterministic rule.
         selected = min(("rule", "agent"), key=lambda name: (
             -Decimal(scores[name]["twr"]), Decimal(scores[name]["max_drawdown"]), name != "rule",
         ))
         results = []
         for bounds in holdouts:
-            win_sha, win_scores = _compute(bars, bounds, lab_spec, comparator)
+            win_sha, win_scores = _compute(bars, bounds, lab_spec, comparator, schema_version)
             baseline, challenger = win_scores["dca"], win_scores[selected]
             gain = Decimal(challenger["twr"]) - Decimal(baseline["twr"])
             reduction = Decimal(baseline["max_drawdown"]) - Decimal(challenger["max_drawdown"])
@@ -144,14 +169,15 @@ def evaluate(
                 "reason": reason,
             })
     return {
-        "schema_version": 1,
-        "kind": "agent_lab_shadow_gate",
+        "schema_version": schema_version,
+        "kind": GATE_KIND if schema_version >= 2 else LEGACY_GATE_KIND,
         "dataset_sha256": data_sha,
         "spec": raw,
         "selected": selected,
         "verdict": "review" if all(item["passed"] for item in results) else "reject",
         "train": {"window": list(train), "dataset_sha256": train_sha, "scores": scores},
         "holdouts": results,
+        **({"uncovered_ranges": uncovered_ranges([train, *holdouts], len(bars))} if schema_version >= 2 else {}),
         "automatic_promotion": False,
     }
 
@@ -168,11 +194,17 @@ def verify(
     comparator: Callable | None = None,
 ) -> bytes:
     saved = load_json(report.decode("utf-8"))
-    if not isinstance(saved, dict) or saved.get("kind") != "agent_lab_shadow_gate":
+    if not isinstance(saved, dict):
         raise InvalidInput("not an Agent Lab gate report")
     if saved.get("dataset_sha256") != data_sha:
         raise InvalidInput("gate report dataset mismatch")
-    rebuilt = encode(evaluate(bars, data_sha, saved.get("spec"), comparator=comparator))
+    version = saved.get("schema_version")
+    if type(version) is not int or version not in (1, GATE_SCHEMA_VERSION):
+        raise InvalidInput("unsupported Agent Lab gate schema version")
+    expected_kind = LEGACY_GATE_KIND if version == 1 else GATE_KIND
+    if saved.get("kind") != expected_kind:
+        raise InvalidInput("not an Agent Lab gate report")
+    rebuilt = encode(_evaluate(bars, data_sha, saved.get("spec"), comparator, version))
     if rebuilt != report:
         raise InvalidInput("gate report differs from canonical offline reevaluation")
     return rebuilt

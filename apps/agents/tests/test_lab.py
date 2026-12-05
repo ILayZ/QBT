@@ -6,8 +6,9 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, DivisionByZero
 from pathlib import Path
+from unittest.mock import patch
 
 from apps.agents.lab import compare, verify_report
 from apps.agents.paper import Bar, InvalidInput, json_bytes
@@ -82,6 +83,43 @@ class AgentLabTests(unittest.TestCase):
         artifact["participants"]["dca"]["metrics"]["final_equity"] = "0"
         with self.assertRaises(InvalidInput):
             verify_report(self.bars, "a" * 64, json_bytes(artifact) + b"\n")
+
+    def test_idle_proposals_preserve_actions_without_changing_execution(self):
+        actions = ["defer", "defer", "buy", "buy", "defer"]
+        artifact = compare(self.bars, "a" * 64, spec(5, agent_actions=actions))
+        self.assertEqual(artifact["schema_version"], 2)
+        events = artifact["participants"]["agent"]["events"]
+        idle = [e for e in events if e["event"] == "proposal"]
+        self.assertEqual(
+            [(e["bar"], e["proposal"], e["outcome"]) for e in idle],
+            [(3, "buy", "idle"), (4, "defer", "idle")],
+        )
+        self.assertEqual([e["bar"] for e in events if e["event"] == "fill"], [2, 3])
+        artifact["schema_version"] = 1
+        del artifact["dataset"]["start_bar"]
+        for participant in artifact["participants"].values():
+            participant["events"] = [e for e in participant["events"] if e["event"] != "proposal"]
+            for event in participant["events"]:
+                if event["event"] == "decision":
+                    event["action"] = event["proposal"]
+        legacy = json_bytes(artifact) + b"\n"
+        self.assertEqual(verify_report(self.bars, "a" * 64, legacy), legacy)
+
+    def test_larger_idle_cash_dilutes_account_returns_and_exposure(self):
+        bars = bars_from([("10", "10"), ("10", "20"), ("20", "20")])
+        low, high = [
+            compare(bars, "a" * 64, spec(3, initial_cash=cash, max_deferral_bars=0))["participants"]["dca"]["metrics"]
+            for cash in ("100", "10000")
+        ]
+        self.assertEqual(low["gross_invested"], high["gross_invested"])
+        self.assertEqual(low["twr"], "0.5")
+        self.assertGreater(D(low["twr"]), D(high["twr"]))
+        self.assertGreater(D(low["mean_exposure"]), D(high["mean_exposure"]))
+
+    def test_arithmetic_fault_cannot_produce_a_replayable_artifact(self):
+        # Exercise the simulation context independently of spec validation.
+        with patch("apps.agents.lab.parse_decimal", return_value=D("-1")), self.assertRaises(DivisionByZero):
+            compare(self.bars, "a" * 64, spec(5))
 
     def test_bad_actions_and_incomplete_schedule_are_rejected(self):
         for bad in (
