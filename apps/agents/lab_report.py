@@ -10,7 +10,8 @@ from decimal import Decimal
 from html import escape
 from pathlib import Path
 
-from .paper import load_json
+from .lab import MAX_ARTIFACT_BYTES, MAX_EVENTS_PER_POLICY, read_input
+from .paper import MAX_BARS, load_json
 
 POLICIES = ("dca", "rule", "agent")
 LABELS = {"dca": "Plain DCA", "rule": "Deferral rule", "agent": "Recorded agent"}
@@ -21,9 +22,6 @@ METRICS = (
     ("fees", "Fees paid", False),
     ("twr", "Time-weighted return", True),
 )
-MAX_ARTIFACT_BYTES = 48 * 1024 * 1024
-MAX_BARS = 10000
-MAX_EVENTS_PER_POLICY = 55000
 MAX_HOLDOUTS = 100
 DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,40})(?:\.[0-9]{1,128})?\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -339,11 +337,7 @@ def render_report(comparison: object, gate: object | None = None) -> str:
 
 
 def _read(path: Path) -> object:
-    with path.open("rb") as file:
-        raw = file.read(MAX_ARTIFACT_BYTES + 1)
-    if len(raw) > MAX_ARTIFACT_BYTES:
-        raise ValueError("artifact exceeds the report input size limit")
-    return load_json(raw.decode("utf-8"))
+    return load_json(read_input(path, max_bytes=MAX_ARTIFACT_BYTES).decode("utf-8"))
 
 
 def main() -> None:

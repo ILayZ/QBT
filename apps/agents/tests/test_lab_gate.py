@@ -99,6 +99,14 @@ class LabGateTests(unittest.TestCase):
                     evaluate(BARS, "a" * 64, {**SPEC, key: value}, comparator=fixture)
                 self.assertEqual(fixture.calls, [])
 
+    def test_rejects_repeated_timestamps_across_window_boundaries(self):
+        bars = BARS[:]
+        bars[4] = Bar(bars[3].timestamp, bars[4].open, bars[4].close)
+        fixture = Fixture()
+        with self.assertRaisesRegex(InvalidInput, "strictly increase"):
+            evaluate(bars, "a" * 64, SPEC, comparator=fixture)
+        self.assertEqual(fixture.calls, [])
+
     def test_exact_replay_rejects_tampered_metrics_or_different_source(self):
         fixture = Fixture()
         original = evaluate(BARS, "a" * 64, copy.deepcopy(SPEC), comparator=fixture)

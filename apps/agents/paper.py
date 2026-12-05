@@ -78,8 +78,14 @@ class Bar:
         return self.timestamp.isoformat().replace("+00:00", "Z")
 
 
-def read_bars(path: Path) -> tuple[list[Bar], str]:
-    data = path.read_bytes()
+def read_bars(path: Path, *, max_bytes: int | None = None) -> tuple[list[Bar], str]:
+    if max_bytes is None:
+        data = path.read_bytes()
+    else:
+        with path.open("rb") as file:
+            data = file.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise InvalidInput("bars CSV exceeds the input size limit")
     rows = csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True)
     if next(rows, []) != ["timestamp", "open", "close"]:
         raise InvalidInput("bars header must be timestamp,open,close")

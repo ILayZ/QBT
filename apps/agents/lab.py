@@ -25,6 +25,11 @@ from .paper import (
 
 SCHEMA_VERSION = 1
 MAX_DECISIONS_PER_POLICY = 50_000
+# Each bar has one observation, and can introduce at most one contribution
+# and one eventual fill/dust event per policy.
+MAX_EVENTS_PER_POLICY = 3 * MAX_BARS + MAX_DECISIONS_PER_POLICY
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_INPUT_BYTES = 2 * 1024 * 1024
 QUANTITY_STEP = Decimal("0.00000001")
 METRIC_STEP = Decimal("0.000000000001")
 SPEC_FIELDS = {
@@ -39,7 +44,7 @@ class Contribution:
     due_at_close: int
 
 
-def _validate_bars(bars: list[Bar], data_sha: str) -> None:
+def validate_bars(bars: list[Bar], data_sha: str) -> None:
     if not isinstance(data_sha, str) or re.fullmatch(r"[a-f0-9]{64}", data_sha) is None:
         raise InvalidInput("data fingerprint must be SHA-256")
     if not 2 <= len(bars) <= MAX_BARS:
@@ -195,7 +200,7 @@ def _simulate(bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], p
 
 def compare(bars: list[Bar], data_sha: str, spec: dict) -> dict:
     """Compare three isolated policies, returning a versioned offline artifact."""
-    _validate_bars(bars, data_sha)
+    validate_bars(bars, data_sha)
     spec = _validate_spec(spec, len(bars))
     last_possible = len(bars) - spec["max_deferral_bars"] - 2
     scheduled = tuple(
@@ -213,12 +218,27 @@ def compare(bars: list[Bar], data_sha: str, spec: dict) -> dict:
     }
 
 
+def read_input(path: Path, *, max_bytes: int) -> bytes:
+    with path.open("rb") as file:
+        data = file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise InvalidInput("Agent Lab input exceeds the file size limit")
+    return data
+
+
+def encode_comparison(artifact: dict) -> bytes:
+    data = json_bytes(artifact) + b"\n"
+    if len(data) > MAX_ARTIFACT_BYTES:
+        raise InvalidInput("comparison exceeds the artifact size limit; use a shorter window")
+    return data
+
+
 def verify_report(bars: list[Bar], data_sha: str, report: bytes) -> bytes:
     """Reconstruct the exact artifact from its spec and unchanged input data."""
     artifact = load_json(report.decode("utf-8"))
     if not isinstance(artifact, dict) or not isinstance(artifact.get("spec"), dict):
         raise InvalidInput("report must be a versioned Agent Lab comparison")
-    encoded = json_bytes(compare(bars, data_sha, artifact["spec"])) + b"\n"
+    encoded = encode_comparison(compare(bars, data_sha, artifact["spec"]))
     if encoded != report:
         raise InvalidInput("report does not match the dataset or deterministic replay")
     return encoded
@@ -233,12 +253,12 @@ def main() -> None:
         child.add_argument(option, type=Path, required=True)
     args = parser.parse_args()
     try:
-        bars, digest = read_bars(args.bars)
+        bars, digest = read_bars(args.bars, max_bytes=MAX_INPUT_BYTES)
         if args.command == "run":
-            spec = load_json(args.spec.read_text(encoding="utf-8"))
-            data = json_bytes(compare(bars, digest, spec)) + b"\n"
+            spec = load_json(read_input(args.spec, max_bytes=MAX_INPUT_BYTES).decode("utf-8"))
+            data = encode_comparison(compare(bars, digest, spec))
         else:
-            data = verify_report(bars, digest, args.report.read_bytes())
+            data = verify_report(bars, digest, read_input(args.report, max_bytes=MAX_ARTIFACT_BYTES))
         stdout.buffer.write(data)
     except (ValueError, OSError, ArithmeticError, csv.Error, RecursionError) as exc:
         parser.exit(2, f"Agent Lab: {exc}\n")

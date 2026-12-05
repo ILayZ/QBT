@@ -30,6 +30,9 @@ python -m apps.agents.lab_report --comparison "$out/comparison.json" \
 Open `report.html` in a browser. The comparison and per-bar timelines refer
 to the full fixture; the train score and each held-out verdict are shown
 separately. The report is self-contained and sends no network requests.
+Lab CSV and specification files are capped at 2 MiB. Comparisons are limited
+to 10,000 bars, 50,000 decisions per policy, and 64 MiB of serialized output;
+use a shorter window if the comparison exceeds the limits.
 
 The same contributions enter three isolated ledgers: plain DCA buys at the
 next open, a deterministic dip rule can defer, and the recorded challenger

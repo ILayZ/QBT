@@ -8,6 +8,7 @@ from collections.abc import Callable
 from decimal import Decimal, localcontext
 from pathlib import Path
 
+from .lab import MAX_INPUT_BYTES, compare, read_input, validate_bars
 from .paper import Bar, InvalidInput, decimal_text, hash_bytes, json_bytes, load_json, parse_decimal, read_bars
 
 _COMPARE_KEYS = {
@@ -16,7 +17,6 @@ _COMPARE_KEYS = {
 }
 _THRESHOLD_KEYS = {"min_bars", "min_return_advantage", "min_drawdown_reduction", "max_return_shortfall"}
 _METRICS = {"twr", "max_drawdown", "mean_exposure", "final_equity", "fees"}
-_SHA = re.compile(r"[a-f0-9]{64}")
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,40})(?:\.[0-9]{1,128})?")
 
 
@@ -80,8 +80,7 @@ def evaluate(
     comparator: Callable | None = None,
 ) -> dict:
     """Select one challenger on training data and assess it on every holdout."""
-    if not isinstance(data_sha, str) or _SHA.fullmatch(data_sha) is None:
-        raise InvalidInput("invalid input dataset digest")
+    validate_bars(bars, data_sha)
     raw = _mapping(spec, {"version", "lab_spec", "train", "holdouts", "thresholds"}, "gate spec")
     lab_spec = _mapping(raw["lab_spec"], _COMPARE_KEYS, "lab_spec")
     if any(type(s["version"]) is not int or s["version"] != 1 for s in (raw, lab_spec)):
@@ -112,8 +111,6 @@ def evaluate(
         if previous[1] > following[0]:
             raise InvalidInput("training and holdouts must be chronologically ordered and disjoint")
     if comparator is None:
-        from .lab import compare
-
         comparator = compare
 
     with localcontext() as ctx:
@@ -190,11 +187,12 @@ def main() -> None:
         command.add_argument("--spec" if name == "run" else "--report", type=Path, required=True)
     args = parser.parse_args()
     try:
-        bars, digest = read_bars(args.bars)
+        bars, digest = read_bars(args.bars, max_bytes=MAX_INPUT_BYTES)
         if args.command == "run":
-            out = encode(evaluate(bars, digest, load_json(args.spec.read_text(encoding="utf-8"))))
+            spec = load_json(read_input(args.spec, max_bytes=MAX_INPUT_BYTES).decode("utf-8"))
+            out = encode(evaluate(bars, digest, spec))
         else:
-            out = verify(bars, digest, args.report.read_bytes())
+            out = verify(bars, digest, read_input(args.report, max_bytes=MAX_INPUT_BYTES))
         sys.stdout.buffer.write(out)
     except (OSError, ValueError, csv.Error, ArithmeticError, RecursionError) as error:
         parser.exit(2, f"lab gate: {error}\n")

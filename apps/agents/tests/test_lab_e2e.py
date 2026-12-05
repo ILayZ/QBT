@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 FIXTURE = Path("apps/agents/examples/agent-lab")
@@ -45,3 +46,48 @@ class AgentLabEndToEnd(unittest.TestCase):
             self.assertIn("holdout", rendered)
             for forbidden in ('<script', 'src="http', 'href="http', '@import'):
                 self.assertNotIn(forbidden, rendered)
+
+    def test_comparison_with_many_valid_deferrals_can_render(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            bars, settings, comparison, report = (
+                folder / name for name in ("bars.csv", "spec.json", "comparison.json", "report.html")
+            )
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            count = 8000
+            bars.write_text("timestamp,open,close\n" + "".join(
+                f"{(start + timedelta(hours=i)).isoformat()},10,10\n" for i in range(count)
+            ))
+            spec = json.loads((FIXTURE / "comparison-spec.json").read_text())
+            spec.update(every_bars=1, max_deferral_bars=5, agent_actions=["defer"] * count)
+            settings.write_text(json.dumps(spec))
+            with comparison.open("wb") as file:
+                subprocess.run(
+                    [sys.executable, "-m", "apps.agents.lab", "run",
+                     "--bars", bars, "--spec", settings], stdout=file, check=True,
+                )
+            artifact = json.loads(comparison.read_bytes())
+            self.assertGreater(len(artifact["participants"]["agent"]["events"]), 55_000)
+            del artifact
+            subprocess.run(
+                [sys.executable, "-m", "apps.agents.lab_report",
+                 "--comparison", comparison, "--output", report], check=True,
+            )
+            with report.open(encoding="utf-8") as file:
+                self.assertIn("Agent Lab", file.read(4096))
+            self.assertGreater(report.stat().st_size, 4096)
+
+    def test_oversized_inputs_exit_without_an_artifact(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "oversize"
+            path.touch()
+            with path.open("wb") as file:
+                file.truncate(3 * 1024 * 1024)
+            for module in ("lab", "lab_gate"):
+                result = subprocess.run(
+                    [sys.executable, "-m", f"apps.agents.{module}", "run",
+                     "--bars", FIXTURE / "bars.csv", "--spec", path], capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertIn(b"file size limit", result.stderr)
