@@ -164,34 +164,37 @@ def _observation(snapshot: Snapshot) -> str:
     )).decode("ascii")
 
 
-def _request(config: ModelConfig, observation: str) -> bytes:
+def _request(
+    config: ModelConfig, observation: str, *, instruction: str = INSTRUCTION,
+    schema: dict = INTENT_SCHEMA, name: str = "qbt_intent",
+) -> bytes:
     if config.provider == "openai":
         return json_bytes({
             "model": config.model,
             "messages": [
-                {"role": "system", "content": INSTRUCTION},
+                {"role": "system", "content": instruction},
                 {"role": "user", "content": observation},
             ],
             "max_completion_tokens": config.output_token_cap,
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "qbt_intent", "strict": True, "schema": INTENT_SCHEMA},
+                "json_schema": {"name": name, "strict": True, "schema": schema},
             },
             "n": 1,
             "stream": False,
         })
     return json_bytes({
         "model": config.model,
-        "system": INSTRUCTION,
+        "system": instruction,
         "messages": [{"role": "user", "content": observation}],
         "max_tokens": config.output_token_cap,
         "tools": [{
-            "name": "qbt_intent",
+            "name": name,
             "description": "Return one paper-only intent; this tool does not execute it.",
-            "input_schema": INTENT_SCHEMA,
+            "input_schema": schema,
             "strict": True,
         }],
-        "tool_choice": {"type": "tool", "name": "qbt_intent", "disable_parallel_tool_use": True},
+        "tool_choice": {"type": "tool", "name": name, "disable_parallel_tool_use": True},
         "stream": False,
     })
 
@@ -218,7 +221,7 @@ class _ModelRefused(ValueError):
     pass
 
 
-def _decode_intent(config: ModelConfig, data: dict) -> Proposal:
+def _decode_envelope(config: ModelConfig, data: dict, name: str) -> object:
     if config.provider == "openai":
         (choice,) = data["choices"]
         message = choice["message"]
@@ -231,9 +234,14 @@ def _decode_intent(config: ModelConfig, data: dict) -> Proposal:
         if data["stop_reason"] == "refusal":
             raise _ModelRefused
         (block,) = data["content"]
-        if data["stop_reason"] != "tool_use" or block["type"] != "tool_use" or block["name"] != "qbt_intent":
+        if data["stop_reason"] != "tool_use" or block["type"] != "tool_use" or block["name"] != name:
             raise ValueError("incomplete or unexpected tool response")
         intent = block["input"]
+    return intent
+
+
+def _decode_intent(config: ModelConfig, data: dict) -> Proposal:
+    intent = _decode_envelope(config, data, "qbt_intent")
     if not isinstance(intent, dict) or set(intent) != {"action", "weight"}:
         raise ValueError("invalid model intent envelope")
     if intent == {"action": "hold", "weight": None}:

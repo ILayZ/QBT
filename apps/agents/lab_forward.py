@@ -222,6 +222,8 @@ def record(path: Path, raw: object, *, clock: Callable[[], datetime] = _now) -> 
     with _connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         seal, origin = _get_registration(conn)
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='collector_config'").fetchone():
+            raise InvalidInput("manual records are disabled for a collector-configured journal")
         latest = conn.execute("SELECT slot, sha FROM capture ORDER BY slot DESC LIMIT 1").fetchone()
         slot, parent = (0, origin) if latest is None else (latest[0] + 1, latest[1])
         payload = _record_data(seal["plan"], slot, raw, _clock_utc(clock), parent)
