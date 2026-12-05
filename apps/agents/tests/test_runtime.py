@@ -1,0 +1,254 @@
+"""Offline and real PostgreSQL integration tests for the paper runtime."""
+
+import os
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import uuid4
+
+from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
+from apps.agents.venue_contract import VenueOrder, VenueUnavailable
+
+D = Decimal
+DSN = os.getenv("QBT_AGENTS_TEST_DSN")
+
+
+class FakeVenue:
+    def __init__(self):
+        self.orders = {}
+        self.submissions = []
+        self.failure = None
+
+    def submit(self, order):
+        self.submissions.append(order.client_order_id)
+        self.orders[order.client_order_id] = VenueOrder(
+            order.client_order_id, order.symbol, "open", D(0), venue_order_id="test-" + order.client_order_id,
+        )
+        if self.failure:
+            raise self.failure
+        return self.orders[order.client_order_id]
+
+    def lookup(self, client_order_id, symbol):
+        if client_order_id in self.orders:
+            return self.orders[client_order_id]
+        return None
+
+    def cancel(self, client_order_id, symbol):
+        if self.failure:
+            raise self.failure
+        result = replace(self.orders[client_order_id], status="canceled")
+        self.orders[client_order_id] = result
+        return result
+
+    def fill(self, client_id, status, quantity, average=None):
+        self.orders[client_id] = replace(
+            self.orders[client_id],
+            status=status,
+            filled_quantity=D(quantity),
+            average_fill_price=D(average) if average is not None else None,
+        )
+
+
+class RuntimePolicyTests(unittest.TestCase):
+    def test_fixed_precision_and_account_ownership(self):
+        conf = SessionConfig("BTC/USD", D("100.01"), D("20.012"), paper_account_id="sandbox-A")
+        self.assertEqual(conf.snapshot()["paper_account_id"], "sandbox-A")
+        self.assertNotIn("paper_account_id", replace(conf, paper_account_id=None).snapshot())
+        for amount in (D("NaN"), D("Infinity"), D("-1"), D("0.0000000000001")):
+            with self.subTest(amount=amount), self.assertRaises(GuardError):
+                replace(conf, cash=amount).snapshot()
+
+    def test_exact_cumulative_fill_and_order_limit(self):
+        session = {"config": {"symbol": "BTC/USD"}, "cash": D("100"), "position": D(0)}
+        row = dict(client_id="sample", side="buy", quantity=D("5"), limit_price=D("20"),
+                   filled=D(0), notional=D(0), venue_id=None)
+        result = VenueOrder("sample", "BTC/USD", "partially_filled", D("1.234567890123"), D("19.900000000001"))
+        state, filled, amount, cash, pos = PaperRuntime._validated_fill(session, row, result)
+        self.assertEqual((state, filled, pos), ("open", result.filled_quantity, result.filled_quantity))
+        self.assertEqual(amount, D("24.567901013448934567890123"))
+        self.assertEqual(cash, D("75.432098986551065432109877"))
+        with self.assertRaises(GuardError):
+            PaperRuntime._validated_fill(session, row, replace(result, average_fill_price=D("20.01")))
+
+
+@unittest.skipUnless(DSN, "set QBT_AGENTS_TEST_DSN to an isolated disposable PostgreSQL database")
+class RuntimePostgresTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.runtime = PaperRuntime(DSN)
+        cls.runtime.initialize()
+
+    def setUp(self):
+        self.sid = uuid4().hex
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100")))
+        self.lease = self.runtime.claim(self.sid, "worker-one")
+        self.venue = FakeVenue()
+
+    def obs(self, name="closed-1", *, ago=0):
+        return Observation(name, datetime.now(timezone.utc) - timedelta(seconds=ago), {"close": "20"})
+
+    def queue(self, qty, *, side="buy", price="20", observation=None):
+        return self.runtime.queue(self.lease, observation or self.obs(), side, D(qty), D(price))
+
+    def expire(self):
+        with self.runtime._transaction() as db:
+            db.execute("UPDATE agents_session SET lease_until=clock_timestamp() WHERE session_id=%s", (self.sid,))
+
+    def test_idempotent_reservation_pause_and_immutable_config(self):
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100")))
+        with self.assertRaises(GuardError):
+            self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("101"), D("100")))
+        obs = self.obs()
+        cid = self.queue("4", observation=obs)
+        self.assertEqual(self.queue("4", observation=obs), cid)
+        self.assertTrue(cid.isalnum())
+        self.assertLessEqual(len(cid), 32)
+        with self.assertRaises(GuardError):
+            self.queue("3", observation=obs)
+        with self.assertRaises(GuardError):
+            self.queue("2", observation=self.obs("closed-2"))
+        self.runtime.set_paused(self.sid, True)
+        self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+        self.assertEqual(self.venue.submissions, [])
+        self.runtime.set_paused(self.sid, False)
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), cid)
+
+    def test_dedicated_paper_account_cannot_be_shared(self):
+        key = "paper-" + uuid4().hex
+        config = SessionConfig("BTC/USD", D("100"), D("100"), paper_account_id=key)
+        self.runtime.create_session(self.sid + "A", config)
+        self.runtime.create_session(self.sid + "A", config)
+        with self.assertRaises(GuardError):
+            self.runtime.create_session(self.sid + "B", config)
+
+    def test_non_execution_decision_is_idempotent_and_fenced(self):
+        obs = self.obs()
+        self.assertFalse(self.runtime.observation_seen(self.sid, obs.id))
+        self.runtime.record_decision(self.lease, obs, {"action": "hold"}, "hold", "provider_timeout")
+        self.runtime.record_decision(self.lease, obs, {"action": "hold"}, "hold", "provider_timeout")
+        self.assertTrue(self.runtime.observation_seen(self.sid, obs.id))
+        with self.assertRaises(GuardError):
+            self.queue("1", observation=obs)
+        with self.assertRaises(GuardError):
+            self.runtime.record_decision(self.lease, obs, {"action": "hold"}, "hold", "different")
+        self.assertEqual([x["kind"] for x in self.runtime.journal(self.sid)].count("decision"), 1)
+
+    def test_worker_takeover_fences_previous_epoch(self):
+        with self.assertRaises(LeaseLost):
+            self.runtime.claim(self.sid, "worker-two")
+        cid = self.queue("4")
+        self.expire()
+        successor = self.runtime.claim(self.sid, "worker-two")
+        self.runtime.heartbeat(successor)
+        with self.assertRaises(LeaseLost):
+            self.runtime.dispatch_one(self.lease, self.venue)
+        with self.assertRaises(LeaseLost):
+            self.runtime.heartbeat(self.lease)
+        self.assertEqual(self.runtime.dispatch_one(successor, self.venue), cid)
+        self.runtime.release(successor)
+        with self.assertRaises(LeaseLost):
+            self.runtime.reconcile(successor, self.venue)
+
+    def test_crash_after_accept_recovers_without_resubmit(self):
+        cid = self.queue("4")
+        self.venue.failure = RuntimeError("simulate abrupt worker death after venue accepted")
+        with self.assertRaises(RuntimeError):
+            self.runtime.dispatch_one(self.lease, self.venue)
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "uncertain")
+        self.expire()
+        lease = self.runtime.claim(self.sid, "replacement")
+        self.assertIsNone(self.runtime.dispatch_one(lease, self.venue))
+        self.assertEqual(self.runtime.reconcile(lease, self.venue), 1)
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "open")
+        self.assertEqual(self.venue.submissions, [cid])
+
+    def test_ambiguous_dispatch_not_found_stays_paused(self):
+        cid = self.queue("4")
+        self.venue.failure = VenueUnavailable("mock timeout")
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), cid)
+        original = self.venue.orders.pop(cid)
+        self.assertEqual(self.runtime.reconcile(self.lease, self.venue), 0)
+        self.assertTrue(self.runtime.status(self.sid)["paused"])
+        with self.assertRaises(GuardError):
+            self.runtime.set_paused(self.sid, False)
+        self.venue.orders[cid] = original
+        self.assertEqual(self.runtime.reconcile(self.lease, self.venue), 1)
+        self.runtime.set_paused(self.sid, False)
+        self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+        self.assertEqual(self.venue.submissions, [cid])
+
+    def test_fill_reconciliation_ignores_duplicates_and_out_of_order_snapshots(self):
+        cid = self.queue("4")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.venue.fill(cid, "partially_filled", "2", "19")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.venue.fill(cid, "open", "0")
+        self.runtime.reconcile(self.lease, self.venue)
+        status = self.runtime.status(self.sid)
+        self.assertEqual((status["cash"], status["position"]), (D("62"), D("2")))
+        with self.assertRaises(GuardError):
+            self.queue("2", observation=self.obs("too-much"))
+        self.venue.fill(cid, "filled", "4", "19.5")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.reconcile(self.lease, self.venue)
+        status = self.runtime.status(self.sid)
+        self.assertEqual((status["cash"], status["position"]), (D("22"), D("4")))
+        sell = self.queue("3", side="sell", observation=self.obs("sell"))
+        with self.assertRaises(GuardError):
+            self.queue("2", side="sell", observation=self.obs("sell-overlap"))
+        self.assertTrue(self.runtime.cancel_order(self.lease, sell, self.venue))
+
+    def test_balance_and_venue_mismatch_fail_closed(self):
+        cid = self.queue("3")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.assertFalse(self.runtime.reconcile_balances(self.lease, D("99"), D("0")))
+        with self.assertRaises(GuardError):
+            self.runtime.set_paused(self.sid, False)
+        self.assertTrue(self.runtime.reconcile_balances(self.lease, D("100"), D("0")))
+        self.runtime.set_paused(self.sid, False)
+        self.venue.orders[cid] = replace(self.venue.orders[cid], symbol="OTHER")
+        self.assertEqual(self.runtime.reconcile(self.lease, self.venue), 0)
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
+        self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+
+    def test_open_order_lookup_failure_and_ambiguous_cancel_keep_pause(self):
+        cid = self.queue("3")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        original = self.venue.orders.pop(cid)
+        self.runtime.reconcile(self.lease, self.venue)
+        with self.assertRaises(GuardError):
+            self.runtime.set_paused(self.sid, False)
+        self.venue.orders[cid] = original
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.set_paused(self.sid, False)
+        self.runtime.set_paused(self.sid, True)
+        self.venue.failure = VenueUnavailable("timeout")
+        self.assertFalse(self.runtime.cancel_order(self.lease, cid, self.venue))
+        with self.assertRaises(GuardError):
+            self.runtime.set_paused(self.sid, False)
+        self.venue.failure = None
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertTrue(self.runtime.cancel_order(self.lease, cid, self.venue))
+        self.runtime.set_paused(self.sid, False)
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+
+    def test_stale_data_at_queue_and_dispatch_never_reaches_venue(self):
+        with self.assertRaises(GuardError):
+            self.queue("1", observation=self.obs("stale", ago=180))
+        with self.assertRaises(GuardError):
+            self.queue("1", observation=self.obs("future", ago=-90))
+        cid = self.queue("1")
+        with self.runtime._transaction() as db:
+            db.execute(
+                "UPDATE agents_order SET observed_at=clock_timestamp()-interval '10 minutes' WHERE client_id=%s",
+                (cid,),
+            )
+        self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+        self.assertEqual(self.venue.submissions, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,222 @@
+"""One guarded decision cycle for a dedicated paper account.
+
+The caller supplies a trusted, closed observation and dedicated balance snapshot.
+This module is not a continuous market-data scheduler and creates no credentials.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal, localcontext
+from hashlib import sha256
+from typing import Literal
+
+from .model_gateway import Failure
+from .paper import Bar, DecisionProvider, Proposal, Snapshot, decimal_text
+from .runtime import GuardError, Lease, LeaseLost, Observation, PaperRuntime
+from .venue_contract import PaperVenue
+
+ACTIVE = {"queued", "uncertain", "open", "partially_filled"}
+D = Decimal
+
+
+@dataclass(frozen=True)
+class PaperBalances:
+    account_id: str
+    cash: Decimal
+    quantity: Decimal
+
+
+@dataclass(frozen=True)
+class DecisionInput:
+    symbol: str
+    bar: Bar
+    bar_index: int
+    buy_limit: Decimal
+    sell_limit: Decimal
+    quote_time: datetime
+    market_open: bool
+
+
+@dataclass(frozen=True)
+class RiskLimits:
+    max_weight: Decimal
+    quantity_step: Decimal
+    price_step: Decimal
+    quote_age_seconds: int = 30
+
+
+@dataclass(frozen=True)
+class CycleResult:
+    state: Literal["hold", "reject", "queued", "waiting", "skipped"]
+    reason: str
+    client_order_id: str | None = None
+
+
+def _valid_decimal(v: object, *, positive: bool = True) -> bool:
+    return (
+        isinstance(v, Decimal)
+        and v.is_finite()
+        and (v > 0 if positive else v >= 0)
+        and v <= D("999999999999")
+        and -12 <= v.as_tuple().exponent <= 12
+    )
+
+
+def _aware(d: object) -> bool:
+    return isinstance(d, datetime) and d.utcoffset() is not None
+
+
+def _receipt(
+    provider, snapshot: Snapshot, *, runtime: PaperRuntime, lease: Lease, obs_id: str,
+) -> tuple[Proposal, dict]:
+    # The gateway receipt is deliberately reduced to bounded, named fields.
+    # Do not log raw prompts, provider responses, exception text or secrets.
+    def safe_hash(v):
+        return v if isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v) else None
+
+    try:
+        if callable(getattr(provider, "decide", None)):
+            budget = getattr(provider, "persistent_budget", None)
+            if budget is not None and not runtime.reserve_model_call(lease, obs_id, *budget):
+                return Proposal(None), {"provider_failed": True, "provider_budget_denied": True}
+            record = provider.decide(snapshot)
+            proposal = Proposal.from_value(record.proposal.as_record())
+            receipt = record.receipt
+            failure = getattr(receipt, "failure", None)
+            meta = {
+                "provider_request_sha256": safe_hash(getattr(receipt, "request_sha256", None)),
+                "provider_config_sha256": safe_hash(getattr(receipt, "config_sha256", None)),
+                "provider_failed": failure not in (None, "", "none"),
+                "provider_failure_reason": failure.value if isinstance(failure, Failure) else None,
+            }
+            return proposal, meta
+        return Proposal.from_value(provider.propose(snapshot)), {}
+    except Exception:
+        return Proposal(None), {"provider_failed": True}
+
+
+def run_cycle(
+    runtime: PaperRuntime,
+    lease: Lease,
+    venue: PaperVenue,
+    provider: DecisionProvider,
+    market: DecisionInput,
+    balances: PaperBalances,
+    limits: RiskLimits,
+    *,
+    now: datetime | None = None,
+) -> CycleResult:
+    """Evaluate one bar after the caller has reconciled orders and read fresh balances."""
+    use_wall_clock = now is None
+    now = datetime.now(timezone.utc) if use_wall_clock else now
+    if (
+        not isinstance(market.symbol, str)
+        or type(market.bar_index) is not int
+        or market.bar_index < 0
+        or not _aware(now)
+        or not _aware(market.bar.timestamp)
+        or not _aware(market.quote_time)
+        or type(market.market_open) is not bool
+        or not all(_valid_decimal(n) for n in (
+            market.bar.open, market.bar.close, market.buy_limit, market.sell_limit,
+            limits.quantity_step, limits.price_step,
+        ))
+        or not _valid_decimal(limits.max_weight, positive=False)
+        or limits.max_weight > 1
+        or type(limits.quote_age_seconds) is not int
+        or not 1 <= limits.quote_age_seconds <= 300
+        or not _valid_decimal(balances.cash, positive=False)
+        or not _valid_decimal(balances.quantity, positive=False)
+    ):
+        raise GuardError("invalid closed observation, account snapshot or risk limits")
+    session_id = lease.session_id
+    sess = runtime.status(session_id)
+    cfg = sess["config"]
+    if (
+        market.symbol != cfg["symbol"]
+        or not balances.account_id
+        or balances.account_id != cfg.get("paper_account_id")
+        or balances.account_id != getattr(venue, "paper_account_id", balances.account_id)
+    ):
+        raise GuardError("market or paper-account identity does not match the session")
+    if sess["paused"]:
+        return CycleResult("waiting", "paused")
+
+    if not market.market_open:
+        return CycleResult("waiting", "market_closed")
+    bar_age = (now - market.bar.timestamp).total_seconds()
+    quote_age = (now - market.quote_time).total_seconds()
+    if not 0 <= bar_age <= cfg["max_observation_age_seconds"] or not 0 <= quote_age <= limits.quote_age_seconds:
+        return CycleResult("waiting", "stale_or_future_data")
+    if market.quote_time < market.bar.timestamp or market.sell_limit > market.buy_limit:
+        return CycleResult("waiting", "inconsistent_quote")
+
+    states = {x["state"] for x in sess["orders"]}
+    if states & ACTIVE:
+        # Restart recovery reconciles external orders but does not silently send
+        # a queued order sized against an earlier quote. An operator can cancel
+        # the pending outbox entry and continue on a new closed bar.
+        return CycleResult("waiting", "outbox_or_order_pending")
+    if not runtime.reconcile_balances(lease, balances.cash, balances.quantity):
+        return CycleResult("waiting", "balance_mismatch")
+
+    time = market.bar.timestamp.astimezone(timezone.utc).isoformat()
+    obs_id = sha256(f"{market.symbol}|{time}".encode()).hexdigest()
+    if runtime.observation_seen(session_id, obs_id):
+        return CycleResult("skipped", "already_decided")
+    with localcontext() as ctx:
+        ctx.prec = 64
+        cash, quantity = sess["cash"], sess["position"]
+        equity = cash + quantity * market.bar.close
+        snap = Snapshot(market.symbol, market.bar_index, market.bar, cash, quantity, equity)
+        obs = Observation(obs_id, market.bar.timestamp, {
+            "symbol": market.symbol,
+            "bar_index": market.bar_index,
+            "open": decimal_text(market.bar.open),
+            "close": decimal_text(market.bar.close),
+            "cash": decimal_text(cash),
+            "quantity": decimal_text(quantity),
+            "equity": decimal_text(equity),
+            "buy_limit": decimal_text(market.buy_limit),
+            "sell_limit": decimal_text(market.sell_limit),
+            "quote_time": market.quote_time.astimezone(timezone.utc).isoformat(),
+            "policy_cap": decimal_text(limits.max_weight),
+        })
+        proposal, meta = _receipt(provider, snap, runtime=runtime, lease=lease, obs_id=obs_id)
+        intent = {**proposal.as_record(), **meta}
+
+        def halt(state, reason):
+            runtime.record_decision(lease, obs, intent, state, reason)
+            return CycleResult(state, reason)
+
+        if meta.get("provider_failure_reason") == Failure.USAGE_EXCEEDED.value:
+            return halt("hold", "model_usage_exceeded")
+        if meta.get("provider_failed"):
+            return halt("hold", "provider_failure")
+        quote_age_after_model = (datetime.now(timezone.utc) - market.quote_time).total_seconds()
+        if use_wall_clock and quote_age_after_model > limits.quote_age_seconds:
+            return halt("hold", "quote_expired_during_decision")
+        if proposal.target_weight is None:
+            return halt("hold", "policy_hold")
+        if proposal.target_weight > limits.max_weight:
+            return halt("reject", "weight_cap")
+        desired = (equity * proposal.target_weight / market.bar.close)
+        desired = (desired / limits.quantity_step).to_integral_value(rounding=ROUND_DOWN) * limits.quantity_step
+        delta = desired - quantity
+        size = (abs(delta) / limits.quantity_step).to_integral_value(rounding=ROUND_DOWN) * limits.quantity_step
+        if not size:
+            return halt("hold", "below_quantity_step")
+        side = "buy" if delta > 0 else "sell"
+        price = market.buy_limit if side == "buy" else market.sell_limit
+        if price % limits.price_step:
+            return halt("reject", "price_tick")
+        if side == "buy" and (quantity + size) * price > (cash + quantity * price) * limits.max_weight:
+            return halt("reject", "estimated_fill_weight_cap")
+        try:
+            cid = runtime.queue(lease, obs, side, size, price, intent)
+        except LeaseLost:
+            raise
+        except GuardError:
+            return halt("reject", "runtime_guard")
+    runtime.dispatch_one(lease, venue)
+    return CycleResult("queued", "approved", cid)

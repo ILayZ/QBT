@@ -1,0 +1,57 @@
+name: qbt-agents
+
+services:
+  agents-db:
+    image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    environment:
+      POSTGRES_USER: qbt_agents
+      POSTGRES_DB: qbt_agents
+      POSTGRES_PASSWORD_FILE: /run/secrets/agents_db_password
+    secrets: [agents_db_password]
+    volumes: [agents-db-data:/var/lib/postgresql/data]
+    networks: [agents-private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "qbt_agents", "-d", "qbt_agents"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    pids_limit: 96
+    restart: unless-stopped
+
+  supervisor:
+    build:
+      context: ../../..
+      dockerfile: apps/agents/deploy/Dockerfile
+    environment:
+      QBT_AGENTS_DB_HOST: agents-db
+      QBT_AGENTS_DB_PASSWORD_FILE: /run/secrets/agents_db_password
+      QBT_AGENTS_STATE_DIR: /var/lib/qbt-agents
+    secrets: [agents_db_password]
+    volumes: [agents-supervisor-state:/var/lib/qbt-agents]
+    networks: [agents-private]
+    depends_on:
+      agents-db:
+        condition: service_healthy
+    read_only: true
+    init: true
+    pids_limit: 48
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "apps.agents.deploy.supervisor", "health"]
+      interval: 3s
+      timeout: 2s
+      retries: 8
+
+networks:
+  agents-private:
+    internal: true
+
+volumes:
+  agents-db-data:
+  agents-supervisor-state:
+
+secrets:
+  agents_db_password:
+    file: ${QBT_AGENTS_SECRET_PATH:?Set QBT_AGENTS_SECRET_PATH to the private password file}

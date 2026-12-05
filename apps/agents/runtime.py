@@ -1,0 +1,628 @@
+"""Transactional, single-instrument paper order orchestration.
+
+The venue does not share a transaction with Postgres. A durable dispatch marker
+means "may have been submitted", even if a crash happened before sending it.
+"""
+
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, Inexact, localcontext
+from functools import wraps
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected
+
+OPEN = ("queued", "uncertain", "open")
+TERMINAL = ("filled", "canceled", "rejected")
+SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
+ZERO = Decimal(0)
+MAX_DECIMAL = Decimal("999999999999999999")
+SCALE = -12
+
+
+class GuardError(RuntimeError):
+    """The operation was declined without contacting the venue."""
+
+
+class LeaseLost(GuardError):
+    """A worker no longer owns the session."""
+
+
+def _identifier(value: object) -> str:
+    if not isinstance(value, str) or not SAFE_ID.fullmatch(value):
+        raise GuardError("invalid identifier")
+    return value
+
+
+def _amount(value: object, *, positive: bool = False) -> Decimal:
+    if (
+        not isinstance(value, Decimal)
+        or not value.is_finite()
+        or not ZERO <= value <= MAX_DECIMAL
+        or value.as_tuple().exponent < SCALE
+        or (positive and value == ZERO)
+    ):
+        raise GuardError("invalid fixed-precision amount")
+    return value
+
+
+def _exact(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with localcontext() as context:
+            context.prec = 96
+            context.traps[Inexact] = True
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+def _ttl(seconds: int) -> int:
+    if type(seconds) is not int or not 1 <= seconds <= 300:
+        raise GuardError("lease TTL must be 1..300 seconds")
+    return seconds
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    symbol: str
+    cash: Decimal
+    max_order_notional: Decimal
+    max_observation_age_seconds: int = 120
+    paper_account_id: str | None = None
+
+    def snapshot(self) -> dict:
+        if (
+            type(self.max_observation_age_seconds) is not int
+            or not 1 <= self.max_observation_age_seconds <= 86400
+        ):
+            raise GuardError("invalid observation age limit")
+        config = {
+            "symbol": _identifier(self.symbol),
+            "initial_cash": str(_amount(self.cash)),
+            "max_order_notional": str(_amount(self.max_order_notional, positive=True)),
+            "max_observation_age_seconds": self.max_observation_age_seconds,
+        }
+        if self.paper_account_id is not None:
+            config["paper_account_id"] = _identifier(self.paper_account_id)
+        return config
+
+
+@dataclass(frozen=True)
+class Observation:
+    id: str
+    observed_at: datetime
+    data: dict
+
+
+@dataclass(frozen=True)
+class Lease:
+    session_id: str
+    owner: str
+    epoch: int
+
+
+class PaperRuntime:
+    """Store operator state and drive one paper session using a fenced lease."""
+
+    def __init__(self, dsn: str):
+        self._dsn = dsn
+
+    @contextmanager
+    def _transaction(self):
+        # Offline fixture runs and their tests do not need a PostgreSQL driver.
+        import psycopg
+        from psycopg.rows import dict_row
+
+        with psycopg.connect(self._dsn, row_factory=dict_row) as conn:
+            yield conn
+
+    def initialize(self) -> None:
+        with self._transaction() as db:
+            db.execute(Path(__file__).with_suffix(".sql").read_text())
+
+    @staticmethod
+    def _audit(db, sid: str, kind: str, **payload: Any) -> None:
+        from psycopg.types.json import Jsonb
+
+        db.execute(
+            "INSERT INTO agents_journal (session_id, kind, payload) VALUES (%s, %s, %s)",
+            (sid, kind, Jsonb({"version": 1, **payload})),
+        )
+
+    @staticmethod
+    def _session(db, sid: str):
+        row = db.execute(
+            "SELECT *, clock_timestamp() AS db_now FROM agents_session "
+            "WHERE session_id = %s FOR UPDATE",
+            (sid,),
+        ).fetchone()
+        if row is None:
+            raise GuardError("unknown session")
+        return row
+
+    def create_session(self, session_id: str, config: SessionConfig) -> None:
+        from psycopg.types.json import Jsonb
+
+        sid, snapshot = _identifier(session_id), config.snapshot()
+        with self._transaction() as db:
+            added = db.execute(
+                "INSERT INTO agents_session (session_id,schema_version,config,cash,position) "
+                "VALUES (%s,1,%s,%s,0) ON CONFLICT DO NOTHING RETURNING session_id",
+                (sid, Jsonb(snapshot), config.cash),
+            ).fetchone()
+            if added:
+                self._audit(db, sid, "session_created", config=snapshot)
+            else:
+                existing = db.execute(
+                    "SELECT config FROM agents_session WHERE session_id=%s", (sid,)
+                ).fetchone()
+                if not existing:
+                    raise GuardError("dedicated paper account already belongs to another session")
+                if existing["config"] != snapshot:
+                    raise GuardError("session config is immutable")
+
+    def claim(self, session_id: str, owner: str, ttl_seconds: int = 30) -> Lease:
+        sid, owner = _identifier(session_id), _identifier(owner)
+        ttl = _ttl(ttl_seconds)
+        with self._transaction() as db:
+            self._session(db, sid)
+            r = db.execute(
+                "UPDATE agents_session SET lease_owner=%s, lease_epoch=lease_epoch+1, "
+                "lease_until=clock_timestamp()+make_interval(secs => %s) "
+                "WHERE session_id=%s AND (lease_until IS NULL OR lease_until<=clock_timestamp()) "
+                "RETURNING lease_epoch",
+                (owner, ttl, sid),
+            ).fetchone()
+            if r is None:
+                raise LeaseLost("session already leased")
+            return Lease(sid, owner, r["lease_epoch"])
+
+    def _fence(self, db, lease: Lease):
+        r = self._session(db, lease.session_id)
+        now = db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+        if (
+            r["lease_owner"] != lease.owner
+            or r["lease_epoch"] != lease.epoch
+            or r["lease_until"] is None
+            or r["lease_until"] <= now
+        ):
+            raise LeaseLost("lease expired or fenced out")
+        return {**r, "db_now": now}
+
+    def heartbeat(self, lease: Lease, ttl_seconds: int = 30) -> None:
+        ttl = _ttl(ttl_seconds)
+        with self._transaction() as db:
+            self._fence(db, lease)
+            db.execute(
+                "UPDATE agents_session SET lease_until=clock_timestamp()+make_interval(secs => %s) "
+                "WHERE session_id=%s",
+                (ttl, lease.session_id),
+            )
+
+    def release(self, lease: Lease) -> None:
+        with self._transaction() as db:
+            self._fence(db, lease)
+            db.execute(
+                "UPDATE agents_session SET lease_owner=NULL, lease_until=NULL WHERE session_id=%s",
+                (lease.session_id,),
+            )
+
+    def status(self, session_id: str) -> dict:
+        with self._transaction() as db:
+            session = self._session(db, _identifier(session_id))
+            orders = db.execute(
+                "SELECT client_id,state,side,quantity,limit_price,filled,venue_id,reconcile_needed "
+                "FROM agents_order WHERE session_id=%s ORDER BY client_id",
+                (session_id,),
+            ).fetchall()
+            return {**session, "orders": orders}
+
+    def journal(self, session_id: str) -> list[dict]:
+        with self._transaction() as db:
+            return db.execute(
+                "SELECT seq,recorded_at,kind,payload FROM agents_journal WHERE session_id=%s ORDER BY seq",
+                (_identifier(session_id),),
+            ).fetchall()
+
+    def _pause(self, db, sid: str, reason: str) -> None:
+        changed = db.execute(
+            "UPDATE agents_session SET paused=true,pause_reason=%s WHERE session_id=%s "
+            "AND (NOT paused OR pause_reason IS DISTINCT FROM %s) RETURNING session_id",
+            (reason, sid, reason),
+        ).fetchone()
+        if changed:
+            self._audit(db, sid, "paused", reason=reason)
+
+    def set_paused(self, session_id: str, paused: bool) -> None:
+        sid = _identifier(session_id)
+        if type(paused) is not bool:
+            raise GuardError("paused must be boolean")
+        with self._transaction() as db:
+            session = self._session(db, sid)
+            if paused:
+                # A manual pause must not clear an outstanding venue mismatch.
+                if not session["paused"]:
+                    self._pause(db, sid, "operator")
+                return
+            if self._uncertain(db, sid) or session["pause_reason"] in {
+                "venue_mismatch", "balance_mismatch",
+            }:
+                raise GuardError("reconcile uncertainty before unpausing")
+            db.execute(
+                "UPDATE agents_session SET paused=false,pause_reason=NULL WHERE session_id=%s",
+                (sid,),
+            )
+            self._audit(db, sid, "resumed", previous_reason=session["pause_reason"])
+
+    @staticmethod
+    def _uncertain(db, sid: str) -> bool:
+        return bool(
+            db.execute(
+                "SELECT 1 FROM agents_order WHERE session_id=%s "
+                "AND (state='uncertain' OR reconcile_needed) LIMIT 1", (sid,)
+            ).fetchone()
+        )
+
+    @staticmethod
+    def _fresh(session, observed_at: datetime) -> bool:
+        age = (session["db_now"] - observed_at).total_seconds()
+        return 0 <= age <= session["config"]["max_observation_age_seconds"]
+
+    @staticmethod
+    def _find(db, sid: str, client_id: str):
+        return db.execute(
+            "SELECT * FROM agents_order WHERE session_id=%s AND client_id=%s",
+            (sid, client_id),
+        ).fetchone()
+
+    @staticmethod
+    def _order(session, row) -> OrderIntent:
+        return OrderIntent(
+            client_order_id=row["client_id"],
+            symbol=session["config"]["symbol"],
+            side=row["side"],
+            quantity=row["quantity"],
+            limit_price=row["limit_price"],
+        )
+
+    def record_decision(
+        self, lease: Lease, observation: Observation, intent: dict, outcome: str, reason: str,
+    ) -> None:
+        """Journal an idempotent HOLD/rejection without creating an order."""
+        oid, sid = _identifier(observation.id), lease.session_id
+        if (
+            outcome not in ("hold", "reject")
+            or not isinstance(observation.observed_at, datetime)
+            or observation.observed_at.utcoffset() is None
+            or not isinstance(observation.data, dict)
+            or not isinstance(intent, dict)
+        ):
+            raise GuardError("invalid non-executable decision")
+        _identifier(reason)
+        payload = {
+            "observation_id": oid, "observed_at": observation.observed_at.isoformat(),
+            "observation": observation.data, "intent": intent, "risk": outcome, "reason": reason,
+        }
+        with self._transaction() as db:
+            self._fence(db, lease)
+            previous = self._decision(db, sid, oid)
+            if previous:
+                if previous["kind"] == "decision" and previous["payload"] == {"version": 1, **payload}:
+                    return
+                raise GuardError("observation identifier already has a different decision")
+            self._audit(db, sid, "decision", **payload)
+            if reason == "model_usage_exceeded":
+                # Commit the declined decision and durable circuit breaker
+                # together. A replacement gateway must not silently retry.
+                self._pause(db, sid, "model_usage_exceeded")
+
+    @staticmethod
+    def _decision(db, sid: str, oid: str):
+        return db.execute(
+            "SELECT kind,payload FROM agents_journal WHERE session_id=%s "
+            "AND kind IN ('decision','queued') AND payload->>'observation_id'=%s",
+            (sid, oid),
+        ).fetchone()
+
+    def reserve_model_call(
+        self, lease: Lease, observation_id: str, config_sha256: str,
+        amount_nano_usd: int, max_calls: int, max_nano_usd: int,
+    ) -> bool:
+        """Atomically reserve a bounded provider call before any network I/O."""
+        oid = _identifier(observation_id)
+        if (
+            not isinstance(config_sha256, str) or re.fullmatch(r"[a-f0-9]{64}", config_sha256) is None
+            or any(type(x) is not int or not 1 <= x <= 10**15
+                   for x in (amount_nano_usd, max_calls, max_nano_usd))
+        ):
+            raise GuardError("invalid pinned model budget")
+        sid = lease.session_id
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            if session["paused"] or self._uncertain(db, sid) or self._decision(db, sid, oid):
+                return False
+            total = db.execute(
+                "SELECT count(*) AS calls, coalesce(sum((payload->>'amount')::numeric),0) AS spent, "
+                "bool_or(payload->>'config'<>%s) AS different, "
+                "bool_or(payload->>'observation_id'=%s) AS already_reserved "
+                "FROM agents_journal WHERE session_id=%s AND kind='model_reserved'",
+                (config_sha256, oid, sid),
+            ).fetchone()
+            if (
+                total["different"] or total["already_reserved"] or total["calls"] >= max_calls
+                or total["spent"] + amount_nano_usd > max_nano_usd
+            ):
+                return False
+            self._audit(db, sid, "model_reserved", observation_id=oid, config=config_sha256, amount=amount_nano_usd)
+            return True
+
+    def observation_seen(self, session_id: str, observation_id: str) -> bool:
+        with self._transaction() as db:
+            return self._decision(db, _identifier(session_id), _identifier(observation_id)) is not None
+
+    @_exact
+    def queue(
+        self,
+        lease: Lease,
+        observation: Observation,
+        side: str,
+        quantity: Decimal,
+        limit_price: Decimal,
+        intent: dict | None = None,
+    ) -> str:
+        """Reserve assets and enqueue an already-sized limit order, atomically."""
+        qty, limit = _amount(quantity, positive=True), _amount(limit_price, positive=True)
+        oid, sid = _identifier(observation.id), lease.session_id
+        if (
+            side not in ("buy", "sell")
+            or not isinstance(observation.observed_at, datetime)
+            or observation.observed_at.utcoffset() is None
+            or not isinstance(observation.data, dict)
+            or (intent is not None and not isinstance(intent, dict))
+        ):
+            raise GuardError("invalid order or observation")
+        cid = "qbt" + sha256(f"{sid}\0{oid}".encode()).hexdigest()[:29]
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            existing = self._find(db, sid, cid)
+            if existing is not None:
+                old = db.execute(
+                    "SELECT payload FROM agents_journal "
+                    "WHERE session_id=%s AND kind='queued' AND payload->>'client_order_id'=%s",
+                    (sid, cid),
+                ).fetchone()["payload"]
+                if (
+                    (existing["side"], existing["quantity"], existing["limit_price"], existing["observed_at"])
+                    != (side, qty, limit, observation.observed_at)
+                    or old["observation"] != observation.data
+                    or old["intent"] != intent
+                ):
+                    raise GuardError("observation identifier already has a different decision")
+                return cid
+            if self._decision(db, sid, oid):
+                raise GuardError("observation identifier already has a non-executable decision")
+            if session["paused"] or self._uncertain(db, sid):
+                raise GuardError("session paused or reconciliation required")
+            if not self._fresh(session, observation.observed_at):
+                raise GuardError("observation is stale or future-dated")
+            if qty * limit > Decimal(session["config"]["max_order_notional"]):
+                raise GuardError("order notional exceeds cap")
+            buy, sell = self._reservations(db, sid)
+            if (side == "buy" and qty * limit > session["cash"] - buy) or (
+                side == "sell" and qty > session["position"] - sell
+            ):
+                raise GuardError("insufficient unreserved assets")
+            db.execute(
+                "INSERT INTO agents_order "
+                "(client_id,session_id,observation_id,observed_at,side,quantity,limit_price,state) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued')",
+                (cid, sid, oid, observation.observed_at, side, qty, limit),
+            )
+            self._audit(
+                db, sid, "queued", client_order_id=cid, observation_id=oid,
+                observed_at=observation.observed_at.isoformat(), observation=observation.data,
+                intent=intent, side=side, quantity=str(qty), limit_price=str(limit), risk="allow",
+            )
+            return cid
+
+    @staticmethod
+    def _reservations(db, sid):
+        row = db.execute(
+            "SELECT coalesce(sum((quantity-filled)*limit_price) FILTER (WHERE side='buy'),0) AS buy, "
+            "coalesce(sum(quantity-filled) FILTER (WHERE side='sell'),0) AS sell "
+            "FROM agents_order WHERE session_id=%s AND state=ANY(%s)",
+            (sid, list(OPEN)),
+        ).fetchone()
+        return row["buy"], row["sell"]
+
+    def dispatch_one(self, lease: Lease, venue: PaperVenue) -> str | None:
+        """Send at most one queued order. Never automatically retry a dispatch."""
+        sid = lease.session_id
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            if session["paused"] or self._uncertain(db, sid):
+                return None
+            row = db.execute(
+                "SELECT * FROM agents_order WHERE session_id=%s AND state='queued' "
+                "ORDER BY observed_at,client_id LIMIT 1", (sid,)
+            ).fetchone()
+            if row is None:
+                return None
+            cid = row["client_id"]
+            if not self._fresh(session, row["observed_at"]):
+                db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
+                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+                return None
+            db.execute("UPDATE agents_order SET state='uncertain' WHERE client_id=%s", (cid,))
+            self._audit(db, sid, "dispatch_marked", client_order_id=cid)
+        # Second transaction: retain the session lock while submitting, so
+        # pause/takeover cannot interleave with the irreversible venue call.
+        # The venue adapter is required to have a short network timeout.
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            current = self._find(db, sid, cid)
+            if session["paused"] or current["state"] != "uncertain":
+                return None
+            if not self._fresh(session, row["observed_at"]):
+                db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
+                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+                return None
+            order = self._order(session, current)
+            try:
+                reply = venue.submit(order)
+            except VenueRejected:
+                reply = VenueOrder(cid, order.symbol, "rejected", ZERO)
+            except VenueError:
+                self._fence(db, lease)
+                self._pause(db, sid, "dispatch_uncertain")
+                return cid
+            self._fence(db, lease)
+            self._apply(db, session, current, reply)
+        return cid
+
+    def reconcile(self, lease: Lease, venue: PaperVenue) -> int:
+        """Resolve ambiguous and active orders using their stable client IDs."""
+        sid = lease.session_id
+        with self._transaction() as db:
+            self._fence(db, lease)
+            ids = [
+                r["client_id"] for r in db.execute(
+                    "SELECT client_id FROM agents_order WHERE session_id=%s AND state IN ('uncertain','open') "
+                    "ORDER BY observed_at,client_id",
+                    (sid,),
+                ).fetchall()
+            ]
+        accepted = 0
+        for cid in ids:
+            with self._transaction() as db:
+                session = self._fence(db, lease)
+                row = self._find(db, sid, cid)
+                if row["state"] not in ("uncertain", "open"):
+                    continue
+                try:
+                    reply = venue.lookup(cid, session["config"]["symbol"])
+                except VenueError:
+                    reply = None
+                self._fence(db, lease)
+                if reply is None:
+                    # Even a successful 404 does not prove a timed-out POST will never arrive.
+                    db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+                    if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
+                        self._pause(db, sid, "dispatch_uncertain")
+                else:
+                    accepted += self._apply(db, session, row, reply)
+        return accepted
+
+    def cancel_order(self, lease: Lease, client_id: str, venue: PaperVenue) -> bool:
+        """Explicit operator action distinct from pausing new submissions."""
+        sid, cid = lease.session_id, _identifier(client_id)
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            row = self._find(db, sid, cid)
+            if row is None:
+                raise GuardError("unknown order")
+            if row["state"] in TERMINAL:
+                return row["state"] == "canceled"
+            if row["state"] == "uncertain":
+                raise GuardError("reconcile dispatch before canceling")
+            if row["state"] == "queued":
+                db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
+                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="operator")
+                return True
+            if row["reconcile_needed"]:
+                raise GuardError("reconcile previous venue operation before canceling")
+            try:
+                reply = venue.cancel(cid, session["config"]["symbol"])
+            except VenueError:
+                self._fence(db, lease)
+                db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+                if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
+                    self._pause(db, sid, "cancel_uncertain")
+                return False
+            self._fence(db, lease)
+            return self._apply(db, session, row, reply) and reply.status == "canceled"
+
+    def reconcile_balances(self, lease: Lease, cash: Decimal, position: Decimal) -> bool:
+        """Verify account state supplied by a trusted dedicated paper-account poll."""
+        cash, position = _amount(cash), _amount(position)
+        sid = lease.session_id
+        with self._transaction() as db:
+            current = self._fence(db, lease)
+            matched = (cash, position) == (current["cash"], current["position"])
+            self._audit(db, sid, "balance_check", matched=matched, cash=str(cash), position=str(position))
+            if not matched:
+                if current["pause_reason"] != "venue_mismatch":
+                    self._pause(db, sid, "balance_mismatch")
+            elif current["pause_reason"] == "balance_mismatch":
+                db.execute(
+                    "UPDATE agents_session SET pause_reason='balance_reconciled' WHERE session_id=%s", (sid,)
+                )
+            return matched
+
+    def _apply(self, db, session, row, reply: VenueOrder) -> bool:
+        sid, cid = row["session_id"], row["client_id"]
+        try:
+            update = self._validated_fill(session, row, reply)
+        except (AttributeError, GuardError):
+            self._pause(db, sid, "venue_mismatch")
+            self._audit(db, sid, "venue_result_rejected", client_order_id=cid)
+            return False
+        if update is None:
+            return not row["reconcile_needed"] and row["state"] != "uncertain"
+        state, filled, notional, cash, position = update
+        venue_id = reply.venue_order_id or row["venue_id"]
+        if not row["reconcile_needed"] and (state, filled, notional, venue_id) == (
+            row["state"], row["filled"], row["notional"], row["venue_id"],
+        ):
+            return True
+        db.execute(
+            "UPDATE agents_order SET state=%s,filled=%s,notional=%s,venue_id=%s,reconcile_needed=false "
+            "WHERE client_id=%s",
+            (state, filled, notional, venue_id, cid),
+        )
+        db.execute(
+            "UPDATE agents_session SET cash=%s,position=%s WHERE session_id=%s",
+            (cash, position, sid),
+        )
+        self._audit(db, sid, "venue_update", client_order_id=cid, state=state,
+                    filled_quantity=str(filled), fill_notional=str(notional), venue_order_id=venue_id)
+        return True
+
+    @staticmethod
+    @_exact
+    def _validated_fill(session, row, reply: VenueOrder):
+        if (
+            reply.client_order_id != row["client_id"]
+            or reply.symbol != session["config"]["symbol"]
+            or reply.status not in ("open", "partially_filled", *TERMINAL)
+            or (reply.venue_order_id is not None and _identifier(reply.venue_order_id) != reply.venue_order_id)
+            or (row["venue_id"] and reply.venue_order_id and row["venue_id"] != reply.venue_order_id)
+        ):
+            raise GuardError("venue identity or state mismatch")
+        filled = _amount(reply.filled_quantity)
+        if filled > row["quantity"] or (reply.status == "filled") != (filled == row["quantity"]):
+            raise GuardError("venue quantity mismatch")
+        if reply.status == "rejected" and filled:
+            raise GuardError("rejected venue order has a fill")
+        if filled < row["filled"]:
+            if reply.status in TERMINAL:
+                raise GuardError("terminal report would roll back fills")
+            return None  # Out-of-order nonterminal snapshot.
+        notional = filled * _amount(reply.average_fill_price, positive=True) if filled else ZERO
+        delta_qty, delta_cash = filled - row["filled"], notional - row["notional"]
+        if delta_cash < ZERO or (not delta_qty and delta_cash):
+            raise GuardError("venue cumulative fill disagreement")
+        buy = row["side"] == "buy"
+        limit = delta_qty * row["limit_price"]
+        if delta_qty and (not delta_cash or (buy and delta_cash > limit) or (not buy and delta_cash < limit)):
+            raise GuardError("venue fill violates order limit")
+        cash = session["cash"] + (-delta_cash if buy else delta_cash)
+        position = session["position"] + (delta_qty if buy else -delta_qty)
+        if cash < ZERO or position < ZERO:
+            raise GuardError("venue fill violates ledger balance")
+        return ("open" if reply.status == "partially_filled" else reply.status), filled, notional, cash, position
