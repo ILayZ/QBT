@@ -82,3 +82,54 @@ same shifted action stream. The evidence also includes the registration,
 receipt times, per-observation and chained digests, reported costs, and hashes
 of the other exported files. Capture costs are logged separately from the
 simulation's trading fees and slippage.
+
+## Collect proposals from a model
+
+`lab_collector` turns a **trusted closed-bar packet** into a model proposal.
+It doesn't fetch the feed or place orders. A feed adapter or scheduler supplies
+the packet and invokes one bounded tick per closed bar. The collector uses
+direct TLS to the existing OpenAI or Anthropic gateways, pins a single dated
+model for each journal, and requires exactly `{"action":"buy"}` or
+`{"action":"defer"}`. The user message carries only the current closed bar;
+there is no broker, tool execution, or future data. Put research instructions
+in the separately supplied prompt file, not in the feed.
+
+1. Preregister with the dated model ID and SHA-256 of the UTF-8 prompt file.
+2. Before the first open, configure the same journal once with the provider,
+   model and spend settings. The config has the fields of
+   [ModelConfig](model_gateway.py). Set `max_calls` and
+   `max_reserved_nano_usd` to cover the whole preregistered run. Configuration
+   rejects a partial budget or a request cap too small for the prompt and a
+   maximum-sized observation. Price inputs are operator-supplied nano-USD per
+   token, not lookup results.
+3. At each close, supply JSON with exactly `feed_id`, `symbol`, `bar_open`,
+   `bar_close`, `open` and `close`. Match the preregistered symbol/feed and
+   next slot; timestamps are canonical UTC and prices are positive decimal
+   strings. The trusted feed adapter must verify that the candle is final.
+   Provide the corresponding provider key to the collector process via
+   `QBT_LAB_MODEL_API_KEY`; never write it into a config or capture file.
+
+```sh
+python -m apps.agents.lab_collector configure --journal capture.sqlite3 --config model.json --prompt prompt.txt
+python -m apps.agents.lab_collector collect --journal capture.sqlite3 --input closed-bar.json --prompt prompt.txt
+python -m apps.agents.lab_collector audit --journal capture.sqlite3 > collector-audit.json
+```
+
+The collector reserves one slot and its maximum estimated cost in SQLite
+**before** sending a request. Concurrent invocations and restarts do not
+resend a reserved slot. A successful reply writes the capture and receipt in
+the same transaction. A timeout, invalid reply, or missed deadline never
+writes a synthetic defer. The command exits 3 on a failed model attempt and
+2 on rejected input. After ambiguous process death, audit reports `reserved`:
+the request may have been sent. Restart with a new future experiment rather
+than retrying the affected run. A provider might charge for a timed-out
+request. The cap bounds locally authorized reservations, not provider billing;
+preflight token sizing is a conservative byte estimate and usage is checked
+afterward. Audit shows usage where available, estimated cost, reservation and
+request digest. The capture rounds estimated USD cost up to the recorder's
+eight-decimal precision. Keep the audit alongside the offline export.
+
+Manual records are disabled once the collector is configured. Completed
+journals still export and replay through the original offline commands with
+no credentials or model calls. Neither adapter has been exercised against a
+paid model in this test suite.
