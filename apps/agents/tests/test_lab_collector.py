@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -189,13 +188,21 @@ collect(Path(sys.argv[1]), packet(0), PROMPT, KEY, clock=receipt(0), transport=l
         finally:
             event.set()
 
-    def test_budget_is_pinned_and_survives_restart(self):
-        self.initialize(replace(CONFIG, max_calls=1))
+    def test_preflight_rejects_partial_budget_or_request_cap_without_sealing(self):
+        forward.register(self.path, {**plan(), "model_id": CONFIG.model, "prompt_sha256": hash_bytes(PROMPT)},
+                         clock=self.prestart)
+        for config, reason in (
+            (replace(CONFIG, max_calls=N - 1), "cover all"),
+            (replace(CONFIG, max_reserved_nano_usd=N * CONFIG.reservation - 1), "cover all"),
+            (replace(CONFIG, max_request_bytes=128), "request exceeds"),
+            (replace(CONFIG, input_token_cap=256), "request exceeds"),
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(InvalidInput, reason):
+                collector.configure(self.path, config, PROMPT, clock=self.prestart)
+        collector.configure(self.path, CONFIG, PROMPT, clock=self.prestart)
+        with self.assertRaisesRegex(InvalidInput, "already sealed"):
+            collector.configure(self.path, replace(CONFIG, timeout_seconds=1), PROMPT, clock=self.prestart)
         self.capture()
-        with self.assertRaisesRegex(InvalidInput, "budget exhausted"):
-            self.capture(1)
-        with self.assertRaises((InvalidInput, sqlite3.Error)):
-            collector.configure(self.path, CONFIG, PROMPT, clock=self.prestart)
         self.assertEqual(len(collector.audit(self.path)["attempts"]), 1)
 
     def test_anthropic_transport_accepts_only_the_lab_schema(self):

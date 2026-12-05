@@ -36,12 +36,20 @@ def _prompt_text(prompt: bytes) -> str:
     return instruction
 
 
+def _request_body(config: gateway.ModelConfig, instruction: str, observation: dict) -> bytes:
+    body = gateway._request(config, json_bytes(observation).decode("ascii"),
+                            instruction=instruction, schema=SCHEMA, name=NAME)
+    if len(body) > config.max_request_bytes or len(body) + 128 > config.input_token_cap:
+        raise InvalidInput("request exceeds the configured byte or estimated input token cap")
+    return body
+
+
 def configure(
     path: Path, config: gateway.ModelConfig, prompt: bytes, *,
     clock: Callable[[], datetime] = forward._now,
 ) -> dict:
     """Freeze local request and budget settings before the first bar opens."""
-    _prompt_text(prompt)
+    instruction = _prompt_text(prompt)
     body = json_bytes(asdict(config))
     with forward._connect(path) as conn:
         conn.execute("PRAGMA synchronous=FULL")
@@ -50,12 +58,23 @@ def configure(
         plan = seal["plan"]
         if config.model != plan["model_id"] or hash_bytes(prompt) != plan["prompt_sha256"]:
             raise InvalidInput("model or prompt differs from registration")
-        if config.reservation > config.max_reserved_nano_usd:
-            raise InvalidInput("budget cannot cover one bounded model call")
+        slots = forward._bar_size(plan)
+        if config.max_calls < slots or slots * config.reservation > config.max_reserved_nano_usd:
+            raise InvalidInput(f"budget must cover all {slots} registered slots")
+        # UTC timestamps have fixed width, and canonical prices cannot exceed
+        # 12 integer and 8 fraction digits (paper.FIXED_DECIMAL).
+        max_price = "999999999999.99999999"
+        _request_body(config, instruction, {
+            "feed_id": plan["feed_id"], "symbol": plan["gate"]["lab_spec"]["symbol"],
+            "bar_open": plan["start"], "bar_close": plan["end"],
+            "open": max_price, "close": max_price,
+        })
         if conn.execute("SELECT 1 FROM capture LIMIT 1").fetchone():
             raise InvalidInput("a capture already exists; collector cannot take over")
         if forward._clock_utc(clock) >= forward._parse_stamp(plan["start"]):
             raise InvalidInput("configure before the first bar opens")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='collector_config'").fetchone():
+            raise InvalidInput("collector configuration is already sealed")
         conn.execute("CREATE TABLE collector_config (id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL)")
         conn.execute("INSERT INTO collector_config VALUES (1, ?)", (body,))
         conn.execute("""CREATE TABLE collector_attempt (
@@ -165,10 +184,7 @@ def collect(
             field: decimal_text(parse_decimal(observation[field], field, positive=True))
             for field in ("open", "close")
         }}
-        body = gateway._request(config, json_bytes(observed).decode("ascii"),
-                                instruction=instruction, schema=SCHEMA, name=NAME)
-        if len(body) > config.max_request_bytes or len(body) + 128 > config.input_token_cap:
-            raise InvalidInput("request exceeds the configured byte or estimated input token cap")
+        body = _request_body(config, instruction, observed)
         if conn.execute("SELECT 1 FROM collector_attempt WHERE slot=?", (slot,)).fetchone():
             raise InvalidInput("slot already attempted; inspect the audit, do not retry")
         if slot >= config.max_calls or (slot + 1) * config.reservation > config.max_reserved_nano_usd:

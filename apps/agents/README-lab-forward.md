@@ -98,8 +98,10 @@ in the separately supplied prompt file, not in the feed.
 2. Before the first open, configure the same journal once with the provider,
    model and spend settings. The config has the fields of
    [ModelConfig](model_gateway.py). Set `max_calls` and
-   `max_reserved_nano_usd` to cover the full plan if completion is required.
-   Price inputs are operator-supplied nano-USD per token, not lookup results.
+   `max_reserved_nano_usd` to cover the whole preregistered run. Configuration
+   rejects a partial budget or a request cap too small for the prompt and a
+   maximum-sized observation. Price inputs are operator-supplied nano-USD per
+   token, not lookup results.
 3. At each close, supply JSON with exactly `feed_id`, `symbol`, `bar_open`,
    `bar_close`, `open` and `close`. Match the preregistered symbol/feed and
    next slot; timestamps are canonical UTC and prices are positive decimal
