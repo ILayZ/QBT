@@ -95,6 +95,7 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(replayed, subprocess.check_output(command, timeout=10))
         self.assertEqual(len(self.calls), N)
         self.assertEqual(evidence["reported_total_cost_usd"], "0.0001296")
+        self.assertEqual(evidence["rows"][0]["observation"]["bar_close"], packet(0)["bar_close"])
 
     def test_no_network_for_early_wrong_input_or_manual_override(self):
         self.initialize()
@@ -130,6 +131,52 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(rows[0]["state"], "captured")
 
+    def test_rolled_back_configuration_never_allows_an_inflight_collect(self):
+        forward.register(self.path, {**plan(), "model_id": CONFIG.model, "prompt_sha256": hash_bytes(PROMPT)},
+                         clock=self.prestart)
+        paused, release, collect_started = threading.Event(), threading.Event(), threading.Event()
+        stamps = iter((START - STEP, START))
+
+        def configure_clock():
+            value = next(stamps)
+            if value == START:
+                paused.set()
+                if not release.wait(5):
+                    raise AssertionError("configuration not released")
+            return value
+
+        setup_errors, capture_errors = [], []
+
+        def configure():
+            try:
+                collector.configure(self.path, CONFIG, PROMPT, clock=configure_clock)
+            except InvalidInput as exc:
+                setup_errors.append(str(exc))
+
+        def collect():
+            collect_started.set()
+            try:
+                self.capture()
+            except InvalidInput as exc:
+                capture_errors.append(str(exc))
+
+        setup = threading.Thread(target=configure)
+        capturing = threading.Thread(target=collect)
+        setup.start()
+        try:
+            self.assertTrue(paused.wait(2))
+            capturing.start()
+            self.assertTrue(collect_started.wait(2))
+        finally:
+            release.set()
+            setup.join(timeout=5)
+            if capturing.ident is not None:
+                capturing.join(timeout=5)
+        self.assertEqual(setup_errors, ["first bar opened before collector configuration"])
+        self.assertEqual(capture_errors, ["configure this journal before collecting"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(forward.status(self.path, clock=receipt(0))["captured"], 0)
+
     def test_process_death_leaves_reservation_and_never_resends(self):
         self.initialize()
         code = """
@@ -150,6 +197,9 @@ collect(Path(sys.argv[1]), packet(0), PROMPT, KEY, clock=receipt(0), transport=l
     def test_failures_do_not_create_actions(self):
         cases = [
             (lambda *a: response(action="sell"), "invalid_response"),
+            (lambda *a: response(choices=[{
+                "finish_reason": "stop", "message": {"refusal": "test refusal"},
+            }]), "refused"),
             (lambda *a: response(usage={"prompt_tokens": 9000, "completion_tokens": 8}), "usage_exceeded"),
             (lambda *a: response(model="other"), "model_mismatch"),
             (lambda *a: HttpResponse(429, b'throttled'), "rate_limited"),
@@ -167,6 +217,38 @@ collect(Path(sys.argv[1]), packet(0), PROMPT, KEY, clock=receipt(0), transport=l
                     self.capture()
                 with self.assertRaisesRegex(InvalidInput, "incomplete"):
                     forward.export(self.path)
+
+    def test_transport_failures_are_distinguished_without_leaking_details(self):
+        for exc, category in ((OSError(KEY), "provider_error"), (RuntimeError(KEY), "unexpected_transport_error")):
+            with self.subTest(category=category):
+                self.path = self.root / (category + ".sqlite3")
+                self.initialize()
+
+                def transport(*args, exc=exc):
+                    raise exc
+
+                row = self.capture(transport=transport)
+                self.assertEqual(row["failure"], category)
+                self.assertNotIn(KEY.encode(), self.path.read_bytes())
+                self.assertNotIn(KEY, json.dumps(collector.audit(self.path)))
+                self.assertNotIn("proposal", row)
+
+    def test_clock_regression_and_expired_slot_do_not_capture(self):
+        self.initialize()
+        with self.assertRaises(forward.SlotExpired):
+            self.capture(clock=lambda: START + 2 * STEP)
+        self.assertEqual(self.calls, [])
+        now = receipt(0)()
+
+        def transport(*args):
+            nonlocal now
+            now = START
+            return response(action="buy")
+
+        row = self.capture(clock=lambda: now, transport=transport)
+        self.assertEqual(row["failure"], "clock_regressed")
+        self.assertNotIn("proposal", row)
+        self.assertEqual(forward.status(self.path, clock=receipt(0))["captured"], 0)
 
     def test_late_response_and_timeout(self):
         self.initialize()

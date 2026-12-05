@@ -1,6 +1,7 @@
 """One bounded model attempt per preregistered Agent Lab capture slot."""
 
 import argparse
+import http.client
 import os
 import re
 import sqlite3
@@ -56,6 +57,9 @@ def configure(
         conn.execute("BEGIN IMMEDIATE")
         seal, origin = forward._get_registration(conn)
         plan = seal["plan"]
+        start = forward._parse_stamp(plan["start"])
+        if forward._clock_utc(clock) >= start:
+            raise InvalidInput("configure before the first bar opens")
         if config.model != plan["model_id"] or hash_bytes(prompt) != plan["prompt_sha256"]:
             raise InvalidInput("model or prompt differs from registration")
         slots = forward._bar_size(plan)
@@ -71,15 +75,14 @@ def configure(
         })
         if conn.execute("SELECT 1 FROM capture LIMIT 1").fetchone():
             raise InvalidInput("a capture already exists; collector cannot take over")
-        if forward._clock_utc(clock) >= forward._parse_stamp(plan["start"]):
-            raise InvalidInput("configure before the first bar opens")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='collector_config'").fetchone():
             raise InvalidInput("collector configuration is already sealed")
         conn.execute("CREATE TABLE collector_config (id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL)")
         conn.execute("INSERT INTO collector_config VALUES (1, ?)", (body,))
         conn.execute("""CREATE TABLE collector_attempt (
             slot INTEGER PRIMARY KEY CHECK(slot>=0), receipt BLOB NOT NULL)""")
-        if forward._clock_utc(clock) >= forward._parse_stamp(plan["start"]):
+        # DDL and lock acquisition can span the start boundary; do not seal a late setup.
+        if forward._clock_utc(clock) >= start:
             raise InvalidInput("first bar opened before collector configuration")
         conn.commit()
     return {"registration_sha256": origin, "config_sha256": hash_bytes(body)}
@@ -114,9 +117,11 @@ def _exchange(
             result.append(transport(host, path, headers, body, remaining, config.max_response_bytes))
         except TimeoutError:
             result.append("timeout")
-        except Exception:
-            # Never log vendor exceptions; they can contain credentials.
+        except (OSError, http.client.HTTPException):
             result.append("provider_error")
+        except Exception:
+            # Record an implementation fault without logging details that may contain credentials.
+            result.append("unexpected_transport_error")
 
     worker = threading.Thread(target=send, daemon=True)
     try:
@@ -129,6 +134,8 @@ def _exchange(
     response = result[0]
     if isinstance(response, str):
         return None, None, None, response
+    if not isinstance(response, gateway.HttpResponse):
+        return None, None, None, "unexpected_transport_error"
     if response.status != 200:
         return None, None, None, "rate_limited" if response.status == 429 else "provider_error"
     if len(response.body) > config.max_response_bytes:
@@ -215,9 +222,10 @@ def collect(
                        finished_at=forward._stamp(finished), input_tokens=used_in,
                        output_tokens=used_out, estimated_cost_nano_usd=cost_nano)
         if not failure:
-            # Recorder accepts up to 8 decimal places. Round the estimate up to that scale.
-            pennies = (cost_nano + 9) // 10
-            cost = f"{pennies // 100_000_000}.{pennies % 100_000_000:08d}"
+            # One recorder unit (10^-8 USD) is 10 nano-USD. Round up to that unit.
+            units = (cost_nano + 9) // 10
+            cost = f"{units // 100_000_000}.{units % 100_000_000:08d}"
+            # Recorder derives and stores bar_close from the registered cadence and bar_open.
             packet = {**{field: plan[field] for field in forward.IDENTITY},
                       **{field: observed[field] for field in ("bar_open", "open", "close")},
                       "proposal": action, "cost_usd": cost}
