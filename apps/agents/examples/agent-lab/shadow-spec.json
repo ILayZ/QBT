@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "lab_spec": {
+    "version": 1,
+    "symbol": "DEMO",
+    "initial_cash": "1000",
+    "contribution": "100",
+    "every_bars": 3,
+    "max_deferral_bars": 2,
+    "fee_fraction": "0.001",
+    "slippage_fraction": "0.0005",
+    "rule_dip_fraction": "0.025",
+    "agent_actions": [
+      "defer",
+      "buy",
+      "defer",
+      "defer",
+      "defer",
+      "buy",
+      "defer",
+      "buy",
+      "defer",
+      "buy",
+      "buy",
+      "defer",
+      "defer",
+      "defer",
+      "defer",
+      "buy",
+      "buy",
+      "defer",
+      "buy",
+      "defer",
+      "defer",
+      "defer",
+      "buy",
+      "defer",
+      "buy",
+      "defer",
+      "defer",
+      "defer",
+      "buy",
+      "buy"
+    ]
+  },
+  "train": [
+    0,
+    10
+  ],
+  "holdouts": [
+    [
+      10,
+      20
+    ],
+    [
+      20,
+      30
+    ]
+  ],
+  "thresholds": {
+    "min_bars": 10,
+    "min_return_advantage": "0.005",
+    "min_drawdown_reduction": "0.005",
+    "max_return_shortfall": "0.005"
+  }
+}
