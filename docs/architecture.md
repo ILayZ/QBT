@@ -16,6 +16,10 @@ The [platform service guide](../apps/platform/README.md) documents the deployed 
 
 Single and comparison runs preserve signal-at-close and next-open-fill timing. Compared strategies have independent accounts. Ledgers record fills and skips, fees, budget effects and cash. Existing fixed-parameter window evaluation starts each test with fresh capital; indicators warm up on the preceding train bars. Undefined ratios are null in JSON. HTML, summaries, equity, ledgers and replay manifests are outputs of the same simulation. User-defined named bar rules already run through the CLI and platform. Keep the [existing rule example](../examples/close-above-open.json) as a compatibility fixture.
 
+## Paper-first agents direction
+
+Build agents as a separate application in this monorepo. Existing QBT components stay independent, while the agents application uses QBT for historical replay and baselines. Agent proposals never place orders directly: deterministic risk and a paper-only executor own that boundary. See [agent MVP architecture](agents-mvp.md) for boundaries, invariants, rollout and linked work.
+
 ## Research architecture decision
 
 The November 29 comparison covered NautilusTrader, QuantConnect/LEAN, VectorBT, Freqtrade, TradingView/Pine Script, Backtrader and Coinrule. The main gap was the path from a strategy idea to a reproducible research result. Extend the existing engine and worker with the modules below. Scale by adding workers within measured resource budgets. Keep a single execution and accounting implementation for CLI, web, SDK and agent clients.
