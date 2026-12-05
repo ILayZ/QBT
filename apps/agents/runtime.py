@@ -257,7 +257,7 @@ class PaperRuntime:
                 "UPDATE agents_session SET paused=false,pause_reason=NULL WHERE session_id=%s",
                 (sid,),
             )
-            self._audit(db, sid, "resumed")
+            self._audit(db, sid, "resumed", previous_reason=session["pause_reason"])
 
     @staticmethod
     def _uncertain(db, sid: str) -> bool:
@@ -316,6 +316,10 @@ class PaperRuntime:
                     return
                 raise GuardError("observation identifier already has a different decision")
             self._audit(db, sid, "decision", **payload)
+            if reason == "model_usage_exceeded":
+                # Commit the declined decision and durable circuit breaker
+                # together. A replacement gateway must not silently retry.
+                self._pause(db, sid, "model_usage_exceeded")
 
     @staticmethod
     def _decision(db, sid: str, oid: str):

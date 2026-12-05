@@ -10,6 +10,7 @@ from decimal import ROUND_DOWN, Decimal, localcontext
 from hashlib import sha256
 from typing import Literal
 
+from .model_gateway import Failure
 from .paper import Bar, DecisionProvider, Proposal, Snapshot, decimal_text
 from .runtime import GuardError, Lease, LeaseLost, Observation, PaperRuntime
 from .venue_contract import PaperVenue
@@ -86,6 +87,7 @@ def _receipt(
                 "provider_request_sha256": safe_hash(getattr(receipt, "request_sha256", None)),
                 "provider_config_sha256": safe_hash(getattr(receipt, "config_sha256", None)),
                 "provider_failed": failure not in (None, "", "none"),
+                "provider_failure_reason": failure.value if isinstance(failure, Failure) else None,
             }
             return proposal, meta
         return Proposal.from_value(provider.propose(snapshot)), {}
@@ -104,7 +106,7 @@ def run_cycle(
     *,
     now: datetime | None = None,
 ) -> CycleResult:
-    """Reconcile, evaluate, and dispatch at most one limit order for a closed bar."""
+    """Evaluate one bar after the caller has reconciled orders and read fresh balances."""
     use_wall_clock = now is None
     now = datetime.now(timezone.utc) if use_wall_clock else now
     if (
@@ -137,9 +139,6 @@ def run_cycle(
         or balances.account_id != getattr(venue, "paper_account_id", balances.account_id)
     ):
         raise GuardError("market or paper-account identity does not match the session")
-    runtime.reconcile(lease, venue)
-    sess = runtime.status(session_id)
-
     if sess["paused"]:
         return CycleResult("waiting", "paused")
 
@@ -190,6 +189,8 @@ def run_cycle(
             runtime.record_decision(lease, obs, intent, state, reason)
             return CycleResult(state, reason)
 
+        if meta.get("provider_failure_reason") == Failure.USAGE_EXCEEDED.value:
+            return halt("hold", "model_usage_exceeded")
         if meta.get("provider_failed"):
             return halt("hold", "provider_failure")
         quote_age_after_model = (datetime.now(timezone.utc) - market.quote_time).total_seconds()

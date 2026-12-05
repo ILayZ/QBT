@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .alpaca import AlpacaMarketData, AlpacaPaper
-from .cycle import CycleResult, DecisionInput, PaperBalances, RiskLimits, run_cycle
+from .cycle import ACTIVE, CycleResult, DecisionInput, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
 from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
@@ -29,28 +29,41 @@ def poll_once(
     if not cfg.get("paper_account_id") or venue.paper_account_id != cfg["paper_account_id"]:
         raise GuardError("operator must pin the paper account to the session")
     symbol = cfg["symbol"]
-    # Reconciliation must keep running when disabled or there is no tradeable
-    # observation. A missing feed never authorizes fresh orders.
+
+    # Finish venue reconciliation before reading account balances; do it even
+    # when the market-data or exchange-clock endpoints are temporarily down.
+    runtime.reconcile(lease, venue)
+    session = runtime.status(lease.session_id)
+    pending = any(order["state"] in ACTIVE for order in session["orders"])
     if session["paused"]:
-        runtime.reconcile(lease, venue)
+        if session["pause_reason"] == "balance_mismatch" and not pending:
+            try:
+                cap = venue.probe(symbol)
+                position = venue.available_position(symbol)
+            except VenueError:
+                return CycleResult("waiting", "paper_or_market_data_unavailable")
+            if cap.account_id != cfg["paper_account_id"]:
+                raise GuardError("paper-account identity does not match the session")
+            if runtime.reconcile_balances(lease, cap.cash, position):
+                # Verification makes manual resume possible; never auto-resume.
+                return CycleResult("waiting", "balance_reconciled")
         return CycleResult("waiting", "paused")
-    if "/" not in symbol and not venue.equity_market_open():
-        runtime.reconcile(lease, venue)
-        return CycleResult("waiting", "market_closed")
+    if pending:
+        return CycleResult("waiting", "outbox_or_order_pending")
     try:
+        if "/" not in symbol and not venue.equity_market_open():
+            return CycleResult("waiting", "market_closed")
         cap = venue.probe(symbol)
         page = source.fetch_closed_bars(
             symbol, timeframe="1Min", start=clock - timedelta(minutes=5), end=clock, as_of=clock,
         )
         if page.next_page_token or not page.bars:
-            runtime.reconcile(lease, venue)
             return CycleResult("waiting", "incomplete_market_data")
         last = page.bars[-1]
         q = source.latest_quote(symbol)
         limits = RiskLimits(max_weight, cap.rules.quantity_step, cap.rules.tick_for(q.ask))
         position = venue.available_position(symbol)
     except VenueError:
-        runtime.reconcile(lease, venue)
         return CycleResult("waiting", "paper_or_market_data_unavailable")
     market = DecisionInput(
         symbol, Bar(last.end, last.open, last.close), int(last.end.timestamp() // 60),

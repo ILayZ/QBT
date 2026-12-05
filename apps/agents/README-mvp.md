@@ -46,7 +46,15 @@ submitted orders but holds any unsent outbox order for explicit resolution
 rather than submitting it against a different quote. The gateway's budget
 is an estimate, not a provider billing cap. The guarded venue cycle reserves
 the configured maximum in PostgreSQL before a call and does not refund
-ambiguous calls. Reservations and pinned config survive restarts.
+ambiguous calls. Reservations and pinned config survive restarts. A provider-reported token-cap breach
+persists a session pause and its typed reason; a fresh gateway cannot clear it.
+An operator should review the estimate and provider usage before explicitly
+resuming the session; replace the already halted gateway process as needed.
+
+Each poll reconciles venue orders before fetching cash/position. A balance pause
+can verify a matching fresh snapshot while paused, but only an operator can
+resume afterward. A temporary exchange-clock failure skips new decisions for
+the tick without stopping the polling loop or skipping order reconciliation.
 
 The explicit operator command `python -m apps.agents.paper_poll --help` exposes
 one paper tick by default and offers an explicitly bounded polling loop.

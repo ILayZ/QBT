@@ -176,6 +176,7 @@ jobs:
         run: |
           python -m unittest discover -s apps/agents/tests -p 'test_runtime.py' -v
           python -m unittest discover -s apps/agents/tests -p 'test_paper_stack.py' -v
+          python -m unittest discover -s apps/agents/tests -p 'test_paper_recovery.py' -v
           QBT_AGENTS_STATE_DIR="$(mktemp -d)" python -m apps.agents.deploy.supervisor drill
 
       - name: Verify private object publication and signed link expiration
