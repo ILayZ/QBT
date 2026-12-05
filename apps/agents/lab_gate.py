@@ -5,6 +5,7 @@ import csv
 import re
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import Path
 
@@ -102,18 +103,26 @@ def evaluate(
     return _evaluate(bars, data_sha, spec, comparator, GATE_SCHEMA_VERSION)
 
 
-def _evaluate(
-    bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
-) -> dict:
-    validate_bars(bars, data_sha)
+@dataclass(frozen=True)
+class GatePlan:
+    lab_spec: dict
+    train: tuple[int, int]
+    holdouts: list[tuple[int, int]]
+    advantage: Decimal
+    improvement: Decimal
+    shortfall: Decimal
+
+
+def validate_gate_plan(spec: object, length: int, *, aligned: bool = True) -> GatePlan:
+    """Validate frozen windows and thresholds without evaluating any market data."""
     raw = _mapping(spec, {"version", "lab_spec", "train", "holdouts", "thresholds"}, "gate spec")
     if type(raw["version"]) is not int or raw["version"] != 1:
         raise InvalidInput("unsupported gate spec version")
-    lab_spec = validate_spec(raw["lab_spec"], len(bars))
+    lab_spec = validate_spec(raw["lab_spec"], length)
     limits = _mapping(raw["thresholds"], _THRESHOLD_KEYS, "thresholds")
     minimum = limits["min_bars"]
     horizon = lab_spec["max_deferral_bars"]
-    if type(minimum) is not int or not max(3, horizon + 2) <= minimum <= len(bars):
+    if type(minimum) is not int or not max(3, horizon + 2) <= minimum <= length:
         raise InvalidInput("min_bars must allow a full deferral cycle and at least three bars")
     advantage = parse_decimal(limits["min_return_advantage"], "min_return_advantage", positive=True)
     improvement = parse_decimal(limits["min_drawdown_reduction"], "min_drawdown_reduction", positive=True)
@@ -121,18 +130,27 @@ def _evaluate(
     if not all(t <= 1 for t in (advantage, improvement, shortfall)):
         raise InvalidInput("thresholds must be fractions between 0 and 1")
 
-    train = _window(raw["train"], len(bars), minimum, "train")
+    train = _window(raw["train"], length, minimum, "train")
     windows = raw["holdouts"]
     if not isinstance(windows, list) or not 2 <= len(windows) <= MAX_HOLDOUTS:
         raise InvalidInput(f"declare between two and {MAX_HOLDOUTS} holdouts")
-    holdouts = [_window(item, len(bars), minimum, "holdout") for item in windows]
+    holdouts = [_window(item, length, minimum, "holdout") for item in windows]
     for previous, following in zip([train, *holdouts[:-1]], holdouts, strict=True):
         if previous[1] > following[0]:
             raise InvalidInput("training and holdouts must be chronologically ordered and disjoint")
-    if schema_version >= 2:
+    if aligned:
         for start, end in [train, *holdouts]:
             if not contribution_schedule(end - start, lab_spec, start):
                 raise InvalidInput(f"window [{start}, {end}) has no aligned contribution with a complete cycle")
+    return GatePlan(lab_spec, train, holdouts, advantage, improvement, shortfall)
+
+
+def _evaluate(
+    bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
+) -> dict:
+    validate_bars(bars, data_sha)
+    plan = validate_gate_plan(spec, len(bars), aligned=schema_version >= 2)
+    lab_spec, train, holdouts = plan.lab_spec, plan.train, plan.holdouts
     if comparator is None:
         comparator = compare
 
@@ -150,11 +168,11 @@ def _evaluate(
             baseline, challenger = win_scores["dca"], win_scores[selected]
             gain = Decimal(challenger["twr"]) - Decimal(baseline["twr"])
             reduction = Decimal(baseline["max_drawdown"]) - Decimal(challenger["max_drawdown"])
-            if gain >= advantage:
+            if gain >= plan.advantage:
                 passed, reason = True, "return_advantage"
-            elif reduction >= improvement and gain >= -shortfall:
+            elif reduction >= plan.improvement and gain >= -plan.shortfall:
                 passed, reason = True, "drawdown_reduction_with_bounded_shortfall"
-            elif reduction >= improvement:
+            elif reduction >= plan.improvement:
                 passed, reason = False, "excess_return_shortfall"
             else:
                 passed, reason = False, "neither_threshold_met"
@@ -172,7 +190,7 @@ def _evaluate(
         "schema_version": schema_version,
         "kind": GATE_KIND if schema_version >= 2 else LEGACY_GATE_KIND,
         "dataset_sha256": data_sha,
-        "spec": raw,
+        "spec": spec,
         "selected": selected,
         "verdict": "review" if all(item["passed"] for item in results) else "reject",
         "train": {"window": list(train), "dataset_sha256": train_sha, "scores": scores},

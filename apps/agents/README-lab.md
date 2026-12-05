@@ -67,5 +67,7 @@ researcher had not already seen those held-out bars when setting the plan or
 recording the actions. Keep a dated plan and decisions from an as-of feed if
 stronger research evidence is required.
 
+To capture timestamped proposals on future bars, see [forward shadow capture](README-lab-forward.md).
+
 The [paper MVP](README-mvp.md) tests broker integration and restart behavior
 separately. The seven-day external paper soak remains tracked in #215.
