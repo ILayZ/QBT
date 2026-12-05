@@ -13,10 +13,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from apps.agents.lab import compare
-from apps.agents.lab_forward import export, record, register, status
+from apps.agents.lab_forward import SlotExpired, export, record, register, status
 from apps.agents.lab_gate import evaluate
 from apps.agents.lab_report import render_report
-from apps.agents.paper import InvalidInput, hash_bytes, read_bars
+from apps.agents.paper import InvalidInput, hash_bytes, json_bytes, read_bars
 
 START = datetime(2030, 1, 1, tzinfo=timezone.utc)
 STEP = timedelta(minutes=5)
@@ -99,8 +99,7 @@ class ForwardLabTests(unittest.TestCase):
         original = self.initialize()
         checks = (
             (proposal(0), lambda: START + STEP - timedelta(microseconds=1), "after bar close"),
-            (proposal(0), lambda: START + 2 * STEP, "before the next bar closes"),
-            (proposal(1), receipt(1), "out of order"),
+            (proposal(1), lambda: START + STEP, "out of order"),
             (proposal(0, model_id="other"), receipt(0), "differs from registration"),
         )
         for packet, clock, reason in checks:
@@ -116,7 +115,9 @@ class ForwardLabTests(unittest.TestCase):
 
     def test_export_is_deterministic_delayed_and_replays_to_html(self):
         self.complete()
-        self.assertIsNone(status(self.path)["next_bar_open_close_deadline"])
+        done = status(self.path, clock=lambda: START + (N + 2) * STEP)
+        self.assertIsNone(done["next_bar_open_close_deadline"])
+        self.assertFalse(done["expired"])
         archive = export(self.path)
         self.assertEqual(export(self.path), archive)
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
@@ -147,7 +148,7 @@ class ForwardLabTests(unittest.TestCase):
         )
         self.assertEqual(cli, archive)
 
-    def test_export_rejects_modified_or_rechained_partial_history(self):
+    def test_export_rejects_middle_edit_with_broken_chain(self):
         self.complete()
         with sqlite3.connect(self.path) as conn:
             payload = conn.execute("SELECT payload FROM capture WHERE slot=2").fetchone()[0]
@@ -156,6 +157,154 @@ class ForwardLabTests(unittest.TestCase):
             conn.execute("UPDATE capture SET payload=?, sha=? WHERE slot=2", (modified, hash_bytes(modified)))
         with self.assertRaisesRegex(InvalidInput, "previous record"):
             export(self.path)
+
+    def test_offset_clocks_are_normalized_at_registration_and_receipt(self):
+        other = timezone(timedelta(hours=5, minutes=30))
+        seal = register(self.path, plan(), clock=lambda: (START - STEP).astimezone(other))
+        self.assertEqual(seal["registered_at"], stamp(START - STEP))
+        row = record(self.path, proposal(0), clock=lambda: receipt(0)().astimezone(other))
+        self.assertEqual(row["received_at"], stamp(receipt(0)()))
+        self.assertEqual(status(self.path, clock=lambda: receipt(0)().astimezone(other))["captured"], 1)
+
+    def test_naive_clocks_do_not_create_or_modify_journal(self):
+        def naive():
+            return (START - STEP).replace(tzinfo=None)
+
+        with self.assertRaisesRegex(InvalidInput, "timezone-aware"):
+            register(self.path, plan(), clock=naive)
+        self.assertFalse(self.path.exists())
+        self.initialize()
+        with self.assertRaisesRegex(InvalidInput, "timezone-aware"):
+            record(self.path, proposal(0), clock=naive)
+        with self.assertRaisesRegex(InvalidInput, "timezone-aware"):
+            status(self.path, clock=naive)
+        self.assertEqual(status(self.path)["captured"], 0)
+
+    def test_registration_cannot_be_published_after_start(self):
+        ticks = iter((START - STEP, START))
+        with self.assertRaisesRegex(InvalidInput, "before registration could be published"):
+            register(self.path, plan(), clock=lambda: next(ticks))
+        self.assertFalse(self.path.exists())
+
+    def test_process_crash_leaves_either_no_journal_or_a_complete_registration(self):
+        source = self.root / "plan.json"
+        source.write_bytes(json_bytes(plan()))
+        script = """
+import json
+import os
+import sys
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from apps.agents import lab_forward as f
+
+mode, path, source, now = sys.argv[1:]
+original_connect = f._connect
+original_link = os.link
+
+class CrashOnCommit:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+    def commit(self):
+        os._exit(79)
+
+@contextmanager
+def connect(path):
+    with original_connect(path) as conn:
+        yield CrashOnCommit(conn)
+
+def link(src, dst):
+    if mode == "after_publish":
+        original_link(src, dst)
+    os._exit(79)
+
+patcher = patch.object(f, "_connect", connect) if mode == "before_commit" else patch.object(f.os, "link", link)
+with patcher:
+    f.register(Path(path), json.loads(Path(source).read_bytes()), clock=lambda: datetime.fromisoformat(now))
+"""
+        for mode in ("before_commit", "before_publish", "after_publish"):
+            with self.subTest(mode=mode):
+                path = self.root / f"{mode}.sqlite3"
+                child = subprocess.run(
+                    [sys.executable, "-c", script, mode, str(path), str(source), stamp(START - STEP)],
+                    capture_output=True,
+                )
+                self.assertEqual(child.returncode, 79, child.stderr)
+                if mode != "after_publish":
+                    self.assertFalse(path.exists())
+                    register(path, plan(), clock=lambda: START - STEP)
+                else:
+                    with self.assertRaises(FileExistsError):
+                        register(path, plan(), clock=lambda: START - STEP)
+                self.assertEqual(status(path)["captured"], 0)
+
+    def test_expired_slot_is_visible_and_takes_priority_over_out_of_order(self):
+        self.initialize()
+        deadline = START + 2 * STEP
+        self.assertFalse(status(self.path, clock=lambda: deadline - timedelta(microseconds=1))["expired"])
+        expired = status(self.path, clock=lambda: deadline)
+        self.assertTrue(expired["expired"])
+        self.assertEqual(expired["expired_slot"], 0)
+        self.assertEqual(expired["expired_at"], stamp(deadline))
+        self.assertIsNone(expired["next_bar_open_close_deadline"])
+        for slot in (0, 1):
+            with self.subTest(slot=slot), self.assertRaisesRegex(SlotExpired, "slot 0 deadline passed"):
+                record(self.path, proposal(slot), clock=lambda: deadline)
+
+    def test_nonzero_train_and_gapped_holdouts_do_not_import_prior_proposals(self):
+        revised = plan()
+        revised["end"] = stamp(START + 16 * STEP)
+        revised["gate"].update(train=[1, 5], holdouts=[[6, 10], [11, 15]])
+        register(self.path, revised, clock=lambda: START - STEP)
+        for slot in range(16):
+            record(self.path, proposal(slot), clock=receipt(slot))
+        with zipfile.ZipFile(io.BytesIO(export(self.path))) as bundle:
+            spec = json.loads(bundle.read("shadow-spec.json"))
+            evidence = json.loads(bundle.read("evidence.json"))
+            csv = self.root / "gapped.csv"
+            csv.write_bytes(bundle.read("bars.csv"))
+        self.assertEqual(evidence["reset_bars"], [0, 1, 6, 11])
+        self.assertEqual([i for i, action in enumerate(spec["lab_spec"]["agent_actions"]) if action == "defer"],
+                         [0, 1, 6, 11])
+        bars, digest = read_bars(csv)
+        self.assertEqual(evaluate(bars, digest, spec)["uncovered_ranges"], [[0, 1], [5, 6], [10, 11], [15, 16]])
+
+    def test_truncated_tail_cannot_export(self):
+        self.complete()
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DELETE FROM capture WHERE slot >= ?", (N - 2,))
+        current = status(self.path, clock=lambda: START + (N + 1) * STEP)
+        self.assertEqual((current["captured"], current["expected"]), (N - 2, N))
+        self.assertEqual(current["expired_slot"], N - 2)
+        with self.assertRaisesRegex(InvalidInput, "incomplete"):
+            export(self.path)
+
+    def test_only_external_checkpoint_detects_a_coherently_rewritten_chain(self):
+        self.complete()
+        with zipfile.ZipFile(io.BytesIO(export(self.path))) as bundle:
+            checkpoint = json.loads(bundle.read("evidence.json"))["journal_head_sha256"]
+        with sqlite3.connect(self.path) as conn:
+            # Model the local trust boundary: the operator owns the whole DB.
+            # No external checkpoint is consulted by the recorder.
+            parent = conn.execute("SELECT sha FROM capture WHERE slot=1").fetchone()[0]
+            rows = conn.execute("SELECT slot, payload FROM capture WHERE slot>=2 ORDER BY slot").fetchall()
+            for slot, encoded in rows:
+                payload = json.loads(encoded)
+                if slot == 2:
+                    payload["proposal"] = "defer"
+                payload["previous_sha256"] = parent
+                encoded = json_bytes(payload)
+                parent = hash_bytes(encoded)
+                conn.execute("UPDATE capture SET payload=?, sha=? WHERE slot=?", (encoded, parent, slot))
+        with zipfile.ZipFile(io.BytesIO(export(self.path))) as bundle:
+            evidence = json.loads(bundle.read("evidence.json"))
+            self.assertEqual(evidence["rows"][2]["proposal"], "defer")
+            self.assertNotEqual(evidence["journal_head_sha256"], checkpoint)
 
     def test_pins_plan_even_if_caller_mutates_original_object(self):
         source = plan()

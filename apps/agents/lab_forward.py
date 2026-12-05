@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import zipfile
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -30,8 +31,22 @@ CREATE TABLE capture (slot INTEGER PRIMARY KEY CHECK(slot>=0), payload BLOB NOT 
 """
 
 
+class SlotExpired(InvalidInput):
+    """The expected record's receipt window passed; this run cannot finish."""
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _clock_utc(clock: Callable[[], datetime]) -> datetime:
+    value = clock()
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise InvalidInput("clock must return a timezone-aware datetime")
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise InvalidInput("clock is outside the UTC timestamp range") from error
 
 
 def _stamp(value: datetime) -> str:
@@ -104,21 +119,35 @@ def _connect(path: Path):
 
 def register(path: Path, raw: object, *, clock: Callable[[], datetime] = _now) -> dict:
     plan = _validate_plan(raw)
-    now = clock()
-    if now >= _parse_stamp(plan["start"]):
+    start = _parse_stamp(plan["start"])
+    now = _clock_utc(clock)
+    if now >= start:
         raise InvalidInput("register before the first bar opens")
     seal = {"kind": "qbt.agent_lab.forward_registration", "registered_at": _stamp(now), "plan": plan}
     payload = json_bytes(seal)
     digest = hash_bytes(payload)
-    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    try:
-        with _connect(path) as conn:
+
+    # Commit and close SQLite before publishing the name. A crash before link
+    # can leave a private temp directory, never a partial public journal.
+    # Hard linking within the same filesystem fails rather than replacing a winner.
+    with tempfile.TemporaryDirectory(prefix=".qbt-forward-", dir=path.parent) as directory:
+        staged = Path(directory) / "journal.sqlite3"
+        os.close(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        with _connect(staged) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("PRAGMA synchronous=FULL")
             conn.executescript("BEGIN IMMEDIATE; " + SCHEMA)
             conn.execute("INSERT INTO registration VALUES (1, ?, ?)", (payload, digest))
             conn.commit()
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+        if _clock_utc(clock) >= start:
+            raise InvalidInput("first bar opened before registration could be published")
+        os.link(staged, path)
+        if os.name == "posix":
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
     return {**seal, "registration_sha256": digest}
 
 
@@ -144,12 +173,14 @@ def _bounds(plan: dict, slot: int) -> tuple[datetime, datetime, datetime]:
 
 
 def _record_data(plan: dict, slot: int, raw: object, now: datetime, parent: str) -> dict:
-    row = _object(raw, CAPTURE_FIELDS, "capture")
     opening, closing, deadline = _bounds(plan, slot)
+    if now >= deadline:
+        raise SlotExpired(f"slot {slot} deadline passed at {_stamp(deadline)}; experiment cannot complete")
+    row = _object(raw, CAPTURE_FIELDS, "capture")
     if _parse_stamp(row["bar_open"]) != opening:
         raise InvalidInput("capture is duplicate, skipped or out of order")
-    if not closing <= now < deadline:
-        raise InvalidInput("receipt must be at or after bar close and before the next bar closes")
+    if now < closing:
+        raise InvalidInput("receipt must be at or after bar close")
     if any(row[key] != plan[key] for key in IDENTITY):
         raise InvalidInput("capture feed, model or prompt differs from registration")
     if row["proposal"] not in ("buy", "defer"):
@@ -193,7 +224,7 @@ def record(path: Path, raw: object, *, clock: Callable[[], datetime] = _now) -> 
         seal, origin = _get_registration(conn)
         latest = conn.execute("SELECT slot, sha FROM capture ORDER BY slot DESC LIMIT 1").fetchone()
         slot, parent = (0, origin) if latest is None else (latest[0] + 1, latest[1])
-        payload = _record_data(seal["plan"], slot, raw, clock(), parent)
+        payload = _record_data(seal["plan"], slot, raw, _clock_utc(clock), parent)
         encoded = json_bytes(payload)
         digest = hash_bytes(encoded)
         conn.execute("INSERT INTO capture VALUES (?, ?, ?)", (slot, encoded, digest))
@@ -201,16 +232,20 @@ def record(path: Path, raw: object, *, clock: Callable[[], datetime] = _now) -> 
     return {**payload, "record_sha256": digest}
 
 
-def status(path: Path) -> dict:
+def status(path: Path, *, clock: Callable[[], datetime] = _now) -> dict:
     with _connect(path) as conn:
         conn.execute("BEGIN")
         seal, origin = _get_registration(conn)
         count = conn.execute("SELECT count(*) FROM capture").fetchone()[0]
         size = _bar_size(seal["plan"])
-    next_receipt = None if count == size else [_stamp(t) for t in _bounds(seal["plan"], count)]
+    now = _clock_utc(clock)
+    bounds = None if count == size else _bounds(seal["plan"], count)
+    expired_at = bounds[-1] if bounds and now >= bounds[-1] else None
     return {
         "registration_sha256": origin, "captured": count, "expected": size,
-        "next_bar_open_close_deadline": next_receipt,
+        "expired": expired_at is not None, "expired_slot": count if expired_at else None,
+        "expired_at": _stamp(expired_at) if expired_at else None,
+        "next_bar_open_close_deadline": [_stamp(t) for t in bounds] if bounds and not expired_at else None,
     }
 
 
@@ -227,7 +262,7 @@ def export(path: Path) -> bytes:
     actions = ["defer" if i in reset else rows[i - 1]["proposal"] for i in range(len(rows))]
     lab = {**gate["lab_spec"], "agent_actions": actions}
     gate = {**gate, "lab_spec": lab}
-    csv = "timestamp,open,close\n" + "".join(
+    bars_csv = "timestamp,open,close\n" + "".join(
         "{bar_open},{open},{close}\n".format(**row["observation"]) for row in rows
     )
     with localcontext(Context(prec=32)):
@@ -235,13 +270,13 @@ def export(path: Path) -> bytes:
     evidence = {
         **seal, "registration_sha256": origin, "journal_head_sha256": rows[-1]["record_sha256"],
         "rows": rows, "reported_total_cost_usd": decimal_text(cost), "application_delay_bars": 1,
-        "reset_bars": sorted(reset), "bars_sha256": hash_bytes(csv.encode("ascii")),
+        "reset_bars": sorted(reset), "bars_sha256": hash_bytes(bars_csv.encode("ascii")),
         "comparison_spec_sha256": hash_bytes(json_bytes(lab) + b"\n"),
         "gate_spec_sha256": hash_bytes(json_bytes(gate) + b"\n"),
     }
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(zipfile.ZipInfo("bars.csv"), csv)
+        archive.writestr(zipfile.ZipInfo("bars.csv"), bars_csv)
         for name, value in (("comparison-spec.json", lab), ("shadow-spec.json", gate), ("evidence.json", evidence)):
             archive.writestr(zipfile.ZipInfo(name), json_bytes(value) + b"\n")
     return buffer.getvalue()

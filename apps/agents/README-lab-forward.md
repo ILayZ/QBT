@@ -31,10 +31,19 @@ python -m apps.agents.lab_forward status --journal capture.sqlite3
 ```
 
 Registration prints a SHA-256 receipt. Keep the receipt and an independent
-timestamped copy of the exact plan before collection. A local hash chain
-detects inconsistent edits, not full rewrites or clock changes by an operator
-with access to the machine. It does not prove a provider ran the pinned model,
-that a feed was genuine, or that a third party witnessed the run.
+timestamped copy of the exact plan before collection. The journal must be on
+a local filesystem that supports hard links. Registration commits and closes
+SQLite at a private temporary path before publishing the final filename.
+If interrupted before publication, retry the same unused filename; an
+existing journal is never overwritten. For an empty file left by older
+development code, choose a new path rather than opening it as a valid journal.
+
+A local hash chain detects inconsistent edits, not a row changed and coherently
+rehashed together with its entire suffix. A registration receipt alone does
+not detect rewritten captures: checkpoint each returned record digest (or
+selected journal heads) in independently controlled storage if that matters.
+The recorder cannot independently attest to its host clock, provider identity,
+or feed authenticity.
 
 ## Record, then replay
 
@@ -56,13 +65,17 @@ python -m apps.agents.lab_report --comparison comparison.json --gate gate.json -
 
 The receipt window is **from that bar's close, inclusive, to the next close,
 exclusive**. Duplicate, skipped, early and late submissions are rejected.
-Once a slot is missed, the exact capture cannot be completed; do not backfill
-or silently omit it. Start a newly preregistered experiment on future dates.
+Once a slot is missed, `status` returns `expired: true`, the missed
+`expired_slot` and `expired_at` in UTC, and no next receipt window. Subsequent
+records fail with the missed slot's deadline. Do not retry or backfill:
+preregister a new experiment on future dates.
 
 The receipt for bar *i* can arrive after bar *i+1* has already opened.
 Accordingly, replay applies its proposal at bar *i+1*'s close, eligible to fill
-at bar *i+2*'s open. The first decision slot, including each holdout's first
-slot, uses a predeclared defer rather than borrowing a proposal from the
+at bar *i+2*'s open. This is one bar slower than the DCA and fixed-rule
+baselines. The verdict measures the full workflow including that latency,
+not just signal quality. The first decision slot, including each holdout's
+first slot, uses a predeclared defer rather than borrowing a proposal from the
 previous window. The original observation and proposal remain in
 `evidence.json` even when not applied. The comparison and gate specs use the
 same shifted action stream. The evidence also includes the registration,
