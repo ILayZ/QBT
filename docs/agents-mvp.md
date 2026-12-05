@@ -47,3 +47,15 @@ Recorded-intent replay reconstructs deterministic decisions, risk and simulated 
 | [#216 Second spot demo portability probe](https://github.com/ILayZ/QBT/issues/216) | #212; verify OKX Demo access before work requiring credentials |
 
 MVP exit: one paper agent survives a week and a forced restart without duplicate orders; the pause works; each state change can be traced to observed inputs; and saved intents replay without providers. Start with one Alpaca Paper instrument, then a US stock and supported spot pair as available. OKX Demo is a portability check, not an MVP blocker; futures, leverage, real funds, transfers and public service are out of scope.
+
+
+## Agent Lab follow-up
+
+[Agent Lab #219](https://github.com/ILayZ/QBT/issues/219) adds a separate
+offline research workflow on top of the paper-only implementation.
+Funding and cost assumptions are held constant across plain DCA, a deterministic
+deferral rule and captured agent actions. A training window selects one
+challenger; independent holdouts can reject it but do not select a replacement.
+There is no automatic promotion. The offline report is designed to explain
+decisions and execution, not give trading advice. See the
+[Agent Lab walkthrough](../apps/agents/README-lab.md).
