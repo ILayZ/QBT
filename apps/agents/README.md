@@ -1,8 +1,24 @@
-# QBT Agents: offline paper prototype
+# QBT Agents
 
-This is a small, independent application for [the first Agents MVP slice](https://github.com/ILayZ/QBT/issues/210).
-It is not the QBT engine or a broker simulator calibrated against real fills. It cannot connect to a model provider,
-market data source, exchange, or broker, and has no credentials, live-order path, services, or third-party dependencies.
+**Research and paper trading only.** Some commands are completely offline; the
+model collector and Alpaca Paper runner make network requests. There is no live
+order route. Start with the [Agents MVP index](README-mvp.md) for deployment,
+safety boundaries and component guides.
+
+| Entry point | Network | Credentials and dependencies |
+| --- | --- | --- |
+| `python -m apps.agents run` / `replay` | None | None; Python standard library |
+| [Agent Lab](README-lab.md): `lab`, `lab_gate`, `lab_report`, `lab_forward` | None | None; standard library, local inputs and SQLite for forward capture |
+| [Lab model collector](README-lab-forward.md#collect-proposals-from-a-model) | `collect` calls the configured OpenAI or Anthropic HTTPS endpoint; `configure` and `audit` are local | Provider API credential for `collect`; standard library and local SQLite |
+| [`paper_poll`](README-alpaca.md) | Alpaca Paper and market-data HTTPS and configured model-provider HTTPS | Alpaca Paper and model-provider keys, PostgreSQL and `psycopg` |
+| [`deploy.supervisor`](deploy/README.md) | PostgreSQL on the private staging network; fixture venue and policy | Staging database credentials and `psycopg`; no broker or model keys |
+
+## Offline fixture prototype
+
+The [first Agents MVP slice](https://github.com/ILayZ/QBT/issues/210) is a
+standalone fixture simulator, not the QBT engine or a simulator calibrated
+against real broker fills. Only the following offline `run` and `replay`
+commands are described below.
 
 ## Run and verify
 
