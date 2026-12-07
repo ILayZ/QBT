@@ -126,6 +126,22 @@ fn check_ledger(
                 "invalid signal-to-execution delay: {:?}",
                 event
             );
+            let signal_index = series
+                .bars
+                .binary_search_by_key(&event.signal_time, |bar| bar.timestamp)
+                .map_err(|_| {
+                    TestCaseError::fail(format!("event refers to a nonexistent bar: {event:?}"))
+                })?;
+            let signal_close = series.bars[signal_index].close;
+            // Timestamp ordering alone would miss an implementation that stamps a closed
+            // bar's time but evaluates the rule using the execution bar instead.
+            prop_assert!(
+                matches!(event.side, "buy") && signal_close > 100.0
+                    || matches!(event.side, "sell") && signal_close < 100.0,
+                "order does not match the rule on its recorded signal bar (close={}): {:?}",
+                signal_close,
+                event
+            );
             prop_assert!(event.price.is_finite() && event.price > 0.0);
             prop_assert!(event.quantity.is_finite() && event.fee.is_finite());
             if matches!(event.status, "filled" | "partial") {
