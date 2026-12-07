@@ -40,3 +40,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS agents_journal_decision
     ON agents_journal(session_id, (payload->>'observation_id')) WHERE kind IN ('decision', 'queued');
 CREATE UNIQUE INDEX IF NOT EXISTS agents_dedicated_paper_account
     ON agents_session((config->>'paper_account_id')) WHERE config ? 'paper_account_id';
+CREATE INDEX IF NOT EXISTS agents_journal_paper_order
+    ON agents_journal(session_id, (payload->>'client_order_id'), seq DESC)
+    WHERE kind IN ('queued', 'dispatch_marked', 'cancel_marked', 'ttl_cancel', 'ttl_cancel_skipped', 'venue_update');
