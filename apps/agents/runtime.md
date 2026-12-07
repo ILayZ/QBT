@@ -75,3 +75,47 @@ QBT_AGENTS_TEST_DSN=postgresql://qbt_agent@127.0.0.1/qbt_agents_test \
 
 Without a DSN, only pure policy tests run. No real venue or paper credentials
 are used by this test suite.
+
+## Paper operator commands
+
+Use the PostgreSQL DSN of the dedicated agents database. The status command
+reports the pause reason and the oldest active order's age in seconds (from
+queue or dispatch, using the database clock). It does not require broker
+credentials. Stop the worker or wait for its lease to be released before a
+mutating operation.
+
+```sh
+op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }
+op status
+op pause --operator incident-owner
+op cancel CLIENT_ORDER_ID --operator incident-owner
+op resume --operator incident-owner
+```
+
+A queued order is canceled locally; a dispatched open order additionally
+requires the standard `QBT_ALPACA_PAPER_KEY` and `QBT_ALPACA_PAPER_SECRET` and
+the account ID pinned in the session. A cancellation is journaled before I/O;
+exit status 3 means the CLI did not confirm cancellation. A missing or
+nonterminal broker result is not proof of cancellation. Keep reconciling and
+inspect the broker order before considering another manual cancellation.
+An ambiguous submission cannot be cleared with this CLI. A 404, a missing
+open order and a waiting period do not prove a timed-out submission will
+never appear. Do not edit the journal, release its reservation or replace
+the order on that evidence alone.
+
+If the worker observes a pause **before** its own venue submit in the second
+dispatch transaction, it cancels that known-unsent order locally and records
+`dispatch_unmarked`. It won't reuse that decision, and a fresh observation
+after explicit resume can produce a new one. Process death or loss of lease
+at that boundary is still ambiguous to the successor.
+
+To opt in to stale-order cancellation, set
+`SessionConfig(..., max_open_order_age_seconds=900)` when creating a session.
+The default leaves existing sessions and network behavior unchanged. An
+unpaused reconciliation may cancel a confirmed open (including partially
+filled) order once after its dispatch marker ages past the limit. Persistent
+`ttl_cancel` evidence prevents automatic retry, including across restart.
+No new decision is accepted while the order remains active. A failed or
+nonterminal cancel keeps the reservation and pauses the worker pending
+reconciliation; a valid terminal report accounts for any fills before freeing
+the unfilled quantity. Resuming a paused session remains explicit.
