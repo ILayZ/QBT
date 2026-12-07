@@ -1,11 +1,13 @@
 """Regression cases for the paper polling worker and restart guards."""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -15,8 +17,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
+from apps.agents.deploy.poll_fixture import update_heartbeat
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
-from apps.agents.paper_poll import EXIT_UNHEALTHY, poll_once, run_polls
+from apps.agents.paper_poll import EXIT_CONFIG, EXIT_SOFTWARE, EXIT_UNHEALTHY, main, poll_once, run_polls
 from apps.agents.runtime import GuardError, Observation, PaperRuntime, SessionConfig
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
@@ -233,6 +236,35 @@ class PaperPollLoopTests(TestCase):
         self.assertEqual(self.policy.calls, 0)
         self.assertFalse(self.runtime.status(self.sid)["orders"])
 
+    def test_distinguishes_guard_rejection_from_software_bug(self):
+        for error, code, name in (
+            (GuardError, EXIT_CONFIG, "PaperCycleError"),
+            (TypeError, EXIT_SOFTWARE, "UnexpectedSoftwareError"),
+        ):
+            with self.subTest(error=error):
+                self.events.clear()
+                with patch("apps.agents.paper_poll.poll_once", side_effect=error("private body")):
+                    self.assertEqual(self.run_ticks(), code)
+                self.assertEqual(len(self.events), 1)
+                self.assertEqual(self.events[0]["error_class"], name)
+                self.assertTrue(self.events[0]["fatal"])
+                self.assertNotIn("private body", repr(self.events))
+
+    def test_unexpected_startup_software_bug_has_sanitized_exit(self):
+        stderr = io.StringIO()
+        argv = ["paper_poll", "--confirm-paper-only", "--session", self.sid,
+                "--model-config", "fake.json", "--max-weight", "0.5"]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
+            patch("apps.agents.paper_poll.PaperRuntime.status", side_effect=TypeError("private setup")),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            main()
+        self.assertEqual(exc.exception.code, EXIT_SOFTWARE)
+        self.assertEqual(stderr.getvalue(), "Unexpected paper setup software error.\n")
+
     def test_supervised_http_fixtures_serve_fresh_health(self):
         with tempfile.TemporaryDirectory() as work:
             env = {**os.environ, "QBT_AGENTS_LOCAL_TEST_DSN": DSN, "QBT_AGENTS_STATE_DIR": work}
@@ -255,3 +287,20 @@ class PaperPollLoopTests(TestCase):
                 self.assertIn(events[0]["reason"], {"policy_hold", "already_decided"})
             self.assertFalse(marker.exists())
             self.assertEqual(subprocess.run([*fixture, "health"], env=env, timeout=5).returncode, 1)
+
+
+class PollHeartbeatTests(TestCase):
+    def test_any_tick_result_renews_heartbeat_and_no_payload_is_recorded(self):
+        with tempfile.TemporaryDirectory() as work:
+            marker = Path(work) / "heartbeat.json"
+            for reason in ("policy_hold", "market_closed", "provider_failure", "other_reason", "paused"):
+                update_heartbeat(marker, {
+                    "event": "tick_result",
+                    "reason": reason,
+                    "client_order_id": "private value that must not reach heartbeat",
+                })
+                doc = json.loads(marker.read_text())
+                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused"})
+                self.assertEqual(doc["paused"], reason == "paused")
+            update_heartbeat(marker, {"event": "tick_error", "error_class": "VenueUnavailable"})
+            self.assertFalse(marker.exists())

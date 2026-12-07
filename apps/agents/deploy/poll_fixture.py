@@ -68,6 +68,14 @@ def fixtures():
     )
 
 
+def update_heartbeat(marker, event):
+    """Report worker liveness without persisting any tick payload fields."""
+    if event["event"] == "tick_result":
+        beat(marker, paused=event["reason"] == "paused")
+    else:
+        marker.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["supervise", "health"])
@@ -89,11 +97,7 @@ def main():
 
     def publish(line):
         print(line, flush=True)
-        event = json.loads(line)
-        if event["event"] == "tick_result" and event["reason"] in {"policy_hold", "already_decided", "paused"}:
-            beat(marker, paused=event["reason"] == "paused")
-        else:
-            marker.unlink(missing_ok=True)
+        update_heartbeat(marker, json.loads(line))
 
     try:
         runtime = PaperRuntime(runtime_dsn())

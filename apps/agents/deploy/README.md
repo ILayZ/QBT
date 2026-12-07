@@ -77,9 +77,11 @@ override at a QBT platform or shared database. It is not a Compose setting.
 The actual `apps.agents.paper_poll` entry point emits one JSON line per
 attempted tick. Connection interruptions, lease contention, rejected
 observations and temporary venue failures back off before the next tick.
-It exits with code 2 for fatal configuration or runtime rejection, or 3 for
-the configured consecutive-failure limit (default five) or a bounded run
-ending with a transient failure. The runner never retries an already
+It exits with code 2 for invalid configuration or an explicit guard/venue
+rejection, 3 for transient failure at startup, the consecutive-failure
+limit (default five), or a bounded run ending with a transient failure,
+and 4 for unexpected software errors. Fatal software diagnostics omit
+exception text and tracebacks. The runner never retries an already
 submitted order or replays a failed tick immediately; durable runtime
 reconciliation still controls ambiguous submissions.
 

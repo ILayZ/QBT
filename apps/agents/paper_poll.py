@@ -6,7 +6,8 @@ import os
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from inspect import signature
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,10 +16,11 @@ from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, Paper
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
 from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
-from .venue_contract import VenueUnavailable
+from .venue_contract import VenueRejected, VenueUnavailable
 
 EXIT_CONFIG = 2
 EXIT_UNHEALTHY = 3
+EXIT_SOFTWARE = 4
 
 
 def poll_once(
@@ -126,10 +128,14 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
             problem = ("VenueUnavailable", "Paper venue temporarily unavailable.")
         except (ConnectionError, TimeoutError):
             problem = ("NetworkError", "A paper endpoint connection failed.")
-        except Exception:
+        except (GuardError, VenueRejected):
             emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
                              "fatal": True}))
             return EXIT_CONFIG
+        except Exception:
+            emit(json.dumps({**_problem(tick, "UnexpectedSoftwareError", "Unexpected paper cycle software error."),
+                             "fatal": True}))
+            return EXIT_SOFTWARE
         else:
             if result.error_class:
                 problem = (result.error_class, "Paper venue or market data unavailable.")
@@ -153,11 +159,40 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
     return EXIT_UNHEALTHY if failures else 0
 
 
+def _build_clients(model_path: Path, account: str):
+    try:
+        values = load_json(model_path.read_text(encoding="utf-8"))
+        if not isinstance(values, dict) or type(values.get("provider")) is not str:
+            raise ValueError
+        signature(ModelConfig).bind(**values)
+        model_key = os.environ["QBT_MODEL_KEY"]
+        paper_key = os.environ["QBT_ALPACA_PAPER_KEY"]
+        paper_secret = os.environ["QBT_ALPACA_PAPER_SECRET"]
+    except (OSError, KeyError, TypeError, ValueError):
+        raise GuardError("invalid paper client configuration") from None
+    try:
+        model = ModelConfig(**values)
+        gateway = ModelGateway(model, model_key)
+        venue = AlpacaPaper(paper_key, paper_secret, expected_account_id=account)
+        source = AlpacaMarketData(key_id=os.environ.get("QBT_ALPACA_DATA_KEY"),
+                                  secret=os.environ.get("QBT_ALPACA_DATA_SECRET"))
+    except ValueError:
+        raise GuardError("invalid paper client configuration") from None
+    return venue, source, gateway
+
+
+def _parse_max_weight(text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("max weight must be numeric") from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", required=True, help="existing dedicated paper runtime session")
     parser.add_argument("--model-config", type=Path, required=True, help="nonsecret ModelConfig JSON")
-    parser.add_argument("--max-weight", type=Decimal, required=True)
+    parser.add_argument("--max-weight", type=_parse_max_weight, required=True)
     parser.add_argument("--ticks", type=int, default=1, help="bounded run; one paper poll by default")
     parser.add_argument("--interval-seconds", type=int, default=60, help="delay between polls, 30 to 3600 seconds")
     parser.add_argument("--max-consecutive-failures", type=int, default=5,
@@ -168,30 +203,30 @@ def main() -> None:
         from psycopg import OperationalError
     except ImportError:
         parser.exit(EXIT_CONFIG, "Paper polling requires the PostgreSQL driver.\n")
+    if (
+        not args.max_weight.is_finite() or not 0 <= args.max_weight <= 1
+        or not 1 <= args.ticks <= 20_160 or not 30 <= args.interval_seconds <= 3600
+        or not 1 <= args.max_consecutive_failures <= 20
+    ):
+        parser.exit(EXIT_CONFIG, "Invalid paper polling options.\n")
+    dsn = os.environ.get("QBT_AGENTS_DSN")
+    if not dsn:
+        parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
-        if not args.max_weight.is_finite() or not 0 <= args.max_weight <= 1:
-            raise ValueError
-        if not 1 <= args.ticks <= 20_160 or not 30 <= args.interval_seconds <= 3600:
-            raise ValueError
-        if not 1 <= args.max_consecutive_failures <= 20:
-            raise ValueError
-        runtime = PaperRuntime(os.environ["QBT_AGENTS_DSN"])
+        runtime = PaperRuntime(dsn)
         config = runtime.status(args.session)["config"]
         account = config.get("paper_account_id")
         if not account:
             raise GuardError
-        model = ModelConfig(**load_json(args.model_config.read_text(encoding="utf-8")))
-        gateway = ModelGateway(model, os.environ["QBT_MODEL_KEY"])
-        venue = AlpacaPaper(os.environ["QBT_ALPACA_PAPER_KEY"], os.environ["QBT_ALPACA_PAPER_SECRET"],
-                            expected_account_id=account)
-        source = AlpacaMarketData(key_id=os.environ.get("QBT_ALPACA_DATA_KEY"),
-                                  secret=os.environ.get("QBT_ALPACA_DATA_SECRET"))
+        venue, source, gateway = _build_clients(args.model_config, account)
     except OperationalError:
         parser.exit(EXIT_UNHEALTHY, "Unable to read the paper session from PostgreSQL.\n")
-    except Exception:
+    except GuardError:
         parser.exit(
             EXIT_CONFIG, "Paper cycle not completed. Check private configuration, credentials or runtime state.\n",
         )
+    except Exception:
+        parser.exit(EXIT_SOFTWARE, "Unexpected paper setup software error.\n")
     exit_code = run_polls(
         runtime, args.session, venue, source, gateway, max_weight=args.max_weight, ticks=args.ticks,
         interval_seconds=args.interval_seconds, max_consecutive_failures=args.max_consecutive_failures,
