@@ -19,7 +19,15 @@ from uuid import uuid4
 from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
 from apps.agents.deploy.poll_fixture import update_heartbeat
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
-from apps.agents.paper_poll import EXIT_CONFIG, EXIT_SOFTWARE, EXIT_UNHEALTHY, main, poll_once, run_polls
+from apps.agents.paper_poll import (
+    EXIT_CONFIG,
+    EXIT_SOFTWARE,
+    EXIT_UNHEALTHY,
+    main,
+    make_poll_runtime,
+    poll_once,
+    run_polls,
+)
 from apps.agents.runtime import GuardError, Observation, PaperRuntime, SessionConfig
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
@@ -264,6 +272,30 @@ class PaperPollLoopTests(TestCase):
             main()
         self.assertEqual(exc.exception.code, EXIT_SOFTWARE)
         self.assertEqual(stderr.getvalue(), "Unexpected paper setup software error.\n")
+
+    def test_poller_runtime_bounds_connection_attempts(self):
+        from psycopg.conninfo import conninfo_to_dict
+
+        dsn = "postgresql://test:test-poll-password@localhost/paper"
+        for suffix, expected in (("", "5"), ("?connect_timeout=3", "3")):
+            with patch("apps.agents.paper_poll.PaperRuntime") as runtime:
+                make_poll_runtime(dsn + suffix)
+            configured = conninfo_to_dict(runtime.call_args.args[0])
+            self.assertEqual(configured["connect_timeout"], expected)
+            self.assertEqual(configured["password"], "test-poll-password")
+        for suffix in ("?connect_timeout=0", "?connect_timeout=-1", "?connect_timeout=900"):
+            with self.assertRaisesRegex(GuardError, "^invalid PostgreSQL polling connection configuration$"):
+                make_poll_runtime(dsn + suffix)
+
+    def test_fixture_bad_dsn_does_not_log_connection_details(self):
+        with tempfile.TemporaryDirectory() as work:
+            env = {**os.environ, "QBT_AGENTS_LOCAL_TEST_DSN": "malformed-private-dsn",
+                   "QBT_AGENTS_STATE_DIR": work}
+            result = subprocess.run([sys.executable, "-m", "apps.agents.deploy.poll_fixture", "supervise"],
+                                    env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, EXIT_CONFIG)
+            self.assertEqual(result.stderr, "Paper staging setup rejected; check private configuration.\n")
+            self.assertFalse((Path(work) / "poll-heartbeat.json").exists())
 
     def test_supervised_http_fixtures_serve_fresh_health(self):
         with tempfile.TemporaryDirectory() as work:

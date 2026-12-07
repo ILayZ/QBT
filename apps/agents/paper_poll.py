@@ -159,6 +159,22 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
     return EXIT_UNHEALTHY if failures else 0
 
 
+def make_poll_runtime(dsn: str) -> PaperRuntime:
+    """Bound database connection establishment and classify invalid DSNs."""
+    from psycopg import ProgrammingError
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    try:
+        settings = conninfo_to_dict(dsn)
+        timeout = int(settings.pop("connect_timeout", "5"))
+        if not 1 <= timeout <= 30:
+            raise ValueError
+        normalized_dsn = make_conninfo(connect_timeout=timeout, **settings)
+    except (ProgrammingError, ValueError):
+        raise GuardError("invalid PostgreSQL polling connection configuration") from None
+    return PaperRuntime(normalized_dsn)
+
+
 def _build_clients(model_path: Path, account: str):
     try:
         values = load_json(model_path.read_text(encoding="utf-8"))
@@ -213,7 +229,7 @@ def main() -> None:
     if not dsn:
         parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
-        runtime = PaperRuntime(dsn)
+        runtime = make_poll_runtime(dsn)
         config = runtime.status(args.session)["config"]
         account = config.get("paper_account_id")
         if not account:

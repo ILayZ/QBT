@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 
 from ..alpaca import AlpacaMarketData, AlpacaPaper
 from ..model_gateway import HttpResponse, ModelConfig, ModelGateway
-from ..paper_poll import run_polls
-from ..runtime import PaperRuntime, SessionConfig
+from ..paper_poll import EXIT_CONFIG, EXIT_SOFTWARE, EXIT_UNHEALTHY, make_poll_runtime, run_polls
+from ..runtime import GuardError, SessionConfig
 from .supervisor import beat, healthy, runtime_dsn, state_dir
 
 SYMBOL = "AAPL"
@@ -85,8 +85,11 @@ def main():
     if args.command == "health":
         raise SystemExit(0 if healthy(marker) else 1)
 
-    directory.mkdir(parents=True, exist_ok=True)
-    marker.unlink(missing_ok=True)
+    try:
+        from psycopg import OperationalError
+    except ImportError:
+        parser.exit(EXIT_CONFIG, "Paper staging requires the PostgreSQL driver.\n")
+
     stopped = Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
@@ -100,15 +103,30 @@ def main():
         update_heartbeat(marker, json.loads(line))
 
     try:
-        runtime = PaperRuntime(runtime_dsn())
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.unlink(missing_ok=True)
+        try:
+            dsn = runtime_dsn()
+        except (OSError, RuntimeError):
+            raise GuardError("invalid staging database configuration") from None
+        runtime = make_poll_runtime(dsn)
         runtime.initialize()
         runtime.create_session(SESSION, SessionConfig(SYMBOL, Decimal(1000), Decimal(300),
                                                      paper_account_id=ACCOUNT))
         result = run_polls(runtime, SESSION, *fixtures(), max_weight=Decimal("0.5"), ticks=20_160,
                            interval_seconds=POLL_SECONDS, sleeper=wait, emit=publish)
         raise SystemExit(result)
+    except OperationalError:
+        parser.exit(EXIT_UNHEALTHY, "Unable to initialize the paper staging session in PostgreSQL.\n")
+    except GuardError:
+        parser.exit(EXIT_CONFIG, "Paper staging setup rejected; check private configuration.\n")
+    except Exception:
+        parser.exit(EXIT_SOFTWARE, "Unexpected paper staging software error.\n")
     finally:
-        marker.unlink(missing_ok=True)
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            parser.exit(EXIT_SOFTWARE, "Unable to clear the paper staging heartbeat.\n")
 
 
 if __name__ == "__main__":
