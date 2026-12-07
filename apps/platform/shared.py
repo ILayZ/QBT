@@ -1,13 +1,16 @@
 import hashlib
 import json
 import logging
+import math
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from migrations import apply_migrations
 
@@ -123,8 +126,50 @@ def build_id():
         return digest
 
 
-def connect(**kwargs):
-    return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row, **kwargs)
+# Initialized in the API lifespan or worker main, never at import or before a fork.
+_pool = None
+
+
+@contextmanager
+def database_pool(*, default_max, connect_timeout, required_capacity=1):
+    global _pool
+    if _pool is not None:
+        raise RuntimeError("The process database pool is already running")
+    try:
+        minimum = int(os.environ.get("QBT_DB_POOL_MIN", "1"))
+        maximum = int(os.environ.get("QBT_DB_POOL_MAX", str(default_max)))
+        timeout = float(os.environ.get("QBT_DB_POOL_WAIT_SECONDS", "2"))
+    except ValueError:
+        raise ValueError("Invalid database pool configuration") from None
+    if not (1 <= minimum <= maximum <= 64 and maximum >= required_capacity):
+        raise ValueError(
+            f"Require 1 <= QBT_DB_POOL_MIN <= QBT_DB_POOL_MAX <= 64 and QBT_DB_POOL_MAX >= {required_capacity}"
+        )
+    if not math.isfinite(timeout) or not 0 < timeout <= 30:
+        raise ValueError("QBT_DB_POOL_WAIT_SECONDS must be in (0, 30]")
+    pool = ConnectionPool(
+        os.environ["DATABASE_URL"], kwargs={"row_factory": dict_row, "connect_timeout": connect_timeout},
+        min_size=minimum, max_size=maximum, timeout=timeout, max_waiting=64,
+        check=ConnectionPool.check_connection, open=False,
+    )
+    try:
+        pool.open(wait=True, timeout=max(connect_timeout, timeout))
+        _pool = pool
+        yield pool
+    finally:
+        _pool = None
+        pool.close()
+
+
+def connect(*, timeout=None, **kwargs):
+    pool = _pool
+    if pool is None:
+        # Standalone maintenance scripts have no service lifecycle and do not leave background workers behind.
+        return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row, **kwargs)
+    if kwargs:
+        raise TypeError("Pooled connection options must be set at service startup")
+    wait = pool.timeout if timeout is None else min(timeout, pool.timeout)
+    return pool.connection(timeout=wait)
 
 
 def initialize():

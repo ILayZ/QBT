@@ -19,7 +19,7 @@ FAILURE_CLASSES = frozenset({"build_unavailable", "engine_error", "execution_tim
 
 class QueueCollector:
     def collect(self):
-        with connect(connect_timeout=3) as db:
+        with connect() as db:
             rows = db.execute("""
                 SELECT state, CASE WHEN state = 'failed' THEN error_class END AS failure_class, COUNT(*) AS count,
                     EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at))) AS oldest_seconds,
