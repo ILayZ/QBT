@@ -2,15 +2,21 @@
 
 import json
 import os
+import subprocess
+import sys
+import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
 from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
-from apps.agents.paper_poll import poll_once
+from apps.agents.paper_poll import EXIT_UNHEALTHY, poll_once, run_polls
 from apps.agents.runtime import GuardError, Observation, PaperRuntime, SessionConfig
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
@@ -166,3 +172,86 @@ class PaperRecoveryTests(TestCase):
         self.assertEqual(self.rt.status(self.sid)["pause_reason"], "model_usage_exceeded")
         self.rt.set_paused(self.sid, False)
         self.assertFalse(self.rt.status(self.sid)["paused"])
+
+
+@skipUnless(DSN, "requires disposable QBT_AGENTS_TEST_DSN")
+class PaperPollLoopTests(TestCase):
+    def setUp(self):
+        self.runtime = PaperRuntime(DSN)
+        self.runtime.initialize()
+        self.sid = uuid4().hex
+        self.venue = SimulatedVenue(uuid4().hex)
+        self.runtime.create_session(self.sid, SessionConfig(
+            "AAPL", D(1000), D(300), paper_account_id=self.venue.paper_account_id,
+        ))
+        self.events = []
+        self.sleeps = []
+        self.policy = Hold()
+
+    def run_ticks(self, *, failure_limit=5, sleeper=None):
+        return run_polls(
+            self.runtime, self.sid, self.venue, Source(), self.policy, max_weight=D("0.5"), ticks=3,
+            interval_seconds=60, max_consecutive_failures=failure_limit,
+            sleeper=sleeper or self.sleeps.append, emit=lambda line: self.events.append(json.loads(line)),
+        )
+
+    def test_venue_unavailable_on_tick_two_does_not_stop_tick_three(self):
+        def sleep(delay):
+            self.sleeps.append(delay)
+            self.venue.clock_fault = len(self.sleeps) == 1
+
+        self.assertEqual(self.run_ticks(sleeper=sleep), 0)
+        self.assertEqual([x["tick"] for x in self.events], [1, 2, 3])
+        self.assertEqual([x["event"] for x in self.events], ["tick_result", "tick_error", "tick_result"])
+        self.assertEqual(self.events[1]["error_class"], "VenueUnavailable")
+        self.assertEqual(self.sleeps, [60, 120])
+        self.assertNotIn("temporary clock failure", repr(self.events))
+
+    def test_database_operational_error_continues_without_logging_secret(self):
+        from psycopg import OperationalError
+
+        original = self.runtime.claim
+        replies = [False, True, False]
+
+        def claim(*args, **kwargs):
+            if replies.pop(0):
+                raise OperationalError("private DSN and passwords")
+            return original(*args, **kwargs)
+
+        with patch.object(self.runtime, "claim", side_effect=claim):
+            self.assertEqual(self.run_ticks(), 0)
+        self.assertEqual([x["tick"] for x in self.events], [1, 2, 3])
+        self.assertEqual(self.events[1]["error_class"], "OperationalError")
+        self.assertEqual(self.events[2]["event"], "tick_result")
+        self.assertNotIn("private DSN and passwords", repr(self.events))
+
+    def test_consecutive_failure_limit_exits_without_a_fourth_attempt(self):
+        self.venue.clock_fault = True
+        self.assertEqual(self.run_ticks(failure_limit=2), EXIT_UNHEALTHY)
+        self.assertEqual([x["consecutive_failures"] for x in self.events], [1, 2])
+        self.assertEqual(self.sleeps, [120])
+        self.assertEqual(self.policy.calls, 0)
+        self.assertFalse(self.runtime.status(self.sid)["orders"])
+
+    def test_supervised_http_fixtures_serve_fresh_health(self):
+        with tempfile.TemporaryDirectory() as work:
+            env = {**os.environ, "QBT_AGENTS_LOCAL_TEST_DSN": DSN, "QBT_AGENTS_STATE_DIR": work}
+            fixture = [sys.executable, "-m", "apps.agents.deploy.poll_fixture"]
+            marker = Path(work) / "poll-heartbeat.json"
+            with subprocess.Popen([*fixture, "supervise"], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists(), "staging poll did not publish a heartbeat")
+                    self.assertEqual(subprocess.run([*fixture, "health"], env=env, timeout=5).returncode, 0)
+                finally:
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr)
+                events = [json.loads(line) for line in stdout.splitlines()]
+                self.assertEqual(events[0]["event"], "tick_result")
+                self.assertIn(events[0]["reason"], {"policy_hold", "already_decided"})
+            self.assertFalse(marker.exists())
+            self.assertEqual(subprocess.run([*fixture, "health"], env=env, timeout=5).returncode, 1)

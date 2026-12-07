@@ -11,11 +11,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from .alpaca import AlpacaMarketData, AlpacaPaper
-from .cycle import ACTIVE, CycleResult, DecisionInput, PaperBalances, RiskLimits, run_cycle
+from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
 from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
-from .venue_contract import VenueError
+from .venue_contract import VenueUnavailable
+
+EXIT_CONFIG = 2
+EXIT_UNHEALTHY = 3
 
 
 def poll_once(
@@ -40,8 +43,8 @@ def poll_once(
             try:
                 cap = venue.probe(symbol)
                 position = venue.available_position(symbol)
-            except VenueError:
-                return CycleResult("waiting", "paper_or_market_data_unavailable")
+            except VenueUnavailable:
+                return _unavailable()
             if cap.account_id != cfg["paper_account_id"]:
                 raise GuardError("paper-account identity does not match the session")
             if runtime.reconcile_balances(lease, cap.cash, position):
@@ -63,14 +66,91 @@ def poll_once(
         q = source.latest_quote(symbol)
         limits = RiskLimits(max_weight, cap.rules.quantity_step, cap.rules.tick_for(q.ask))
         position = venue.available_position(symbol)
-    except VenueError:
-        return CycleResult("waiting", "paper_or_market_data_unavailable")
+    except VenueUnavailable:
+        return _unavailable()
     market = DecisionInput(
         symbol, Bar(last.end, last.open, last.close), int(last.end.timestamp() // 60),
         q.ask, q.bid, q.timestamp, True,
     )
     return run_cycle(runtime, lease, venue, provider, market,
                      PaperBalances(cap.account_id, cap.cash, position), limits)
+
+
+def _unavailable() -> CycleResult:
+    return CycleResult("waiting", "paper_or_market_data_unavailable", error_class="VenueUnavailable")
+
+
+def _problem(tick, error_class, safe_message, *, failures=None):
+    event = {"tick": tick, "event": "tick_error", "error_class": error_class, "safe_message": safe_message}
+    if failures is not None:
+        event["consecutive_failures"] = failures
+    return event
+
+
+def _tick(runtime, session_id, owner, venue, source, provider, max_weight, operational_error):
+    lease = runtime.claim(session_id, owner, ttl_seconds=180)
+    try:
+        result = poll_once(runtime, lease, venue, source, provider, max_weight=max_weight)
+    except Exception:
+        try:
+            runtime.release(lease)
+        except (LeaseLost, operational_error):
+            # Preserve the primary failure. If release could not commit, the
+            # old lease expires normally and the next tick must claim anew.
+            pass
+        raise
+    try:
+        runtime.release(lease)
+    except LeaseLost:
+        pass
+    return result
+
+
+def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks, interval_seconds,
+              max_consecutive_failures=5, sleeper=time.sleep, emit=print):
+    """Run bounded, independently fenced ticks. Failed ticks are never replayed."""
+    from psycopg import OperationalError
+
+    owner = "paper-" + uuid4().hex
+    failures = 0
+    for tick in range(1, ticks + 1):
+        try:
+            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, OperationalError)
+        except OperationalError:
+            problem = ("OperationalError", "Database connection interrupted; next tick will claim a new lease.")
+        except LeaseLost:
+            problem = ("LeaseLost", "Paper session lease unavailable.")
+        except InvalidObservation:
+            problem = ("InvalidObservation", "Unsafe observation discarded without a decision.")
+        except VenueUnavailable:
+            problem = ("VenueUnavailable", "Paper venue temporarily unavailable.")
+        except (ConnectionError, TimeoutError):
+            problem = ("NetworkError", "A paper endpoint connection failed.")
+        except Exception:
+            emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
+                             "fatal": True}))
+            return EXIT_CONFIG
+        else:
+            if result.error_class:
+                problem = (result.error_class, "Paper venue or market data unavailable.")
+            else:
+                problem = None
+                event = asdict(result)
+                event.pop("error_class")
+                emit(json.dumps({"tick": tick, "event": "tick_result", **event}))
+
+        if problem:
+            failures += 1
+            emit(json.dumps(_problem(tick, *problem, failures=failures)))
+            if failures >= max_consecutive_failures:
+                return EXIT_UNHEALTHY
+        else:
+            failures = 0
+        if tick < ticks:
+            # At most 5 minutes extra delay; don't shorten a long normal interval.
+            delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
+            sleeper(delay)
+    return EXIT_UNHEALTHY if failures else 0
 
 
 def main() -> None:
@@ -80,12 +160,20 @@ def main() -> None:
     parser.add_argument("--max-weight", type=Decimal, required=True)
     parser.add_argument("--ticks", type=int, default=1, help="bounded run; one paper poll by default")
     parser.add_argument("--interval-seconds", type=int, default=60, help="delay between polls, 30 to 3600 seconds")
+    parser.add_argument("--max-consecutive-failures", type=int, default=5,
+                        help="stop with exit 3 after this many transient failures (1–20)")
     parser.add_argument("--confirm-paper-only", action="store_true", required=True)
     args = parser.parse_args()
+    try:
+        from psycopg import OperationalError
+    except ImportError:
+        parser.exit(EXIT_CONFIG, "Paper polling requires the PostgreSQL driver.\n")
     try:
         if not args.max_weight.is_finite() or not 0 <= args.max_weight <= 1:
             raise ValueError
         if not 1 <= args.ticks <= 20_160 or not 30 <= args.interval_seconds <= 3600:
+            raise ValueError
+        if not 1 <= args.max_consecutive_failures <= 20:
             raise ValueError
         runtime = PaperRuntime(os.environ["QBT_AGENTS_DSN"])
         config = runtime.status(args.session)["config"]
@@ -98,21 +186,19 @@ def main() -> None:
                             expected_account_id=account)
         source = AlpacaMarketData(key_id=os.environ.get("QBT_ALPACA_DATA_KEY"),
                                   secret=os.environ.get("QBT_ALPACA_DATA_SECRET"))
-        owner = "paper-" + uuid4().hex
-        for i in range(args.ticks):
-            lease = runtime.claim(args.session, owner, ttl_seconds=180)
-            try:
-                result = poll_once(runtime, lease, venue, source, gateway, max_weight=args.max_weight)
-                print(json.dumps(asdict(result)), flush=True)
-            finally:
-                try:
-                    runtime.release(lease)
-                except LeaseLost:
-                    pass
-            if i + 1 < args.ticks:
-                time.sleep(args.interval_seconds)
-    except (OSError, KeyError, TypeError, ValueError, GuardError, VenueError):
-        parser.exit(2, "Paper cycle not completed. Check private configuration, credentials or runtime state.\n")
+    except OperationalError:
+        parser.exit(EXIT_UNHEALTHY, "Unable to read the paper session from PostgreSQL.\n")
+    except Exception:
+        parser.exit(
+            EXIT_CONFIG, "Paper cycle not completed. Check private configuration, credentials or runtime state.\n",
+        )
+    exit_code = run_polls(
+        runtime, args.session, venue, source, gateway, max_weight=args.max_weight, ticks=args.ticks,
+        interval_seconds=args.interval_seconds, max_consecutive_failures=args.max_consecutive_failures,
+        emit=lambda line: print(line, flush=True),
+    )
+    if exit_code:
+        parser.exit(exit_code)
 
 
 if __name__ == "__main__":

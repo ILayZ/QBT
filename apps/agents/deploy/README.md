@@ -1,7 +1,7 @@
 # Private agents staging (paper only)
 
 This Compose project is a **fake venue** smoke and fault-injection environment.
-It never uses broker APIs, model providers, live credentials, or real funds.
+It never sends requests to broker APIs or model providers, requires live credentials, or uses real funds.
 It starts the PostgreSQL-backed durable runtime, not the existing QBT platform
 or a public web interface. Broker-specific testing and the authorized seven-day
 soak are separate gates; a green fake run does not satisfy those gates.
@@ -14,7 +14,7 @@ Run from the repository root with Docker Engine and the Compose v2 plugin:
 umask 077
 secret_dir="$(mktemp -d)"
 openssl rand -hex 32 > "$secret_dir/db-password"
-# Compose locally bind-mounts the file; both non-root services must read it.
+# Compose locally bind-mounts the file; the services must be able to read it.
 # The parent directory remains mode 0700 on the host.
 chmod 0444 "$secret_dir/db-password"
 export QBT_AGENTS_SECRET_PATH="$secret_dir/db-password"
@@ -45,6 +45,14 @@ still allows heartbeats and reconciliation. The operator pause prevents new
 orders, but does not auto-cancel or liquidate existing positions. The fixture
 has no autonomous strategy, market feed or exposed API.
 
+A second service, `poll-fixture`, runs the same bounded `paper_poll` loop on
+its own PostgreSQL session. It injects canned responses at the broker,
+market-data and model HTTP transports, always returns HOLD from the model,
+and rejects any order request. Its health check reads a separate heartbeat
+and clears it on a tick error or shutdown. Inspect the sanitized tick JSON
+with `dc logs poll-fixture`; this only demonstrates the software path,
+not external broker access or uptime.
+
 ## Restart and pause fault drill
 
 ```sh
@@ -65,6 +73,15 @@ For a local PostgreSQL integration without containers, set
 creation permissions and `QBT_AGENTS_STATE_DIR` to an empty private directory,
 then run `python -m apps.agents.deploy.supervisor drill`. Do not point the
 override at a QBT platform or shared database. It is not a Compose setting.
+
+The actual `apps.agents.paper_poll` entry point emits one JSON line per
+attempted tick. Connection interruptions, lease contention, rejected
+observations and temporary venue failures back off before the next tick.
+It exits with code 2 for fatal configuration or runtime rejection, or 3 for
+the configured consecutive-failure limit (default five) or a bounded run
+ending with a transient failure. The runner never retries an already
+submitted order or replays a failed tick immediately; durable runtime
+reconciliation still controls ambiguous submissions.
 
 ## Seven-day paper acceptance runbook (not run)
 

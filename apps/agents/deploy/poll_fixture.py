@@ -1,0 +1,111 @@
+"""Private staging of the real paper polling loop with injected HTTP fixtures."""
+
+import argparse
+import json
+import signal
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from threading import Event
+from urllib.parse import urlsplit
+
+from ..alpaca import AlpacaMarketData, AlpacaPaper
+from ..model_gateway import HttpResponse, ModelConfig, ModelGateway
+from ..paper_poll import run_polls
+from ..runtime import PaperRuntime, SessionConfig
+from .supervisor import beat, healthy, runtime_dsn, state_dir
+
+SYMBOL = "AAPL"
+ACCOUNT = "staging-poll-fixture"
+SESSION = "staging-poll-fixture"
+MODEL = "gpt-4o-mini-2024-07-18"
+POLL_SECONDS = 2
+
+
+def fixtures():
+    def payload(value):
+        return 200, json.dumps(value).encode()
+
+    def broker(method, url, _headers, _body):
+        parsed = urlsplit(url)
+        assert method == "GET" and parsed.netloc == "paper-api.alpaca.markets", "fixture permits reads only"
+        if parsed.path == "/v2/clock":
+            now = datetime.now(timezone.utc)
+            return payload({"is_open": True, "timestamp": now.isoformat(),
+                            "next_close": (now + timedelta(hours=1)).isoformat()})
+        if parsed.path == "/v2/account":
+            return payload({"id": ACCOUNT, "currency": "USD", "status": "ACTIVE", "cash": "1000",
+                            "account_blocked": False, "trading_blocked": False})
+        if parsed.path == f"/v2/assets/{SYMBOL}":
+            return payload({"symbol": SYMBOL, "class": "us_equity", "status": "active", "tradable": True})
+        if parsed.path == f"/v2/positions/{SYMBOL}":
+            return 404, b""
+        raise AssertionError("unexpected paper request")
+
+    def market(method, url, _headers, _body):
+        parsed = urlsplit(url)
+        assert method == "GET" and parsed.netloc == "data.alpaca.markets", "fixture permits reads only"
+        now = datetime.now(timezone.utc)
+        if parsed.path == "/v2/stocks/bars":
+            start = now.replace(second=0, microsecond=0) - timedelta(minutes=2)
+            return payload({"bars": {SYMBOL: [{"t": start.isoformat(), "o": 100, "h": 101,
+                                              "l": 99, "c": 100, "v": 20}]}, "next_page_token": None})
+        if parsed.path == "/v2/stocks/quotes/latest":
+            return payload({"quotes": {SYMBOL: {"t": now.isoformat(), "ap": 100, "bp": 99.99}}})
+        raise AssertionError("unexpected market request")
+
+    def provider(host, path, *_args):
+        assert (host, path) == ("api.openai.com", "/v1/chat/completions"), "unexpected fixture provider"
+        _, body = payload({"model": MODEL, "usage": {"prompt_tokens": 130, "completion_tokens": 15},
+                           "choices": [{"finish_reason": "stop",
+                                       "message": {"content": '{"action":"hold","weight":null}'}}]})
+        return HttpResponse(200, body)
+
+    return (
+        AlpacaPaper("fixture-paper-key", "fixture-paper-secret", transport=broker, expected_account_id=ACCOUNT),
+        AlpacaMarketData(transport=market),
+        ModelGateway(ModelConfig("openai", MODEL, 2048, 64, 1, 1, 1_000_000, 2_112_000_000,
+                                 timeout_seconds=1), "fixture-model-key", transport=provider),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["supervise", "health"])
+    args = parser.parse_args()
+    directory = state_dir()
+    marker = directory / "poll-heartbeat.json"
+    if args.command == "health":
+        raise SystemExit(0 if healthy(marker) else 1)
+
+    directory.mkdir(parents=True, exist_ok=True)
+    marker.unlink(missing_ok=True)
+    stopped = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    signal.signal(signal.SIGINT, lambda *_: stopped.set())
+
+    def wait(seconds):
+        if stopped.wait(seconds):
+            raise SystemExit(0)
+
+    def publish(line):
+        print(line, flush=True)
+        event = json.loads(line)
+        if event["event"] == "tick_result" and event["reason"] in {"policy_hold", "already_decided", "paused"}:
+            beat(marker, paused=event["reason"] == "paused")
+        else:
+            marker.unlink(missing_ok=True)
+
+    try:
+        runtime = PaperRuntime(runtime_dsn())
+        runtime.initialize()
+        runtime.create_session(SESSION, SessionConfig(SYMBOL, Decimal(1000), Decimal(300),
+                                                     paper_account_id=ACCOUNT))
+        result = run_polls(runtime, SESSION, *fixtures(), max_weight=Decimal("0.5"), ticks=20_160,
+                           interval_seconds=POLL_SECONDS, sleeper=wait, emit=publish)
+        raise SystemExit(result)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
