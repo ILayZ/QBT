@@ -26,8 +26,10 @@ bar in the original dataset, and add:
 ```
 
 Replace the placeholder `lab_spec` with that full comparator spec. Each
-half-open window independently resets the schedule, portfolio, and rule
-history, using its own slice of recorded actions. The gate hashes each
+half-open window independently resets the portfolio and rule history, using
+its own slice of recorded actions. The contribution schedule stays aligned
+to the original bar calendar; only contributions with a full decision and
+fill cycle inside the window are included (schema v2 and later). The gate hashes each
 window's bars and absolute boundaries separately from the whole input file.
 
 Training selects one challenger by the highest time-weighted return (TWR),
@@ -49,3 +51,46 @@ Verification produces the same canonical bytes only for an unchanged dataset
 and consistent saved report. A newly generated plan/report pair is not proof
 of a prior preregistration. Save the original plan and input hashes before
 examining holdout outcomes for independently auditable research.
+
+## Optional paired holdout sensitivity (schema v3)
+
+For descriptive diagnostics, choose and record an unsigned 64-bit seed
+before looking at the holdouts:
+
+```sh
+python -m apps.agents.lab_gate run --bars bars.csv --spec plan.json --bootstrap-seed 42 > gate.json
+python -m apps.agents.lab_gate verify --bars bars.csv --report gate.json > checked.json
+cmp gate.json checked.json
+python -m apps.agents.lab_report --comparison comparison.json --gate gate.json --output report.html
+```
+
+The seeded sampler uses moving blocks of `floor(sqrt(window_bars))` bars.
+For each of 512 full-length resamples it draws from the contiguous in-window
+blocks, using the **same starts** for DCA and the selected challenger, and
+truncates the final sampled block if needed. It compounds each policy's
+realized per-bar TWR factors (derived from the comparator's published TWR
+index, initially 1), then recomputes each path's maximum drawdown including
+across block boundaries. The artifact and report show the 5th and 95th
+nearest-rank percentiles of the paired TWR advantage and drawdown reduction.
+A window with fewer than 64 regular bars, uneven spacing, or an unusable TWR
+path displays an explicit unavailable reason, not a zero or guessed range.
+A valid TWR index that rounded to zero is unusable for computing ratios;
+missing, out-of-order or malformed observations in an eligible window are
+errors instead. The last partial block is a prefix of a draw from the same
+full-block start population.
+
+These are **descriptive sensitivity ranges, not confidence intervals**.
+The calculation resamples returns observed after each policy ran; it does
+not rerun trading decisions or cash flows on synthetic market histories.
+The block rule and minimum window are practical defaults, not proofs of
+independence or stationarity. Identical realized paths have a degenerate
+zero range; that is not evidence that the underlying policies are identical.
+This diagnostic does not adjust for choosing one of two challengers on
+training, the OR between return and drawdown criteria, or trying alternate
+plans. It cannot change a verdict or qualify a policy for promotion. A
+calibrated statistical gate would need separate preregistration of its
+hypotheses, data requirements and multiplicity policy.
+
+Without the new flag, output remains schema v2. Both v1 and v2 still verify
+under their original rules, and v3 replays with the seed stored in the
+artifact. A seed in the artifact is not evidence of prior preregistration.
