@@ -19,6 +19,9 @@ pub use walk_forward::{
     WindowBounds, WindowOptimization,
 };
 
+// Keep the target stable for subscribers selecting backtest events across modules.
+const TRACE_TARGET: &str = module_path!();
+
 #[derive(Debug, Clone, Default)]
 pub struct Backtester {
     pub config: BacktestConfig,

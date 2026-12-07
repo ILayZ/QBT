@@ -1,4 +1,6 @@
-use super::{BacktestResult, Backtester, BuyBudget, StrategyRun, validate_cash_flows};
+use super::{
+    BacktestResult, Backtester, BuyBudget, StrategyRun, TRACE_TARGET, validate_cash_flows,
+};
 use crate::data::PriceSeries;
 use crate::metrics::finite_ratio;
 use crate::run::{ProgressUnit, RunProgress};
@@ -198,6 +200,7 @@ impl Backtester {
         series.validate_with(timeframe)?;
 
         info!(
+            target: TRACE_TARGET,
             train_months = wf_config.train_months,
             test_months = wf_config.test_months,
             "Starting walk-forward analysis"
@@ -303,6 +306,7 @@ impl Backtester {
             / oos_results.len() as f64;
 
         info!(
+            target: TRACE_TARGET,
             oos_periods = oos_results.len(),
             total_return = total_oos_return,
             avg_sharpe = avg_oos_sharpe,
