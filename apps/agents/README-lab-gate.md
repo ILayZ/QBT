@@ -74,6 +74,10 @@ across block boundaries. The artifact and report show the 5th and 95th
 nearest-rank percentiles of the paired TWR advantage and drawdown reduction.
 A window with fewer than 64 regular bars, uneven spacing, or an unusable TWR
 path displays an explicit unavailable reason, not a zero or guessed range.
+A valid TWR index that rounded to zero is unusable for computing ratios;
+missing, out-of-order or malformed observations in an eligible window are
+errors instead. The last partial block is a prefix of a draw from the same
+full-block start population.
 
 These are **descriptive sensitivity ranges, not confidence intervals**.
 The calculation resamples returns observed after each policy ran; it does

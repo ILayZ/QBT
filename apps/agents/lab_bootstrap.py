@@ -1,9 +1,12 @@
 """Descriptive paired moving-block resampling of held-out, realized TWR paths."""
 
-from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, Overflow, localcontext
+import re
+from decimal import ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, InvalidOperation, Overflow, localcontext
 from hashlib import sha256
 from math import isqrt
 from typing import NamedTuple
+
+from .paper import InvalidInput
 
 MIN_BARS = 64
 RESAMPLES = 512
@@ -12,6 +15,7 @@ METHOD = "paired_moving_block_twr_v1"
 ONE = Decimal(1)
 ZERO = Decimal(0)
 STEP = Decimal("0.000000000001")
+_TWR_INDEX = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?")
 
 
 class Path(NamedTuple):
@@ -36,20 +40,30 @@ def _append(left: Path, right: Path) -> Path:
                 min(left.trough, left.growth * right.trough), max(left.drawdown, right.drawdown, cross_drawdown))
 
 
-def _factors(events: list[dict], count: int) -> list[Decimal] | None:
-    observations = [event for event in events if event["event"] == "observation"]
-    if len(observations) != count or any(event["bar"] != i for i, event in enumerate(observations)):
+def _factors(participants: dict, policy: str, count: int) -> list[Decimal] | None:
+    message = f"malformed comparator TWR observations for {policy}"
+    participant = participants.get(policy)
+    events = participant.get("events") if isinstance(participant, dict) else None
+    if not isinstance(events, list):
+        raise InvalidInput(message)
+    observations = []
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            raise InvalidInput(message)
+        if event["event"] != "observation":
+            continue
+        bar, raw = event.get("bar"), event.get("twr_index")
+        if (type(bar) is not int or bar != len(observations)
+                or not isinstance(raw, str) or _TWR_INDEX.fullmatch(raw) is None):
+            raise InvalidInput(message)
+        observations.append(Decimal(raw))
+    if len(observations) != count:
+        raise InvalidInput(message)
+    if ZERO in observations:
+        # A valid published index can round to zero. A ratio through it
+        # cannot represent the underlying path; abstain after validating it.
         return None
-    factors = []
-    previous = ONE
-    for event in observations:
-        index = Decimal(event["twr_index"])
-        if not index.is_finite() or index <= ZERO:
-            # Compounding observations rounded to a zero index is undefined.
-            return None
-        factors.append(index / previous)
-        previous = index
-    return factors
+    return [index / previous for index, previous in zip(observations, [ONE, *observations[:-1]], strict=True)]
 
 
 def _blocks(factors: list[Decimal], length: int, starts: int) -> list[Path]:
@@ -97,13 +111,17 @@ def sample(participants: dict, selected: str, n: int, seed: int, digest: str, *,
     full_blocks, tail = divmod(n, block)
     try:
         # Fixed decimal context; no runtime math library/PRNG dependence.
-        with localcontext(Context(prec=64, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, Overflow])):
-            baseline = _factors(participants["dca"]["events"], n)
-            challenger = _factors(participants[selected]["events"], n)
+        with localcontext(Context(
+            prec=64, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, Overflow, DivisionByZero],
+        )):
+            baseline = _factors(participants, "dca", n)
+            challenger = _factors(participants, selected, n)
             if baseline is None or challenger is None:
                 return {"status": "unavailable", "reason": "missing_or_unusable_twr"}
             base_blocks = _blocks(baseline, block, population)
             challenger_blocks = _blocks(challenger, block, population)
+            # The last draw still has the full block's start population.
+            # Precompute only its prefix instead of visiting discarded values.
             base_tail = _blocks(baseline, tail, population) if tail else []
             challenger_tail = _blocks(challenger, tail, population) if tail else []
             indices = _starts(seed, digest, population)
@@ -125,5 +143,5 @@ def sample(participants: dict, selected: str, n: int, seed: int, digest: str, *,
                 raise InvalidOperation
             return {"status": "available", "block_bars": block,
                     "return_advantage": _interval(gains), "drawdown_reduction": _interval(improvements)}
-    except (ArithmeticError, KeyError, TypeError, ValueError):
+    except (InvalidOperation, Overflow, DivisionByZero):
         return {"status": "unavailable", "reason": "missing_or_unusable_twr"}

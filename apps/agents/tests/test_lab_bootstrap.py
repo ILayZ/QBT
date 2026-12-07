@@ -10,12 +10,13 @@ import unittest
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from apps.agents.lab import compare
-from apps.agents.lab_bootstrap import ORIGIN, _append, _blocks, sample
+from apps.agents.lab_bootstrap import ORIGIN, RESAMPLES, _append, _blocks, sample
 from apps.agents.lab_gate import encode, evaluate, verify
 from apps.agents.lab_report import render_report
-from apps.agents.paper import Bar
+from apps.agents.paper import Bar, InvalidInput
 from apps.agents.tests.test_lab_gate import BARS, SPEC, START
 
 
@@ -41,6 +42,35 @@ class LabBootstrapTests(unittest.TestCase):
         events[13]["twr_index"] = "0"
         self.assertEqual(sample(participants, "agent", 64, 101, "a" * 64, regular=True)["reason"],
                          "missing_or_unusable_twr")
+
+    def test_malformed_observations_are_not_hidden_by_unavailable_diagnostic(self):
+        events = [{"event": "observation", "bar": i, "twr_index": "1"} for i in range(64)]
+        participants = {"dca": {"events": events}, "agent": {"events": events}}
+        for case in (
+            None, [], {}, [23, *events[1:]], events[:-1],
+            [{**events[0], "bar": False}, *events[1:]],
+            [events[1], events[0], *events[2:]],
+            *([{**events[0], "twr_index": x}, *events[1:]] for x in ("-1", "NaN", "1e2", None, 1)),
+            [{**events[0], "twr_index": "0"}, *events[1:-1], {"event": "observation", "bar": 63}],
+        ):
+            with self.subTest(case=repr(case)[:100]):
+                with self.assertRaisesRegex(InvalidInput, "malformed comparator TWR observations for agent"):
+                    sample({**participants, "agent": {"events": case}}, "agent", 64, 42, "a" * 64, regular=True)
+
+    def test_tail_is_the_prefix_of_a_draw_from_the_full_block_population(self):
+        # 65 bars -> 8 full blocks of 8 bars plus the first bar of a ninth.
+        # The last eligible full block begins at 57. Its first factor is 2,
+        # while its discarded last factor is 25. Short-block sampling could
+        # choose a start as late as 64; that is not this algorithm.
+        n = 65
+        baseline = [{"event": "observation", "bar": i, "twr_index": "1"} for i in range(n)]
+        challenger = [*baseline[:57], *[{"event": "observation", "bar": i, "twr_index": "2"}
+                                      for i in range(57, 64)], {"event": "observation", "bar": 64, "twr_index": "50"}]
+        participants = {"dca": {"events": baseline}, "agent": {"events": challenger}}
+        with patch("apps.agents.lab_bootstrap._starts", return_value=iter(([0] * 8 + [57]) * RESAMPLES)) as starts:
+            result = sample(participants, "agent", n, 42, "a" * 64, regular=True)
+        starts.assert_called_once_with(42, "a" * 64, 58)
+        self.assertEqual(list(map(Decimal, result["return_advantage"])), [Decimal(1)] * 2)
 
     def test_small_windows_abstain_without_changing_the_gate_decision(self):
         baseline = evaluate(BARS, "a" * 64, SPEC)
