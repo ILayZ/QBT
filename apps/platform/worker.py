@@ -16,7 +16,17 @@ from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
-from shared import ARTIFACTS, BINARY, STANDARD_ARTIFACTS, build_id, configure_logging, connect, initialize, option_flags
+from shared import (
+    ARTIFACTS,
+    BINARY,
+    STANDARD_ARTIFACTS,
+    build_id,
+    configure_logging,
+    connect,
+    database_pool,
+    initialize,
+    option_flags,
+)
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
@@ -86,7 +96,7 @@ def log_run(level, event, run, error_class=None, **details):
 
 
 def claim(build, lease):
-    with connect(connect_timeout=5) as db:
+    with connect() as db:
         failed = db.execute("""
             WITH exhausted AS (
                 SELECT id FROM qbt_runs
@@ -122,7 +132,7 @@ def claim(build, lease):
 def reconcile(build, lease):
     # Queued runs for a build that no live worker serves would otherwise wait forever.
     grace = 3 * lease
-    with connect(connect_timeout=5) as db:
+    with connect() as db:
         db.execute("""
             INSERT INTO qbt_workers (id, build, last_seen) VALUES (%s, %s, clock_timestamp())
             ON CONFLICT (id) DO UPDATE SET build = EXCLUDED.build, last_seen = EXCLUDED.last_seen
@@ -160,7 +170,7 @@ def lock_attempt(db, run):
 
 
 def renew(run, lease, *, timeout=RENEW_TIMEOUT_SECONDS, progress=None):
-    with connect(connect_timeout=5) as db:
+    with connect(timeout=timeout) as db:
         # Bound the ownership check even if another transaction holds the row.
         db.execute("SELECT set_config('statement_timeout', %s, true)",
                    (f"{max(1, math.ceil(timeout * 1000))}ms",))
@@ -196,7 +206,7 @@ def read_progress(path):
 
 
 def simulate(run, work, settings):
-    with connect(connect_timeout=5) as db:
+    with connect() as db:
         dataset = db.execute(f"""
             SELECT csv, format, symbol, quote_currency, {storage.REFERENCE_FIELDS}
             FROM qbt_datasets WHERE project_id = %s AND id = %s
@@ -301,7 +311,7 @@ def finish(run, work, error=None, *, error_class=None, settings=None):
     else:
         names = STANDARD_ARTIFACTS
     store = storage.configured_store() if error is None else None
-    with connect(connect_timeout=5) as db, db.transaction():
+    with connect() as db, db.transaction():
         if store is not None:
             references = stage_run_artifacts(db, store, run, work, names, settings)
             if references is None:
@@ -372,7 +382,7 @@ def run_once(build, settings, reconcile_now=True):
         return step(build, settings, reconcile_now)
     except OperationalError as exc:
         # The lease expires if a database outage interrupts the attempt.
-        LOGGER.warning("Worker database operation failed: %s", exc)
+        LOGGER.warning("Worker database operation failed: %s", type(exc).__name__)
     except Exception:
         LOGGER.exception("Worker iteration failed")
     return False
@@ -394,13 +404,14 @@ def main():
 
     if os.name == "posix":
         signal.signal(signal.SIGTERM, stop_worker)
-    initialize()
-    build = build_id()
-    poller = Poller(settings)
-    while stop_status is None:
-        claimed = run_once(build, settings, poller.should_reconcile())
-        if stop_status is None:
-            poller.wait(claimed)
+    with database_pool(default_max=2, connect_timeout=5, required_capacity=2):
+        initialize()
+        build = build_id()
+        poller = Poller(settings)
+        while stop_status is None:
+            claimed = run_once(build, settings, poller.should_reconcile())
+            if stop_status is None:
+                poller.wait(claimed)
     raise SystemExit(stop_status)
 
 

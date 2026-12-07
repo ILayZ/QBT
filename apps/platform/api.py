@@ -50,6 +50,7 @@ from shared import (
     build_id,
     configure_logging,
     connect,
+    database_pool,
     initialize,
     max_search_trials,
     option_flags,
@@ -366,14 +367,15 @@ def host_name(value):
 @asynccontextmanager
 async def lifespan(app):
     configure_logging(LOGGER)
-    initialize()
-    app.state.shared_access = access_mode()
-    app.state.allowed_hosts = allowed_hosts()
-    app.state.project_quotas = project_quotas(app.state.shared_access)
-    app.state.max_search_trials = max_search_trials()
-    app.state.build = BUILD
-    app.state.rule_draft_limit = rule_drafts.DraftLimit()
-    yield
+    with database_pool(default_max=8, connect_timeout=3):
+        initialize()
+        app.state.shared_access = access_mode()
+        app.state.allowed_hosts = allowed_hosts()
+        app.state.project_quotas = project_quotas(app.state.shared_access)
+        app.state.max_search_trials = max_search_trials()
+        app.state.build = BUILD
+        app.state.rule_draft_limit = rule_drafts.DraftLimit()
+        yield
 
 
 app = FastAPI(title="QBT platform", lifespan=lifespan)
@@ -383,6 +385,11 @@ app.include_router(router)
 @app.exception_handler(DatasetError)
 async def dataset_error(_request, error):
     return JSONResponse({"detail": error.detail}, status_code=error.status, headers=error.headers)
+
+
+@app.exception_handler(OperationalError)
+async def database_unavailable(_request, _error):
+    return JSONResponse({"detail": "Database unavailable"}, status_code=503, headers=PRIVATE_HEADERS)
 
 
 @app.exception_handler(storage.StorageError)
@@ -457,7 +464,7 @@ def health():
 @app.get("/readyz", include_in_schema=False)
 def readiness():
     try:
-        with connect(connect_timeout=3) as db:
+        with connect() as db:
             applied = {row["version"] for row in db.execute("SELECT version FROM qbt_schema_migrations")}
         ready = applied == {version for version, _, _ in MIGRATIONS} and build_id() == BUILD
     except (DatabaseError, OSError):

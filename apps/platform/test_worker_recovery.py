@@ -434,7 +434,7 @@ class WorkerShutdownTest(unittest.TestCase):
                 signal.raise_signal(signal.SIGTERM)
             return False
 
-        with patch("worker.initialize"), patch("worker.build_id"), \
+        with patch("worker.database_pool"), patch("worker.initialize"), patch("worker.build_id"), \
                 patch("worker.run_once", side_effect=interrupt_iteration) as iteration, \
                 patch("worker.Poller.wait", side_effect=AssertionError("Worker ignored SIGTERM")), \
                 self.assertRaises(SystemExit) as stopped:

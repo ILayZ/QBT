@@ -192,11 +192,6 @@ def object_lock_id(key):
     return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big", signed=True)
 
 
-def object_session_lock(db, key):
-    """Fence the key until the caller closes its dedicated connection."""
-    db.execute("SELECT pg_advisory_lock(%s)", (object_lock_id(key),))
-
-
 def object_lock(db, key, *, try_lock=False):
     lock_id = object_lock_id(key)
     if try_lock:
