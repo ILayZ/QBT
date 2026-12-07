@@ -151,6 +151,23 @@ def validate_gate_plan(spec: object, length: int, *, aligned: bool = True) -> Ga
     return GatePlan(lab_spec, train, holdouts, advantage, improvement, shortfall)
 
 
+def select_challenger(scores: dict) -> str:
+    """Rank the fixed challenger set using the frozen training tie-break."""
+    return min(("rule", "agent"), key=lambda name: (
+        -Decimal(scores[name]["twr"]), Decimal(scores[name]["max_drawdown"]), name != "rule",
+    ))
+
+
+def classify_holdout(gain: Decimal, reduction: Decimal, plan: GatePlan) -> tuple[bool, str]:
+    if gain >= plan.advantage:
+        return True, "return_advantage"
+    if reduction >= plan.improvement and gain >= -plan.shortfall:
+        return True, "drawdown_reduction_with_bounded_shortfall"
+    if reduction >= plan.improvement:
+        return False, "excess_return_shortfall"
+    return False, "neither_threshold_met"
+
+
 def _evaluate(
     bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
     bootstrap: dict | None = None,
@@ -166,23 +183,14 @@ def _evaluate(
         train_sha, scores, _ = _compute(bars, train, lab_spec, comparator, schema_version)
         # Training ranks only the challengers. DCA-relative pass criteria are
         # applied out of sample; exact ties favor the deterministic rule.
-        selected = min(("rule", "agent"), key=lambda name: (
-            -Decimal(scores[name]["twr"]), Decimal(scores[name]["max_drawdown"]), name != "rule",
-        ))
+        selected = select_challenger(scores)
         results = []
         for bounds in holdouts:
             win_sha, win_scores, participants = _compute(bars, bounds, lab_spec, comparator, schema_version)
             baseline, challenger = win_scores["dca"], win_scores[selected]
             gain = Decimal(challenger["twr"]) - Decimal(baseline["twr"])
             reduction = Decimal(baseline["max_drawdown"]) - Decimal(challenger["max_drawdown"])
-            if gain >= plan.advantage:
-                passed, reason = True, "return_advantage"
-            elif reduction >= plan.improvement and gain >= -plan.shortfall:
-                passed, reason = True, "drawdown_reduction_with_bounded_shortfall"
-            elif reduction >= plan.improvement:
-                passed, reason = False, "excess_return_shortfall"
-            else:
-                passed, reason = False, "neither_threshold_met"
+            passed, reason = classify_holdout(gain, reduction, plan)
             row = {
                 "window": list(bounds),
                 "dataset_sha256": win_sha,
@@ -239,10 +247,7 @@ def verify(
         raise InvalidInput("not an Agent Lab gate report")
     config = None
     if version == BOOTSTRAP_SCHEMA_VERSION:
-        raw_config = _mapping(saved.get("bootstrap"), {"method", "seed", "resamples", "percentiles"}, "bootstrap")
-        config = lab_bootstrap.config(raw_config["seed"])
-        if config != raw_config:
-            raise InvalidInput("unsupported bootstrap configuration")
+        config = lab_bootstrap.validate_config(saved.get("bootstrap"))
     rebuilt = encode(_evaluate(bars, data_sha, saved.get("spec"), comparator, version, config))
     if rebuilt != report:
         raise InvalidInput("gate report differs from canonical offline reevaluation")

@@ -6,7 +6,7 @@ import argparse
 import re
 from collections import defaultdict
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from html import escape
 from math import isqrt
 from pathlib import Path
@@ -19,7 +19,10 @@ from .lab_gate import (
     LEGACY_GATE_KIND,
     MAX_HOLDOUTS,
     SUPPORTED_GATE_VERSIONS,
+    classify_holdout,
+    select_challenger,
     uncovered_ranges,
+    validate_gate_plan,
 )
 from .paper import MAX_BARS, load_json
 
@@ -244,7 +247,7 @@ def _bootstrap_cells(value: object, size: int) -> str:
     reasons = {
         "fewer_than_64_bars": "Fewer than 64 bars",
         "irregular_bar_spacing": "Irregular bar spacing",
-        "missing_or_unusable_twr": "Missing or unusable TWR path",
+        "missing_or_unusable_twr": "Unusable TWR path",
     }
     status = row.get("status")
     if status == "unavailable":
@@ -293,11 +296,10 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         raise ValueError("expected two or more bounded holdout result rows")
     rendered = []
     bootstrap_rows = []
-    bootstrap = None
+    bootstrap = plan = None
     if version == BOOTSTRAP_SCHEMA_VERSION:
-        bootstrap = _object(doc.get("bootstrap"), "bootstrap settings")
-        if bootstrap != lab_bootstrap.config(bootstrap.get("seed")):
-            raise ValueError("invalid bootstrap settings")
+        bootstrap = lab_bootstrap.validate_config(doc.get("bootstrap"))
+        plan = validate_gate_plan(gate_spec, bar_count)
     passes = []
     train = _object(doc.get("train"), "training result")
     train_window = train.get("window")
@@ -308,6 +310,10 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         raise ValueError("training window is empty or reversed")
     windows = [(train_start, previous_end)]
     training = _object(train.get("scores"), "training scores")
+    if plan is not None:
+        _digest(train.get("dataset_sha256"), "training dataset hash")
+        if tuple(train_window) != plan.train:
+            raise ValueError("training result window disagrees with gate plan")
     training_rows = []
     for policy in POLICIES:
         scores = _object(training.get(policy), f"{policy} training scores")
@@ -316,6 +322,10 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
             for key, _, percent in METRICS
         )
         training_rows.append(f'<tr><th scope="row">{LABELS[policy]}</th>{cells}</tr>')
+    if plan is not None:
+        with localcontext(Context(prec=200, rounding=ROUND_HALF_EVEN)):
+            if select_challenger(training) != selected:
+                raise ValueError("selected challenger disagrees with training scores")
     headers = "".join(f'<th scope="col">{name}</th>' for _, name, _ in METRICS)
     thresholds = _object(gate_spec.get("thresholds"), "gate thresholds")
     advantage_limit = _display_decimal(thresholds.get("min_return_advantage"), "min_return_advantage", percent=True)
@@ -347,13 +357,26 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         challenger = _object(h.get("challenger"), "holdout challenger")
         base_twr = _display_decimal(baseline.get("twr"), "baseline TWR", percent=True)
         contender_twr = _display_decimal(challenger.get("twr"), "challenger TWR", percent=True)
-        reason = escape(_text(h.get("reason"), "holdout reason", 160))
+        reason = _text(h.get("reason"), "holdout reason", 160)
+        if plan is not None:
+            _digest(h.get("dataset_sha256"), "holdout dataset hash")
+            with localcontext(Context(prec=200, rounding=ROUND_HALF_EVEN)):
+                gain = _decimal(challenger.get("twr"), "challenger TWR") - _decimal(baseline.get("twr"), "baseline TWR")
+                baseline_dd = _decimal(baseline.get("max_drawdown"), "baseline drawdown")
+                reduction_score = baseline_dd - _decimal(challenger.get("max_drawdown"), "challenger drawdown")
+                if (gain != _decimal(h.get("return_advantage"), "return advantage")
+                        or reduction_score != _decimal(h.get("drawdown_reduction"), "drawdown reduction")):
+                    raise ValueError("holdout deltas disagree with its policy scores")
+                if (passed, reason) != classify_holdout(gain, reduction_score, plan):
+                    raise ValueError("holdout decision disagrees with its deltas and gate thresholds")
         result = '<strong class="good">Passed</strong>' if passed else '<strong class="bad">Failed</strong>'
         rendered.append(
             f'<tr><th scope="row">[{start}, {end})</th><td>{base_twr}</td><td>{contender_twr}</td>'
             f'<td>{advantage}</td><td>{reduction}</td>'
-            f'<td>{result}</td><td>{reason}</td></tr>'
+            f'<td>{result}</td><td>{escape(reason)}</td></tr>'
         )
+    if plan is not None and windows[1:] != plan.holdouts:
+        raise ValueError("holdout result windows disagree with gate plan")
     if (verdict == "review") != all(passes):
         raise ValueError("gate verdict disagrees with its holdouts")
     gaps = uncovered_ranges(windows, bar_count)
@@ -377,7 +400,8 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
             f'<p class="note">5th to 95th resampling percentiles, {lab_bootstrap.RESAMPLES} draws, '
             f'seed {bootstrap["seed"]}. Endpoints are percentage points. Both realized TWR paths are '
             'resampled together in blocks. These are descriptive ranges, not confidence intervals. '
-            'They do not change the verdict or correct for candidate selection or the two pass criteria.</p>'
+            'They do not change the verdict or correct for candidate selection or the two pass criteria. '
+            'Use offline gate verification to confirm the numerical results against the original bars.</p>'
             '<div class="scroll" tabindex="0" role="region" aria-label="Holdout sensitivity"><table>'
             '<thead><tr><th scope="col">Bars</th><th scope="col">Block bars</th>'
             '<th scope="col">TWR advantage range</th><th scope="col">Drawdown reduction range</th></tr></thead>'

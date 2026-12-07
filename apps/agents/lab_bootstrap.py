@@ -30,8 +30,21 @@ ORIGIN = Path(ONE, ONE, ONE, ZERO)
 
 def config(seed: int) -> dict:
     if type(seed) is not int or not 0 <= seed <= SEED_MAX:
-        raise ValueError("bootstrap seed must be an unsigned 64-bit integer")
+        raise InvalidInput("bootstrap seed must be an unsigned 64-bit integer")
     return {"method": METHOD, "seed": seed, "resamples": RESAMPLES, "percentiles": [5, 95]}
+
+
+def validate_config(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        raise InvalidInput("unsupported bootstrap configuration")
+    percentiles = raw.get("percentiles")
+    if (type(raw.get("resamples")) is not int or not isinstance(percentiles, list)
+            or any(type(percentile) is not int for percentile in percentiles)):
+        raise InvalidInput("bootstrap resamples and percentiles must be integers")
+    expected = config(raw.get("seed"))
+    if expected != raw:
+        raise InvalidInput("unsupported bootstrap configuration")
+    return expected
 
 
 def _append(left: Path, right: Path) -> Path:

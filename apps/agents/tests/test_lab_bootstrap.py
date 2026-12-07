@@ -119,6 +119,29 @@ class LabBootstrapTests(unittest.TestCase):
             out = report.read_text()
             self.assertIn("Paired holdout sensitivity", out)
             self.assertIn("not confidence intervals", out)
-            parsed["holdouts"][0]["bootstrap"]["block_bars"] = 7
-            with self.assertRaisesRegex(ValueError, "block size"):
-                render_report(comp, parsed)
+            for mutate, reason in (
+                (lambda x: x["holdouts"][0]["bootstrap"].update(block_bars=7), "block size"),
+                (lambda x: x["bootstrap"].update(resamples=512.0), "must be integers"),
+                (lambda x: x["bootstrap"].update(percentiles=[5.0, 95]), "must be integers"),
+                (lambda x: x["spec"]["train"].__setitem__(1, 64), "training result window"),
+                (lambda x: x["spec"]["holdouts"][0].__setitem__(1, 129), "holdout result windows"),
+                (lambda x: x.update(selected="agent" if x["selected"] == "rule" else "rule"), "training scores"),
+                (lambda x: x["holdouts"][0].update(return_advantage="999"), "holdout deltas"),
+                (lambda x: x["holdouts"][0].update(reason="other"), "holdout decision"),
+            ):
+                with self.subTest(reason=reason):
+                    altered = copy.deepcopy(parsed)
+                    mutate(altered)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        render_report(comp, altered)
+            # Structural rendering cannot authenticate in-range statistics.
+            # Only canonical replay catches an otherwise plausible substitute.
+            parsed["holdouts"][0]["bootstrap"]["return_advantage"] = ["0", "999"]
+            self.assertIn("Paired holdout sensitivity", render_report(comp, parsed))
+            gate.write_bytes(encode(parsed))
+            failed = subprocess.run(
+                [sys.executable, "-m", "apps.agents.lab_gate", "verify", "--bars", str(bars),
+                 "--report", str(gate)], capture_output=True,
+            )
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn(b"canonical offline reevaluation", failed.stderr)
