@@ -24,6 +24,7 @@ Fast, reproducible, and yours.
 - **Single self-contained binary** — no language runtime or package manager; Linux requires the system fontconfig library.
 - **Real backtesting** — configurable initial capital, trading fee, slippage, risk-free rate.
 - **Built-in strategies:** DCA, DipDCA, MomentumSMA, VolAdjustedDCA and RegimeSwitch.
+- **[User-defined rule documents](#rule-documents):** run with `qbt run --strategy @rule.json` or check a document with `qbt validate-rule --input rule.json`.
 - **Windowed evaluation** — each test window starts with fresh capital and indicators. The CLI uses fixed parameters. It reports mean window return and the fraction of profitable windows.
 - **Metrics:** total/annualized return, Sharpe, Sortino, max drawdown, win rate, profit factor, volatility.
 - **HTML report** — self-contained, shareable, with charts.
@@ -406,15 +407,7 @@ to create the report data.
 
 List available strategies. Use `--verbose` for parameter details.
 
-## Monetization (planned)
-
-- **Free:** open-source core engine, basic strategies, HTML reports.
-- **Pro (planned):** additional strategy library, scheduled/automated report generation,
-  multi-symbol portfolio backtests, priority support.
-
-## License
-
-Released under the MIT License. See `LICENSE`.
+## Rule documents
 
 ### Define a named buy rule
 
@@ -436,7 +429,7 @@ qbt replay --manifest run.json --input data/bar-rule-hourly.csv --ledger repeate
 
 The sample's 00:00 UTC close of 12 exceeds its open of 10. At 01:00 the order buys 5 units at 20. Changing the amount to 200 buys 10 units with the same settings. The manifest embeds the complete versioned definition, so replay needs only the dataset and matching QBT executable. To validate without simulating, use `--manifest-only --save-manifest validation.json` with a new output path. Use the same `--strategy @file.json` selection with `qbt walk-forward` on a longer dataset. Train bars warm indicator state; each test window has an independent account and only test-window signals can place orders.
 
-### Rule documents
+### Indicator-based rules
 
 The SMA-cross example buys 100 in quote currency when the close exceeds its 20-bar simple moving average. It sells the entire position when the close falls below that average. Its `single` position policy permits one open position. Use `accumulate` to allow repeated buys. [View the SMA-cross rule](examples/rules/sma-cross.json).
 
@@ -451,3 +444,13 @@ qbt walk-forward --strategy @examples/rules/sma-cross.json --input data/sample_b
 On each closed bar, every indicator updates from its own source field (the close by default). Each occurrence has independent state and updates even when its branch is skipped. A field offset counts bars back from the current bar. An offset beyond the available history, an indicator warming up, division by zero, or a non-finite result gives a missing number. Arithmetic propagates missing numbers. Any comparison involving one is false. The `and`, `or`, and `not` operators combine the resulting booleans.
 
 A true `exit.when` with an open position schedules a full sale at the next open. Otherwise, a true `entry.when` schedules a buy of `entry.amount`. If neither applies, the strategy holds. Replay reads the document embedded in the manifest, so the original rule file can be moved or deleted.
+
+## Monetization (planned)
+
+- **Free:** open-source core engine, basic strategies, HTML reports.
+- **Pro (planned):** additional strategy library, scheduled/automated report generation,
+  multi-symbol portfolio backtests, priority support.
+
+## License
+
+Released under the MIT License. See `LICENSE`.
