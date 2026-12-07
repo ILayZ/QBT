@@ -29,7 +29,7 @@ from psycopg.types.json import Jsonb
 import object_storage as storage
 from manage_objects import collect, migrate
 from projects import token_digest
-from shared import LOCAL_PROJECT_ID, connect, initialize
+from shared import LOCAL_PROJECT_ID, connect, database_pool, initialize
 from shared import STANDARD_ARTIFACTS as ARTIFACTS
 from worker import Settings, claim, finish, process
 
@@ -131,6 +131,23 @@ class StorageDatabaseTest(unittest.TestCase):
     def state(run_id):
         with connect() as db:
             return db.execute("SELECT state FROM qbt_runs WHERE id = %s", (run_id,)).fetchone()["state"]
+
+    def test_publication_and_lease_renewal_share_the_two_connection_worker_pool(self):
+        run_id, _ = self.seed()
+        self.write_outputs()
+        attempt = claim(self.build, 30)
+        with patch.dict(os.environ, QBT_DB_POOL_MIN="1", QBT_DB_POOL_WAIT_SECONDS="2"):
+            os.environ.pop("QBT_DB_POOL_MAX", None)
+            with database_pool(default_max=2, connect_timeout=5, required_capacity=2) as pool:
+                before = pool.get_stats()
+                self.assertEqual(before["connections_num"], 1)
+                self.assertTrue(finish(attempt, self.work, settings=Settings()))
+                after = pool.get_stats()
+                self.assertEqual(after["connections_num"], 2)
+                self.assertEqual(after["requests_num"] - before.get("requests_num", 0), 1 + len(ARTIFACTS))
+
+        self.assertEqual(self.state(run_id), "succeeded")
+        self.assertEqual({row["name"] for row in self.results(run_id)}, set(ARTIFACTS))
 
     def test_uploaded_artifacts_are_invisible_when_the_commit_fails(self):
         run_id, _ = self.seed()

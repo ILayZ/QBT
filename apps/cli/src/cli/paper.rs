@@ -1,7 +1,5 @@
-use super::{
-    DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK, DEFAULT_DIP_PERCENT,
-    DEFAULT_STRATEGY, ORDER_HEADER, SimulationOptions, parse_execution, write_order_event,
-};
+use super::options::{SimulationOptions, parse_execution};
+use super::report::{ORDER_HEADER, write_order_event};
 use crate::manifest::{RunManifest, distinct_paths};
 use anyhow::{Context, Result, ensure};
 use argh::FromArgs;
@@ -10,6 +8,10 @@ use qbt_engine::{
     data::{PriceSeries, Timeframe},
     paper::{PaperCheckpoint, PaperSession, PushOutcome},
     run::RunSpec,
+    strategy::catalog::{
+        DEFAULT_DCA_AMOUNT, DEFAULT_DCA_INTERVAL, DEFAULT_DIP_LOOKBACK, DEFAULT_DIP_PERCENT,
+        DEFAULT_STRATEGY,
+    },
 };
 use serde_json::json;
 use std::{

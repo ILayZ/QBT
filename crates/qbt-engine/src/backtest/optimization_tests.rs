@@ -1,6 +1,6 @@
 use super::*;
 use crate::search::SearchSpec;
-use chrono::{Duration, TimeZone};
+use chrono::{Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 
 fn series_from_prices(prices: impl IntoIterator<Item = f64>) -> PriceSeries {
@@ -148,5 +148,73 @@ fn each_fold_gets_a_fresh_daily_budget() -> Result<()> {
         assert_eq!(result.executed_orders, Some(30));
         assert_eq!(result.equity_curve[2], 990.0 + 10.0 / 101.0 * 102.0);
     }
+    Ok(())
+}
+
+#[test]
+fn walk_forward_keeps_the_backtest_trace_target() -> Result<()> {
+    use std::{process::Command, sync::Mutex};
+    use tracing::{Event, Metadata, Subscriber, span};
+
+    // Tracing callsite interest is cached across threads. Isolate this assertion
+    // from other walk-forward tests concurrently exercising the same callsites.
+    const CHILD: &str = "QBT_TEST_WALK_FORWARD_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe()?)
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "backtest::optimization_tests::walk_forward_keeps_the_backtest_trace_target",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Tracing assertion failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    static TARGETS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    struct Capture;
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let metadata = event.metadata();
+            let fields = metadata.fields();
+            if fields.field("train_months").is_some() || fields.field("oos_periods").is_some() {
+                TARGETS.lock().unwrap().push(metadata.target());
+            }
+        }
+
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    tracing::subscriber::set_global_default(Capture)?;
+    Backtester::default().walk_forward(
+        &series_from_prices(vec![100.0; 1440]),
+        |_, _| Strategy::DCA {
+            interval_hours: 24,
+            amount: 100.0,
+        },
+        &one_month_windows(),
+    )?;
+    assert_eq!(
+        *TARGETS.lock().unwrap(),
+        ["qbt_engine::backtest", "qbt_engine::backtest"]
+    );
     Ok(())
 }

@@ -44,6 +44,35 @@ services:
       timeout: 2s
       retries: 8
 
+  poll-fixture:
+    build:
+      context: ../../..
+      dockerfile: apps/agents/deploy/Dockerfile
+    command: ["python", "-m", "apps.agents.deploy.poll_fixture", "supervise"]
+    environment:
+      QBT_AGENTS_DB_HOST: agents-db
+      QBT_AGENTS_DB_PASSWORD_FILE: /run/secrets/agents_db_password
+      QBT_AGENTS_STATE_DIR: /var/lib/qbt-agents
+    secrets: [agents_db_password]
+    volumes: [agents-poll-fixture-state:/var/lib/qbt-agents]
+    networks: [agents-private]
+    depends_on:
+      agents-db:
+        condition: service_healthy
+      supervisor:
+        condition: service_healthy
+    read_only: true
+    init: true
+    pids_limit: 48
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "apps.agents.deploy.poll_fixture", "health"]
+      interval: 3s
+      timeout: 2s
+      retries: 8
+
 networks:
   agents-private:
     internal: true
@@ -51,6 +80,7 @@ networks:
 volumes:
   agents-db-data:
   agents-supervisor-state:
+  agents-poll-fixture-state:
 
 secrets:
   agents_db_password:
