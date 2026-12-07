@@ -1,0 +1,47 @@
+name: Nightly property tests
+
+on:
+  schedule:
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-property-tests
+  cancel-in-progress: true
+
+jobs:
+  properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+
+      - name: Install Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.cachekey }}-
+
+      - name: Run engine property tests
+        env:
+          PROPTEST_CASES: "2048"
+        run: |
+          # The calendar day rotates the wider sample while keeping every run reproducible.
+          export PROPTEST_RNG_SEED="$(date -u +%Y%m%d)"
+          echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED"
+          cargo test --release --locked -p qbt-engine --test properties

@@ -19,3 +19,6 @@ anyhow.workspace = true
 rayon = "1.10"
 # Logging
 tracing = "0.1"
+
+[dev-dependencies]
+proptest.workspace = true
