@@ -108,6 +108,8 @@ jobs:
         run: cargo build --release --locked
 
       - name: Run tests
+        env:
+          PROPTEST_CASES: "256"
         run: cargo test --workspace --release --locked
 
       - name: Save CLI for E2E
