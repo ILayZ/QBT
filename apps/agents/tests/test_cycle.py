@@ -7,7 +7,7 @@ from unittest import TestCase
 
 from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
 from apps.agents.paper import Bar
-from apps.agents.runtime import GuardError, Lease
+from apps.agents.runtime import GuardError, Lease, LeaseLost
 from apps.agents.venue_contract import OrderIntent
 
 
@@ -96,6 +96,33 @@ class CycleTests(TestCase):
         self.assertEqual(self.run_with(p).reason, "provider_failure")
         self.assertNotIn("not for journal", repr(self.runtime.decisions))
         self.assertEqual(self.runtime.sent, [])
+
+    def test_unexpected_provider_error_retains_only_safe_type(self):
+        class BrokenPolicy:
+            def propose(self, snapshot):
+                raise TypeError("private response body or token")
+
+        self.assertEqual(self.run_with(BrokenPolicy()).reason, "provider_failure")
+        intent = next(iter(self.runtime.decisions.values()))[2]
+        self.assertIs(intent["provider_failed"], True)
+        self.assertEqual(intent["provider_failure_type"], "TypeError")
+        self.assertNotIn("private response body or token", repr(intent))
+        self.assertEqual(self.runtime.sent, [])
+
+    def test_missing_model_reservation_is_not_reported_as_provider_error(self):
+        class Gateway:
+            persistent_budget = ("a" * 64, 10, 10, 100)
+
+            def decide(self, snapshot):
+                raise AssertionError("model called without a reservation")
+
+        def lease_lost(*_args):
+            raise LeaseLost
+
+        self.runtime.reserve_model_call = lease_lost
+        with self.assertRaises(LeaseLost):
+            self.run_with(Gateway())
+        self.assertFalse(self.runtime.decisions)
 
     def test_price_shock_does_not_increase_allowed_weight(self):
         p = Policy({"action": "target_weight", "weight": "0.5"})
