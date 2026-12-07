@@ -165,6 +165,9 @@ def connect(*, timeout=None, **kwargs):
     pool = _pool
     if pool is None:
         # Standalone maintenance scripts have no service lifecycle and do not leave background workers behind.
+        if timeout is not None and "connect_timeout" not in kwargs:
+            # libpq uses whole seconds and treats values below two seconds as two.
+            kwargs["connect_timeout"] = max(2, math.ceil(timeout))
         return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row, **kwargs)
     if kwargs:
         raise TypeError("Pooled connection options must be set at service startup")

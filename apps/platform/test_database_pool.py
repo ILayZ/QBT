@@ -2,6 +2,7 @@
 
 import os
 import time
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -22,6 +23,23 @@ def database(monkeypatch):
     monkeypatch.setenv("QBT_DB_POOL_MAX", "1")
     monkeypatch.setenv("QBT_DB_POOL_WAIT_SECONDS", "0.25")
     return dsn
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, {}),
+    ({"timeout": 0.25}, {"connect_timeout": 2}),
+    ({"timeout": 2.25}, {"connect_timeout": 3}),
+    ({"timeout": 2.25, "connect_timeout": 5}, {"connect_timeout": 5}),
+    ({"connect_timeout": 4, "autocommit": True}, {"connect_timeout": 4, "autocommit": True}),
+])
+def test_direct_connection_timeout_uses_libpq_options(monkeypatch, options, expected):
+    dsn = "postgresql:///standalone"
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    driver = Mock()
+    monkeypatch.setattr(shared.psycopg, "connect", driver)
+
+    assert shared.connect(**options) is driver.return_value
+    driver.assert_called_once_with(dsn, row_factory=shared.dict_row, **expected)
 
 
 def test_regular_api_route_returns_503_when_pool_is_exhausted(database, monkeypatch):
