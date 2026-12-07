@@ -79,8 +79,10 @@ are used by this test suite.
 ## Paper operator commands
 
 Use the PostgreSQL DSN of the dedicated agents database. The status command
-reports the pause reason and the oldest active order's age in seconds (from
-queue or dispatch, using the database clock). It does not require broker
+reports the pause reason and the oldest active order's age in seconds. Age
+uses the database clock and the durable queue timestamp for queued orders,
+or the same dispatch marker as the TTL policy for dispatched orders.
+Without that journal timestamp the age is unknown. It does not require broker
 credentials. Stop the worker or wait for its lease to be released before a
 mutating operation.
 
@@ -95,8 +97,11 @@ op resume --operator incident-owner
 A queued order is canceled locally; a dispatched open order additionally
 requires the standard `QBT_ALPACA_PAPER_KEY` and `QBT_ALPACA_PAPER_SECRET` and
 the account ID pinned in the session. A cancellation is journaled before I/O;
-exit status 3 means the CLI did not confirm cancellation. A missing or
-nonterminal broker result is not proof of cancellation. Keep reconciling and
+the JSON `outcome` distinguishes a confirmed `canceled` order, an
+`already_terminal` no-op, or a terminal broker result observed
+`terminal_during_cancel` (for example a fill). All exit 0. An
+`unconfirmed` result exits 3: a missing or nonterminal broker result
+is not proof of cancellation. Keep reconciling and
 inspect the broker order before considering another manual cancellation.
 An ambiguous submission cannot be cleared with this CLI. A 404, a missing
 open order and a waiting period do not prove a timed-out submission will

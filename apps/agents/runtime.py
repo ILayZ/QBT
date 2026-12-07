@@ -12,7 +12,7 @@ from decimal import Decimal, Inexact, localcontext
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected
 
@@ -22,6 +22,33 @@ SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
+
+# Use the same durable journal point for displayed ages and TTL enforcement.
+# Missing evidence leaves the age unknown; a market bar timestamp is not an
+# order timestamp and cannot safely stand in for one.
+_ORDER_AGE_JOIN = """
+LEFT JOIN LATERAL (
+    SELECT kind, recorded_at FROM agents_journal WHERE session_id=o.session_id
+    AND kind IN ('queued','dispatch_marked')
+    AND kind=CASE WHEN o.state='queued' THEN 'queued' ELSE 'dispatch_marked' END
+    AND payload->>'client_order_id'=o.client_id
+    ORDER BY seq DESC LIMIT 1
+) j ON true
+"""
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    state: str
+    outcome: Literal["canceled", "already_terminal", "terminal_during_cancel", "unconfirmed"]
+
+    @property
+    def canceled(self) -> bool:
+        return self.state == "canceled" and self.confirmed
+
+    @property
+    def confirmed(self) -> bool:
+        return self.outcome != "unconfirmed"
 
 
 class GuardError(RuntimeError):
@@ -227,13 +254,10 @@ class PaperRuntime:
                 (session_id,),
             ).fetchall()
             active = db.execute(
-                "SELECT o.client_id, extract(epoch FROM (%s - coalesce(j.recorded_at,o.observed_at))) AS age_seconds "
-                "FROM agents_order o LEFT JOIN LATERAL ("
-                "  SELECT recorded_at FROM agents_journal WHERE session_id=o.session_id "
-                "  AND kind IN ('queued','dispatch_marked') AND payload->>'client_order_id'=o.client_id "
-                "  ORDER BY seq DESC LIMIT 1"
-                ") j ON true WHERE o.session_id=%s AND o.state=ANY(%s) "
-                "ORDER BY age_seconds DESC,o.client_id LIMIT 1",
+                "SELECT o.client_id,o.state,j.kind AS age_since,"
+                "extract(epoch FROM (%s-j.recorded_at)) AS age_seconds "
+                "FROM agents_order o " + _ORDER_AGE_JOIN +
+                "WHERE o.session_id=%s AND o.state=ANY(%s) ORDER BY age_seconds DESC NULLS LAST,o.client_id LIMIT 1",
                 (session["db_now"], session_id, list(OPEN)),
             ).fetchone()
             return {**session, "orders": orders, "oldest_active_order": active}
@@ -579,11 +603,8 @@ class PaperRuntime:
             if session["paused"]:
                 return
             row = db.execute(
-                "SELECT o.client_id FROM agents_order o JOIN LATERAL ("
-                "  SELECT recorded_at FROM agents_journal WHERE session_id=o.session_id "
-                "  AND kind='dispatch_marked' AND payload->>'client_order_id'=o.client_id "
-                "  ORDER BY seq DESC LIMIT 1"
-                ") j ON true WHERE o.session_id=%s AND o.state='open' AND NOT o.reconcile_needed "
+                "SELECT o.client_id FROM agents_order o " + _ORDER_AGE_JOIN +
+                "WHERE o.session_id=%s AND o.state='open' AND NOT o.reconcile_needed "
                 "AND j.recorded_at<=%s-make_interval(secs=>%s) AND NOT EXISTS ("
                 "  SELECT 1 FROM agents_journal WHERE session_id=o.session_id AND kind='ttl_cancel' "
                 "  AND payload->>'client_order_id'=o.client_id)"
@@ -596,13 +617,19 @@ class PaperRuntime:
     def cancel_order(
         self, lease: Lease, client_id: str, venue: PaperVenue | None = None, *, operator: str | None = None,
     ) -> bool:
-        """Explicit operator action distinct from pausing new submissions."""
+        """Compatibility API: true only for confirmed canceled state."""
+        return self.operator_cancel_order(lease, client_id, venue, operator=operator).canceled
+
+    def operator_cancel_order(
+        self, lease: Lease, client_id: str, venue: PaperVenue | None = None, *, operator: str | None = None,
+    ) -> CancelResult:
+        """Explicit operator action that distinguishes a no-op from uncertainty."""
         actor = _identifier(operator) if operator is not None else None
         return self._cancel(lease, _identifier(client_id), venue, operator=actor, automatic=False)
 
     def _cancel(
         self, lease: Lease, cid: str, venue: PaperVenue | None, *, operator: str | None, automatic: bool,
-    ) -> bool:
+    ) -> CancelResult:
         sid = lease.session_id
         with self._transaction() as db:
             session = self._fence(db, lease)
@@ -610,18 +637,18 @@ class PaperRuntime:
             if row is None:
                 raise GuardError("unknown order")
             if automatic and (session["paused"] or row["state"] != "open" or row["reconcile_needed"]):
-                return False
+                return CancelResult(row["state"], "unconfirmed")
             if row["state"] in TERMINAL:
                 if operator is not None:
                     self._audit(db, sid, "operator_action", action="cancel", client_order_id=cid,
                                 operator=operator, result="already_terminal")
-                return row["state"] == "canceled"
+                return CancelResult(row["state"], "already_terminal")
             if row["state"] == "uncertain":
                 raise GuardError("reconcile dispatch before canceling")
             if row["state"] == "queued":
                 db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
                 self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="operator", operator=operator)
-                return True
+                return CancelResult("canceled", "canceled")
             if row["reconcile_needed"]:
                 raise GuardError("reconcile previous venue operation before canceling")
             if venue is None:
@@ -630,7 +657,7 @@ class PaperRuntime:
                 "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='ttl_cancel' "
                 "AND payload->>'client_order_id'=%s LIMIT 1", (sid, cid),
             ).fetchone() is not None:
-                return False
+                return CancelResult(row["state"], "unconfirmed")
             # Reserve and journal cancellation before network I/O. A crash
             # after venue acceptance leaves reconciliation required on restart,
             # and an automatic TTL request is never resent blindly.
@@ -640,27 +667,31 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._fence(db, lease)
             row = self._find(db, sid, cid)
+            if row["state"] in TERMINAL:
+                return CancelResult(row["state"], "terminal_during_cancel")
             if row["state"] != "open" or not row["reconcile_needed"]:
-                return row["state"] == "canceled"
+                return CancelResult(row["state"], "unconfirmed")
             if automatic and session["paused"]:
                 # We know this worker has not contacted the venue. Keep the
                 # one-shot marker rather than retry after an operator pause.
                 db.execute("UPDATE agents_order SET reconcile_needed=false WHERE client_id=%s", (cid,))
                 self._audit(db, sid, "ttl_cancel_skipped", client_order_id=cid, reason="paused_before_cancel")
-                return False
+                return CancelResult(row["state"], "unconfirmed")
             try:
                 reply = venue.cancel(cid, session["config"]["symbol"])
             except VenueError:
                 self._fence(db, lease)
                 self._pause_cancel_pending(db, sid)
-                return False
+                return CancelResult(row["state"], "unconfirmed")
             self._fence(db, lease)
             accepted = self._apply(db, session, row, reply)
             if not accepted or reply.status not in TERMINAL:
                 # Acceptance of a cancel request is not a terminal order.
                 db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
                 self._pause_cancel_pending(db, sid)
-            return accepted and reply.status == "canceled"
+                current = self._find(db, sid, cid)
+                return CancelResult(current["state"], "unconfirmed")
+            return CancelResult(reply.status, "canceled" if reply.status == "canceled" else "terminal_during_cancel")
 
     def _pause_cancel_pending(self, db, sid) -> None:
         if self._session(db, sid)["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:

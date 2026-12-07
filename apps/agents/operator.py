@@ -53,10 +53,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise GuardError("operator must pin the paper account to the session")
                 venue = AlpacaPaper(os.environ["QBT_ALPACA_PAPER_KEY"], os.environ["QBT_ALPACA_PAPER_SECRET"],
                                     expected_account_id=account)
-            confirmed = runtime.cancel_order(lease, cid, venue, operator=actor)
-            state = next(row["state"] for row in runtime.status(args.session)["orders"] if row["client_id"] == cid)
-            print(json.dumps({"client_order_id": cid, "state": state, "canceled": confirmed}))
-            return 0 if confirmed else 3
+            result = runtime.operator_cancel_order(lease, cid, venue, operator=actor)
+            print(json.dumps({"client_order_id": cid, "state": result.state, "canceled": result.canceled,
+                              "outcome": result.outcome}))
+            return 0 if result.confirmed else 3
         finally:
             try:
                 runtime.release(lease)
