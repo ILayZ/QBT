@@ -332,6 +332,45 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(self.venue.cancellations, [cid])
         self.assertTrue(self.runtime.cancel_order(successor, cid, self.venue, operator="reviewer"))
 
+    def test_operator_pause_before_ttl_send_does_not_consume_attempt(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.mark_old(cid)
+        transaction = self.runtime._transaction
+        intercepted = False
+
+        @contextmanager
+        def interleave():
+            nonlocal intercepted
+            with transaction() as db:
+                yield db
+            if not intercepted:
+                with transaction() as db:
+                    marked = db.execute(
+                        "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='ttl_cancel'",
+                        (self.sid,),
+                    ).fetchone()
+                if marked is not None:
+                    intercepted = True
+                    self.runtime.set_paused(self.sid, True)
+
+        with patch.object(self.runtime, "_transaction", interleave):
+            self.runtime.reconcile(self.lease, self.venue)
+        self.assertTrue(intercepted)
+        self.assertEqual(self.venue.cancellations, [])
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "operator")
+        self.assertFalse(self.runtime.status(self.sid)["orders"][0]["reconcile_needed"])
+        self.assertEqual(self.runtime.journal(self.sid)[-1]["kind"], "ttl_cancel_skipped")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+
+        self.runtime.set_paused(self.sid, False)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+        self.assertEqual([x["kind"] for x in self.runtime.journal(self.sid)].count("ttl_cancel"), 2)
+
     def test_ttl_marker_survives_crash_after_cancel_request(self):
         cid = self.ttl_session()
         self.runtime.dispatch_one(self.lease, self.venue)

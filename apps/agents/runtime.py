@@ -37,6 +37,17 @@ LEFT JOIN LATERAL (
 """
 
 
+# A started automatic cancel is spent even after process death. The fenced
+# second transaction may record a skip only while certain it did not send.
+# Recheck this condition while holding the session lock before marking again.
+_TTL_ATTEMPT_AVAILABLE = """
+(SELECT kind FROM agents_journal WHERE session_id=o.session_id
+ AND kind IN ('ttl_cancel','ttl_cancel_skipped')
+ AND payload->>'client_order_id'=o.client_id
+ ORDER BY seq DESC LIMIT 1) IS DISTINCT FROM 'ttl_cancel'
+"""
+
+
 @dataclass(frozen=True)
 class CancelResult:
     state: str
@@ -605,10 +616,8 @@ class PaperRuntime:
             row = db.execute(
                 "SELECT o.client_id FROM agents_order o " + _ORDER_AGE_JOIN +
                 "WHERE o.session_id=%s AND o.state='open' AND NOT o.reconcile_needed "
-                "AND j.recorded_at<=%s-make_interval(secs=>%s) AND NOT EXISTS ("
-                "  SELECT 1 FROM agents_journal WHERE session_id=o.session_id AND kind='ttl_cancel' "
-                "  AND payload->>'client_order_id'=o.client_id)"
-                " ORDER BY j.recorded_at,o.client_id LIMIT 1",
+                "AND j.recorded_at<=%s-make_interval(secs=>%s) AND " + _TTL_ATTEMPT_AVAILABLE +
+                "ORDER BY j.recorded_at,o.client_id LIMIT 1",
                 (sid, session["db_now"], max_age),
             ).fetchone()
         if row:
@@ -654,9 +663,9 @@ class PaperRuntime:
             if venue is None:
                 raise GuardError("paper venue required for a dispatched order")
             if automatic and db.execute(
-                "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='ttl_cancel' "
-                "AND payload->>'client_order_id'=%s LIMIT 1", (sid, cid),
-            ).fetchone() is not None:
+                "SELECT 1 FROM agents_order o WHERE o.session_id=%s AND o.client_id=%s AND " + _TTL_ATTEMPT_AVAILABLE,
+                (sid, cid),
+            ).fetchone() is None:
                 return CancelResult(row["state"], "unconfirmed")
             # Reserve and journal cancellation before network I/O. A crash
             # after venue acceptance leaves reconciliation required on restart,
@@ -672,8 +681,8 @@ class PaperRuntime:
             if row["state"] != "open" or not row["reconcile_needed"]:
                 return CancelResult(row["state"], "unconfirmed")
             if automatic and session["paused"]:
-                # We know this worker has not contacted the venue. Keep the
-                # one-shot marker rather than retry after an operator pause.
+                # The same fenced worker knows it did not send a request.
+                # This durable skip allows a later tick after explicit resume.
                 db.execute("UPDATE agents_order SET reconcile_needed=false WHERE client_id=%s", (cid,))
                 self._audit(db, sid, "ttl_cancel_skipped", client_order_id=cid, reason="paused_before_cancel")
                 return CancelResult(row["state"], "unconfirmed")

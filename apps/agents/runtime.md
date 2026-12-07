@@ -119,7 +119,9 @@ To opt in to stale-order cancellation, set
 The default leaves existing sessions and network behavior unchanged. An
 unpaused reconciliation may cancel a confirmed open (including partially
 filled) order once after its dispatch marker ages past the limit. Persistent
-`ttl_cancel` evidence prevents automatic retry, including across restart.
+`ttl_cancel` evidence prevents automatic retry, including across restart. A fenced worker that
+records it skipped the request without contacting the venue (because the
+operator paused between marking and sending) may try after explicit resume.
 No new decision is accepted while the order remains active. A failed or
 nonterminal cancel keeps the reservation and pauses the worker pending
 reconciliation; a valid terminal report accounts for any fills before freeing
