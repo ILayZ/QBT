@@ -1,12 +1,19 @@
 """Offline and real PostgreSQL integration tests for the paper runtime."""
 
+import json
 import os
+import subprocess
+import sys
 import unittest
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from io import StringIO
+from unittest.mock import patch
 from uuid import uuid4
 
+from apps.agents import operator
 from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
@@ -19,6 +26,7 @@ class FakeVenue:
         self.orders = {}
         self.submissions = []
         self.failure = None
+        self.cancellations = []
 
     def submit(self, order):
         self.submissions.append(order.client_order_id)
@@ -35,6 +43,7 @@ class FakeVenue:
         return None
 
     def cancel(self, client_order_id, symbol):
+        self.cancellations.append(client_order_id)
         if self.failure:
             raise self.failure
         result = replace(self.orders[client_order_id], status="canceled")
@@ -58,6 +67,14 @@ class RuntimePolicyTests(unittest.TestCase):
         for amount in (D("NaN"), D("Infinity"), D("-1"), D("0.0000000000001")):
             with self.subTest(amount=amount), self.assertRaises(GuardError):
                 replace(conf, cash=amount).snapshot()
+
+    def test_order_age_limit_is_opt_in_and_bounded(self):
+        conf = SessionConfig("BTC/USD", D("100"), D("20"))
+        self.assertNotIn("max_open_order_age_seconds", conf.snapshot())
+        self.assertEqual(replace(conf, max_open_order_age_seconds=60).snapshot()["max_open_order_age_seconds"], 60)
+        for age in (False, 0, 1.5, 604801):
+            with self.subTest(age=age), self.assertRaises(GuardError):
+                replace(conf, max_open_order_age_seconds=age).snapshot()
 
     def test_exact_cumulative_fill_and_order_limit(self):
         session = {"config": {"symbol": "BTC/USD"}, "cash": D("100"), "position": D(0)}
@@ -233,6 +250,314 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertTrue(self.runtime.cancel_order(self.lease, cid, self.venue))
         self.runtime.set_paused(self.sid, False)
         self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+
+    def test_known_unsent_pause_releases_reservation_without_submission(self):
+        cid = self.queue("5")
+        transaction = self.runtime._transaction
+        intercepted = False
+
+        @contextmanager
+        def interleave():
+            nonlocal intercepted
+            with transaction() as db:
+                yield db
+            if not intercepted:
+                intercepted = True
+                self.runtime.set_paused(self.sid, True)
+
+        with patch.object(self.runtime, "_transaction", interleave):
+            self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+        self.assertEqual(self.venue.submissions, [])
+        status = self.runtime.status(self.sid)
+        self.assertTrue(status["paused"])
+        self.assertEqual(status["orders"][0]["state"], "canceled")
+        self.assertIsNone(status["oldest_active_order"])
+        entry = self.runtime.journal(self.sid)[-1]
+        self.assertEqual((entry["kind"], entry["payload"]["client_order_id"]), ("dispatch_unmarked", cid))
+        self.runtime.set_paused(self.sid, False)
+        new = self.queue("5", observation=self.obs("after-pause"))
+        self.assertNotEqual(new, cid)
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), new)
+        self.assertEqual(self.venue.submissions, [new])
+
+    def ttl_session(self):
+        self.sid = uuid4().hex
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100"),
+                                                           max_open_order_age_seconds=60))
+        self.lease = self.runtime.claim(self.sid, "ttl-worker")
+        return self.queue("5")
+
+    def mark_old(self, cid):
+        with self.runtime._transaction() as db:
+            db.execute(
+                "UPDATE agents_journal SET recorded_at=clock_timestamp()-interval '61 seconds' "
+                "WHERE session_id=%s AND kind='dispatch_marked' AND payload->>'client_order_id'=%s",
+                (self.sid, cid),
+            )
+
+    def test_reconcile_cancels_stale_open_order_once_and_releases_only_remainder(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.venue.fill(cid, "partially_filled", "2", "20")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+        self.mark_old(cid)
+        self.assertGreaterEqual(self.runtime.status(self.sid)["oldest_active_order"]["age_seconds"], 60)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.reconcile(self.lease, self.venue)
+        status = self.runtime.status(self.sid)
+        self.assertEqual((status["cash"], status["position"]), (D(60), D(2)))
+        self.assertEqual(status["orders"][0]["state"], "canceled")
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.assertEqual([x["kind"] for x in self.runtime.journal(self.sid)].count("ttl_cancel"), 1)
+        self.assertIsNotNone(self.queue("3", observation=self.obs("after-cancel")))
+
+    def test_ambiguous_ttl_never_retries_automatically_and_remains_paused(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.mark_old(cid)
+        self.venue.failure = VenueUnavailable("timeout")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "cancel_uncertain")
+        with self.assertRaises(GuardError):
+            self.runtime.set_paused(self.sid, False)
+        self.venue.failure = None
+        self.expire()
+        successor = self.runtime.claim(self.sid, "ttl-replacement")
+        self.runtime.reconcile(successor, self.venue)
+        self.assertTrue(self.runtime.status(self.sid)["paused"])
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "open")
+        self.runtime.set_paused(self.sid, False)
+        self.runtime.reconcile(successor, self.venue)
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.assertTrue(self.runtime.cancel_order(successor, cid, self.venue, operator="reviewer"))
+
+    def test_operator_pause_before_ttl_send_does_not_consume_attempt(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.mark_old(cid)
+        transaction = self.runtime._transaction
+        intercepted = False
+
+        @contextmanager
+        def interleave():
+            nonlocal intercepted
+            with transaction() as db:
+                yield db
+            if not intercepted:
+                with transaction() as db:
+                    marked = db.execute(
+                        "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='ttl_cancel'",
+                        (self.sid,),
+                    ).fetchone()
+                if marked is not None:
+                    intercepted = True
+                    self.runtime.set_paused(self.sid, True)
+
+        with patch.object(self.runtime, "_transaction", interleave):
+            self.runtime.reconcile(self.lease, self.venue)
+        self.assertTrue(intercepted)
+        self.assertEqual(self.venue.cancellations, [])
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "operator")
+        self.assertFalse(self.runtime.status(self.sid)["orders"][0]["reconcile_needed"])
+        self.assertEqual(self.runtime.journal(self.sid)[-1]["kind"], "ttl_cancel_skipped")
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+
+        self.runtime.set_paused(self.sid, False)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+        self.assertEqual([x["kind"] for x in self.runtime.journal(self.sid)].count("ttl_cancel"), 2)
+
+    def test_ttl_marker_survives_crash_after_cancel_request(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.mark_old(cid)
+        self.venue.failure = RuntimeError("simulate crash while waiting for the cancel acknowledgment")
+        with self.assertRaises(RuntimeError):
+            self.runtime.reconcile(self.lease, self.venue)
+        self.assertTrue(self.runtime.status(self.sid)["orders"][0]["reconcile_needed"])
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.venue.failure = None
+        self.expire()
+        successor = self.runtime.claim(self.sid, "ttl-recovery")
+        self.runtime.reconcile(successor, self.venue)
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "cancel_uncertain")
+        self.venue.fill(cid, "canceled", "0")
+        self.runtime.reconcile(successor, self.venue)
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+        self.assertEqual(self.venue.cancellations, [cid])
+
+    def test_paper_poll_can_reach_next_closed_bar_after_ttl_cancel(self):
+        from apps.agents.paper_poll import poll_once
+        from apps.agents.tests.test_paper_recovery import Hold, SimulatedVenue, Source
+
+        class Venue(SimulatedVenue):
+            def cancel(self, client_order_id, symbol):
+                self.calls.append("cancel")
+                self.order = replace(self.order, status="canceled")
+                return self.order
+
+        self.sid = uuid4().hex
+        venue = Venue(uuid4().hex)
+        self.runtime.create_session(self.sid, SessionConfig("AAPL", D(1000), D(300),
+                                                           paper_account_id=venue.paper_account_id,
+                                                           max_open_order_age_seconds=60))
+        self.lease = self.runtime.claim(self.sid, "paper-poll")
+        cid = self.queue("1", price="100")
+        self.runtime.dispatch_one(self.lease, venue)
+        self.mark_old(cid)
+        policy = Hold()
+        result = poll_once(self.runtime, self.lease, venue, Source(), policy, max_weight=D("0.5"))
+        self.assertEqual(result.reason, "policy_hold")
+        self.assertEqual(policy.calls, 1)
+        self.assertEqual(venue.calls.count("cancel"), 1)
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
+
+    def test_status_uses_queue_then_same_dispatch_evidence_as_ttl(self):
+        cid = self.ttl_session()
+        with self.runtime._transaction() as db:
+            db.execute(
+                "UPDATE agents_journal SET recorded_at=clock_timestamp()-interval '90 seconds' "
+                "WHERE session_id=%s AND kind='queued' AND payload->>'client_order_id'=%s",
+                (self.sid, cid),
+            )
+        active = self.runtime.status(self.sid)["oldest_active_order"]
+        self.assertEqual((active["client_id"], active["state"], active["age_since"]), (cid, "queued", "queued"))
+        self.assertGreaterEqual(active["age_seconds"], 90)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+        self.runtime.dispatch_one(self.lease, self.venue)
+        active = self.runtime.status(self.sid)["oldest_active_order"]
+        self.assertEqual((active["state"], active["age_since"]), ("open", "dispatch_marked"))
+        self.assertLess(active["age_seconds"], 60)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+        self.mark_old(cid)
+        self.assertGreaterEqual(self.runtime.status(self.sid)["oldest_active_order"]["age_seconds"], 60)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [cid])
+        self.assertIsNone(self.runtime.status(self.sid)["oldest_active_order"])
+
+    def test_missing_dispatch_evidence_does_not_fall_back_to_queued_or_market_age(self):
+        cid = self.ttl_session()
+        self.runtime.dispatch_one(self.lease, self.venue)
+        with self.runtime._transaction() as db:
+            db.execute(
+                "DELETE FROM agents_journal WHERE session_id=%s AND kind='dispatch_marked' "
+                "AND payload->>'client_order_id'=%s", (self.sid, cid),
+            )
+        active = self.runtime.status(self.sid)["oldest_active_order"]
+        self.assertEqual(active["state"], "open")
+        self.assertIsNone(active["age_since"])
+        self.assertIsNone(active["age_seconds"])
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+
+    def test_ttl_is_disabled_without_configuration(self):
+        cid = self.queue("4")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.mark_old(cid)
+        self.runtime.reconcile(self.lease, self.venue)
+        self.assertEqual(self.venue.cancellations, [])
+
+    def test_operator_cli_cancel_queued_and_status_then_pause_resume(self):
+        cid = self.queue("4")
+        self.runtime.release(self.lease)
+        env = {**os.environ, "QBT_AGENTS_DSN": DSN}
+        command = [sys.executable, "-m", "apps.agents.operator", "--session", self.sid, "--confirm-paper-only"]
+
+        def run(*args):
+            result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, check=True)
+            return json.loads(result.stdout)
+
+        self.assertEqual(run("status")["oldest_active_order"]["client_id"], cid)
+        self.assertTrue(run("pause", "--operator", "incident-owner")["paused"])
+        self.assertTrue(run("cancel", cid, "--operator", "incident-owner")["canceled"])
+        self.assertFalse(run("resume", "--operator", "incident-owner")["paused"])
+        self.assertIsNone(run("status")["oldest_active_order"])
+        kinds = [(x["kind"], x["payload"].get("operator")) for x in self.runtime.journal(self.sid)]
+        self.assertEqual(kinds.count(("operator_action", "incident-owner")), 2)
+        self.assertIn(("unsent_canceled", "incident-owner"), kinds)
+
+    def test_operator_already_terminal_is_confirmed_noop_without_broker(self):
+        ids = {}
+        for state in ("filled", "rejected", "canceled"):
+            cid = ids[state] = self.queue("1", observation=self.obs(state))
+            self.runtime.dispatch_one(self.lease, self.venue)
+            self.venue.fill(cid, state, "1" if state == "filled" else "0", "20" if state == "filled" else None)
+            self.runtime.reconcile(self.lease, self.venue)
+        self.runtime.release(self.lease)
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), patch.object(operator, "AlpacaPaper") as venue_factory:
+            for state, cid in ids.items():
+                with self.subTest(state=state), redirect_stdout(StringIO()) as output:
+                    rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
+                                        "--operator", "incident-owner"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(json.loads(output.getvalue()), {
+                        "client_order_id": cid, "state": state, "canceled": state == "canceled",
+                        "outcome": "already_terminal",
+                    })
+            venue_factory.assert_not_called()
+        self.assertEqual(self.venue.cancellations, [])
+        noop_entries = [x["payload"] for x in self.runtime.journal(self.sid) if x["kind"] == "operator_action"]
+        self.assertEqual({x["client_order_id"] for x in noop_entries}, set(ids.values()))
+        self.assertTrue(all(x["result"] == "already_terminal" for x in noop_entries))
+
+    def test_operator_terminal_fill_during_cancel_is_confirmed(self):
+        cid = self.queue("1")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        fill = replace(self.venue.orders[cid], status="filled", filled_quantity=D(1), average_fill_price=D(20))
+        with patch.object(self.venue, "cancel", return_value=fill):
+            result = self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="incident-owner")
+        self.assertEqual((result.state, result.outcome, result.confirmed, result.canceled),
+                         ("filled", "terminal_during_cancel", True, False))
+        status = self.runtime.status(self.sid)
+        self.assertEqual((status["cash"], status["position"], status["paused"]), (D(80), D(1), False))
+
+    def test_operator_cancel_unconfirmed_uses_exit_three(self):
+        self.sid = uuid4().hex
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100"),
+                                                           paper_account_id=str(uuid4())))
+        self.lease = self.runtime.claim(self.sid, "worker")
+        cid = self.queue("1")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.runtime.release(self.lease)
+        self.venue.failure = VenueUnavailable("sensitive fixture")
+        env = {"QBT_AGENTS_DSN": DSN, "QBT_ALPACA_PAPER_KEY": "fixture-key", "QBT_ALPACA_PAPER_SECRET": "fixture"}
+        with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue):
+            with redirect_stdout(StringIO()) as output:
+                rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
+                                    "--operator", "incident-owner"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "client_order_id": cid, "state": "open", "canceled": False, "outcome": "unconfirmed",
+        })
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "cancel_uncertain")
+
+    def test_operator_open_cancel_uses_pinned_paper_account(self):
+        self.sid = uuid4().hex
+        account = str(uuid4())
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100"), paper_account_id=account))
+        self.lease = self.runtime.claim(self.sid, "worker")
+        cid = self.queue("4")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.runtime.release(self.lease)
+        env = {"QBT_AGENTS_DSN": DSN, "QBT_ALPACA_PAPER_KEY": "fixture-key", "QBT_ALPACA_PAPER_SECRET": "fixture"}
+        with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue) as adapter:
+            with redirect_stdout(StringIO()) as output:
+                rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
+                                    "--operator", "incident-owner"])
+        self.assertEqual(rc, 0)
+        result = json.loads(output.getvalue())
+        self.assertTrue(result["canceled"])
+        self.assertEqual(result["outcome"], "canceled")
+        adapter.assert_called_once_with("fixture-key", "fixture", expected_account_id=account)
+        self.assertEqual(self.venue.cancellations, [cid])
+        entry = next(i for i in self.runtime.journal(self.sid) if i["kind"] == "cancel_marked")
+        self.assertEqual((entry["payload"]["operator"], entry["payload"]["client_order_id"]), ("incident-owner", cid))
 
     def test_stale_data_at_queue_and_dispatch_never_reaches_venue(self):
         with self.assertRaises(GuardError):

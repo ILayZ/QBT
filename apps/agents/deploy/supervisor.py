@@ -119,15 +119,19 @@ class CrashAfterAcceptVenue(FakeVenue):
         os._exit(CRASH_AFTER_ACCEPT)
 
 
+class DrillFailure(RuntimeError):
+    """Fixed, non-sensitive diagnostic from the synthetic drill only."""
+
+
 def drill_child(runtime: PaperRuntime, venue_db: Path, session: str):
     lease = runtime.claim(session, "crash-worker", 3)
     runtime.dispatch_one(lease, CrashAfterAcceptVenue(venue_db))
-    raise RuntimeError("required crash did not occur")
+    raise DrillFailure("required crash did not occur")
 
 
 def require(ok: bool, message: str):
     if not ok:
-        raise RuntimeError(message)
+        raise DrillFailure(message)
 
 
 def drill(runtime: PaperRuntime, directory: Path) -> dict:
@@ -146,7 +150,10 @@ def drill(runtime: PaperRuntime, directory: Path) -> dict:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    require(child.returncode == CRASH_AFTER_ACCEPT, "worker did not crash after venue acceptance")
+    require(
+        child.returncode == CRASH_AFTER_ACCEPT,
+        f"worker did not crash after venue acceptance (child exit {child.returncode})",
+    )
     fake = FakeVenue(vdb)
     require(fake.counters() == (1, 1), "expected exactly one venue fill and one submit")
     require(runtime.status(session)["orders"][0]["state"] == "uncertain", "dispatch marker was not durable")
@@ -180,7 +187,7 @@ def drill(runtime: PaperRuntime, directory: Path) -> dict:
         except GuardError:
             pass
         else:
-            raise RuntimeError("paused session accepted an order")
+            raise DrillFailure("paused session accepted an order")
         require(runtime.dispatch_one(b, fake) is None, "pause did not block dispatch")
         fills, submits = fake.counters()
         require(fills == submits == 1, "unexpected venue activity")
@@ -221,6 +228,11 @@ def main() -> int:
             print(json.dumps(drill(rt, directory), sort_keys=True))
         else:
             drill_child(rt, args.venue_db, args.session)
+    except DrillFailure as error:
+        # Only the synthetic drill's deliberately fixed assertions reach this
+        # path. Never expose child stderr or arbitrary runtime exception text.
+        print(f"agents staging: drill failed: {error}", file=sys.stderr)
+        return 1
     except Exception as error:
         # Status details are explicitly requested; errors never echo DSNs, paths, or secrets.
         print(f"agents staging: {type(error).__name__}", file=sys.stderr)

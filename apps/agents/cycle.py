@@ -17,6 +17,11 @@ from .venue_contract import PaperVenue
 
 ACTIVE = {"queued", "uncertain", "open", "partially_filled"}
 D = Decimal
+SAFE_PROVIDER_ERROR_TYPES = (AttributeError, KeyError, OSError, RuntimeError, TimeoutError, TypeError, ValueError)
+
+
+class InvalidObservation(GuardError):
+    """Malformed tick data rejected before any decision or submission."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class CycleResult:
     state: Literal["hold", "reject", "queued", "waiting", "skipped"]
     reason: str
     client_order_id: str | None = None
+    error_class: str | None = None
 
 
 def _valid_decimal(v: object, *, positive: bool = True) -> bool:
@@ -74,12 +80,25 @@ def _receipt(
     def safe_hash(v):
         return v if isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v) else None
 
+    def provider_failure(exc: Exception) -> tuple[Proposal, dict]:
+        # A dynamically named exception subclass could itself contain private
+        # input, so persist only names from known, static exception types.
+        name = next((cls.__name__ for cls in SAFE_PROVIDER_ERROR_TYPES if type(exc) is cls), "Exception")
+        return Proposal(None), {"provider_failed": True, "provider_failure_type": name}
+
     try:
-        if callable(getattr(provider, "decide", None)):
-            budget = getattr(provider, "persistent_budget", None)
-            if budget is not None and not runtime.reserve_model_call(lease, obs_id, *budget):
-                return Proposal(None), {"provider_failed": True, "provider_budget_denied": True}
-            record = provider.decide(snapshot)
+        decide = getattr(provider, "decide", None)
+        budget = getattr(provider, "persistent_budget", None) if callable(decide) else None
+    except Exception as exc:
+        return provider_failure(exc)
+    # Runtime/store exceptions must reach the poller, not masquerade as
+    # provider errors. A failed reservation never triggers a provider request.
+    if budget is not None and not runtime.reserve_model_call(lease, obs_id, *budget):
+        return Proposal(None), {"provider_failed": True, "provider_budget_denied": True}
+
+    try:
+        if callable(decide):
+            record = decide(snapshot)
             proposal = Proposal.from_value(record.proposal.as_record())
             receipt = record.receipt
             failure = getattr(receipt, "failure", None)
@@ -91,8 +110,8 @@ def _receipt(
             }
             return proposal, meta
         return Proposal.from_value(provider.propose(snapshot)), {}
-    except Exception:
-        return Proposal(None), {"provider_failed": True}
+    except Exception as exc:
+        return provider_failure(exc)
 
 
 def run_cycle(
@@ -128,7 +147,7 @@ def run_cycle(
         or not _valid_decimal(balances.cash, positive=False)
         or not _valid_decimal(balances.quantity, positive=False)
     ):
-        raise GuardError("invalid closed observation, account snapshot or risk limits")
+        raise InvalidObservation("invalid closed observation, account snapshot or risk limits")
     session_id = lease.session_id
     sess = runtime.status(session_id)
     cfg = sess["config"]

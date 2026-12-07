@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import nullcontext
 from uuid import uuid4
 
 import pytest
@@ -19,6 +20,7 @@ def test_unhandled_ui_error_preserves_security_headers_and_request_context(monke
 
     monkeypatch.setenv("QBT_ALLOWED_HOSTS", "testserver")
     monkeypatch.setenv("QBT_LOG_FORMAT", "json")
+    monkeypatch.setattr(api, "database_pool", lambda **_kwargs: nullcontext())
     monkeypatch.setattr(api, "initialize", lambda: None)
     monkeypatch.setattr(api, "access_mode", lambda: shared_access)
 

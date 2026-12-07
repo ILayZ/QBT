@@ -92,6 +92,16 @@ The worker accepts these environment variables, in seconds.
 
 Use a heartbeat shorter than the lease. Increase the timeout for simulations that need more than five minutes. For Compose, set these variables in the shell or the project's `.env` file before starting the stack.
 
+The API and worker each start one PostgreSQL connection pool per process; command-line maintenance still opens a short-lived connection. The worker keeps its idle backoff but reuses an existing connection for polls. Set these variables on the relevant API or worker service (use a Compose override when deploying with Compose):
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `QBT_DB_POOL_MIN` | 1 | Connections kept open per process; at least 1 and no higher than the maximum. |
+| `QBT_DB_POOL_MAX` | API: 8, worker: 2 | Maximum pooled connections per process, up to 64. Workers need at least 2: artifact publication can hold one while renewing a lease on the other. |
+| `QBT_DB_POOL_WAIT_SECONDS` | 2 | Maximum wait to borrow a connection, greater than 0 and at most 30 seconds. API requests return HTTP 503 on exhaustion. This does not impose a statement timeout on application queries. |
+
+Set PostgreSQL `max_connections` above the sum of pool maxima across API processes and workers, with headroom for administration, migrations, other applications, and PostgreSQL's reserved slots. With one API process and N workers, the defaults reserve capacity for up to `8 + 2*N` application connections; the total grows if you run more API processes. PostgreSQL/driver connection establishment has a separate timeout. Existing leases still expire normally if a database interruption prevents renewal.
+
 In shared mode, the API enforces per-project storage and active-run quotas. Set these environment variables on the API service to override the defaults. Unset variables leave local (single-user) mode unchanged; explicitly set limits also apply in local mode. Values are non-negative integers.
 
 For Compose, add the desired values under the API service in a `compose.override.yaml` file. Omit any setting you do not want to override:

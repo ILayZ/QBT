@@ -6,12 +6,24 @@ import argparse
 import re
 from collections import defaultdict
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from html import escape
+from math import isqrt
 from pathlib import Path
 
+from . import lab_bootstrap
 from .lab import COMPARISON_KIND, MAX_ARTIFACT_BYTES, MAX_EVENTS_PER_POLICY, SCHEMA_VERSION, read_input
-from .lab_gate import GATE_KIND, GATE_SCHEMA_VERSION, LEGACY_GATE_KIND, MAX_HOLDOUTS, uncovered_ranges
+from .lab_gate import (
+    BOOTSTRAP_SCHEMA_VERSION,
+    GATE_KIND,
+    LEGACY_GATE_KIND,
+    MAX_HOLDOUTS,
+    SUPPORTED_GATE_VERSIONS,
+    classify_holdout,
+    select_challenger,
+    uncovered_ranges,
+    validate_gate_plan,
+)
 from .paper import MAX_BARS, load_json
 
 POLICIES = ("dca", "rule", "agent")
@@ -118,9 +130,9 @@ def _digest(value: object, field: str) -> str:
     return value
 
 
-def _check_version(document: dict, field: str, current: int) -> int:
+def _check_version(document: dict, field: str, *supported: int) -> int:
     version = document.get("schema_version")
-    if type(version) is not int or version not in (1, current):
+    if type(version) is not int or version not in supported:
         raise ValueError(f"unsupported {field} schema version")
     return version
 
@@ -158,7 +170,7 @@ def _event_html(kind: str, event: dict) -> str:
 
 def _comparison(document: object) -> tuple[dict, str, dict, list[str], list[str]]:
     doc = _object(document, "comparison")
-    version = _check_version(doc, "comparison", SCHEMA_VERSION)
+    version = _check_version(doc, "comparison", 1, SCHEMA_VERSION)
     if doc.get("kind") != COMPARISON_KIND:
         raise ValueError("expected an Agent Lab comparison artifact")
     dataset = _object(doc.get("dataset"), "dataset")
@@ -230,9 +242,40 @@ def _fingerprint_spec(spec: object) -> dict:
     return checked
 
 
+def _bootstrap_cells(value: object, size: int) -> str:
+    row = _object(value, "holdout bootstrap")
+    reasons = {
+        "fewer_than_64_bars": "Fewer than 64 bars",
+        "irregular_bar_spacing": "Irregular bar spacing",
+        "missing_or_unusable_twr": "Unusable TWR path",
+    }
+    status = row.get("status")
+    if status == "unavailable":
+        reason = row.get("reason")
+        if (set(row) != {"status", "reason"} or not isinstance(reason, str) or reason not in reasons
+                or (reason == "fewer_than_64_bars") != (size < lab_bootstrap.MIN_BARS)):
+            raise ValueError("invalid bootstrap availability reason")
+        return f'<td colspan="3">Unavailable: {reasons[reason]}</td>'
+    block = row.get("block_bars")
+    if (status != "available" or set(row) != {"status", "block_bars", "return_advantage", "drawdown_reduction"}
+            or size < lab_bootstrap.MIN_BARS or type(block) is not int or block != isqrt(size)):
+        raise ValueError("invalid holdout bootstrap block size or status")
+    cells = [f"<td>{block}</td>"]
+    for field in ("return_advantage", "drawdown_reduction"):
+        values = row[field]
+        if not isinstance(values, list) or len(values) != 2:
+            raise ValueError("bootstrap percentile range must contain two endpoints")
+        low, high = [_decimal(v, field) for v in values]
+        if low > high or (field == "drawdown_reduction" and not -1 <= low <= high <= 1):
+            raise ValueError("invalid bootstrap percentile bounds")
+        first, last = [_display_decimal(v, field, percent=True) for v in values]
+        cells.append(f"<td>{first} to {last}</td>")
+    return "".join(cells)
+
+
 def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar_count: int) -> str:
     doc = _object(document, "gate")
-    version = _check_version(doc, "gate", GATE_SCHEMA_VERSION)
+    version = _check_version(doc, "gate", *SUPPORTED_GATE_VERSIONS)
     expected_kind = GATE_KIND if version >= 2 else LEGACY_GATE_KIND
     if doc.get("kind") != expected_kind or doc.get("automatic_promotion") is not False:
         raise ValueError("expected a shadow-only Agent Lab gate artifact")
@@ -252,6 +295,11 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
     if not isinstance(holdouts, list) or not 2 <= len(holdouts) <= MAX_HOLDOUTS:
         raise ValueError("expected two or more bounded holdout result rows")
     rendered = []
+    bootstrap_rows = []
+    bootstrap = plan = None
+    if version == BOOTSTRAP_SCHEMA_VERSION:
+        bootstrap = lab_bootstrap.validate_config(doc.get("bootstrap"))
+        plan = validate_gate_plan(gate_spec, bar_count)
     passes = []
     train = _object(doc.get("train"), "training result")
     train_window = train.get("window")
@@ -262,6 +310,10 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         raise ValueError("training window is empty or reversed")
     windows = [(train_start, previous_end)]
     training = _object(train.get("scores"), "training scores")
+    if plan is not None:
+        _digest(train.get("dataset_sha256"), "training dataset hash")
+        if tuple(train_window) != plan.train:
+            raise ValueError("training result window disagrees with gate plan")
     training_rows = []
     for policy in POLICIES:
         scores = _object(training.get(policy), f"{policy} training scores")
@@ -270,6 +322,10 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
             for key, _, percent in METRICS
         )
         training_rows.append(f'<tr><th scope="row">{LABELS[policy]}</th>{cells}</tr>')
+    if plan is not None:
+        with localcontext(Context(prec=200, rounding=ROUND_HALF_EVEN)):
+            if select_challenger(training) != selected:
+                raise ValueError("selected challenger disagrees with training scores")
     headers = "".join(f'<th scope="col">{name}</th>' for _, name, _ in METRICS)
     thresholds = _object(gate_spec.get("thresholds"), "gate thresholds")
     advantage_limit = _display_decimal(thresholds.get("min_return_advantage"), "min_return_advantage", percent=True)
@@ -287,6 +343,9 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         if start >= end or start < previous_end:
             raise ValueError("holdout window is empty, reversed, or overlaps training/another holdout")
         previous_end = end
+        if bootstrap is not None:
+            cells = _bootstrap_cells(h.get("bootstrap"), end - start)
+            bootstrap_rows.append(f'<tr><th scope="row">[{start}, {end})</th>{cells}</tr>')
         windows.append((start, end))
         passed = h.get("passed")
         if type(passed) is not bool:
@@ -298,13 +357,26 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         challenger = _object(h.get("challenger"), "holdout challenger")
         base_twr = _display_decimal(baseline.get("twr"), "baseline TWR", percent=True)
         contender_twr = _display_decimal(challenger.get("twr"), "challenger TWR", percent=True)
-        reason = escape(_text(h.get("reason"), "holdout reason", 160))
+        reason = _text(h.get("reason"), "holdout reason", 160)
+        if plan is not None:
+            _digest(h.get("dataset_sha256"), "holdout dataset hash")
+            with localcontext(Context(prec=200, rounding=ROUND_HALF_EVEN)):
+                gain = _decimal(challenger.get("twr"), "challenger TWR") - _decimal(baseline.get("twr"), "baseline TWR")
+                baseline_dd = _decimal(baseline.get("max_drawdown"), "baseline drawdown")
+                reduction_score = baseline_dd - _decimal(challenger.get("max_drawdown"), "challenger drawdown")
+                if (gain != _decimal(h.get("return_advantage"), "return advantage")
+                        or reduction_score != _decimal(h.get("drawdown_reduction"), "drawdown reduction")):
+                    raise ValueError("holdout deltas disagree with its policy scores")
+                if (passed, reason) != classify_holdout(gain, reduction_score, plan):
+                    raise ValueError("holdout decision disagrees with its deltas and gate thresholds")
         result = '<strong class="good">Passed</strong>' if passed else '<strong class="bad">Failed</strong>'
         rendered.append(
             f'<tr><th scope="row">[{start}, {end})</th><td>{base_twr}</td><td>{contender_twr}</td>'
             f'<td>{advantage}</td><td>{reduction}</td>'
-            f'<td>{result}</td><td>{reason}</td></tr>'
+            f'<td>{result}</td><td>{escape(reason)}</td></tr>'
         )
+    if plan is not None and windows[1:] != plan.holdouts:
+        raise ValueError("holdout result windows disagree with gate plan")
     if (verdict == "review") != all(passes):
         raise ValueError("gate verdict disagrees with its holdouts")
     gaps = uncovered_ranges(windows, bar_count)
@@ -321,6 +393,20 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         "that can complete within a window are included."
         if version >= 2 else "Legacy gate: the contribution calendar restarted at each window."
     )
+    sensitivity = ""
+    if bootstrap is not None:
+        sensitivity = (
+            '<h3>Paired holdout sensitivity</h3>'
+            f'<p class="note">5th to 95th resampling percentiles, {lab_bootstrap.RESAMPLES} draws, '
+            f'seed {bootstrap["seed"]}. Endpoints are percentage points. Both realized TWR paths are '
+            'resampled together in blocks. These are descriptive ranges, not confidence intervals. '
+            'They do not change the verdict or correct for candidate selection or the two pass criteria. '
+            'Use offline gate verification to confirm the numerical results against the original bars.</p>'
+            '<div class="scroll" tabindex="0" role="region" aria-label="Holdout sensitivity"><table>'
+            '<thead><tr><th scope="col">Bars</th><th scope="col">Block bars</th>'
+            '<th scope="col">TWR advantage range</th><th scope="col">Drawdown reduction range</th></tr></thead>'
+            f'<tbody>{"".join(bootstrap_rows)}</tbody></table></div>'
+        )
     label = "Eligible for human review" if verdict == "review" else "Rejected on holdout"
     return (
         '<section aria-labelledby="gate"><h2 id="gate">Shadow gate</h2>'
@@ -344,7 +430,7 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
         '<thead><tr><th scope="col">Bars</th><th scope="col">DCA TWR</th>'
         '<th scope="col">Challenger TWR</th><th scope="col">TWR advantage</th>'
         '<th scope="col">Drawdown reduction</th><th scope="col">Result</th><th scope="col">Reason</th>'
-        f'</tr></thead><tbody>{"".join(rendered)}</tbody></table></div></section>'
+        f'</tr></thead><tbody>{"".join(rendered)}</tbody></table></div>{sensitivity}</section>'
     )
 
 
