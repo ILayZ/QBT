@@ -1,5 +1,6 @@
 use super::*;
-use crate::data::Bar;
+use crate::data::{Bar, Timeframe};
+use crate::metrics::ProfitFactor;
 use chrono::{TimeZone, Utc};
 
 fn make_series(prices: Vec<f64>) -> PriceSeries {

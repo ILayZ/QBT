@@ -1,6 +1,6 @@
 use super::*;
 use crate::search::SearchSpec;
-use chrono::{Duration, TimeZone};
+use chrono::{Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 
 fn series_from_prices(prices: impl IntoIterator<Item = f64>) -> PriceSeries {
