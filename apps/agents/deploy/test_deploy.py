@@ -3,10 +3,13 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from apps.agents.deploy import supervisor
 from apps.agents.deploy.fake_venue import FakeVenue
 from apps.agents.deploy.supervisor import LEASE_TTL, beat, healthy
 from apps.agents.venue_contract import OrderIntent, VenueRejected, VenueUnavailable
@@ -44,3 +47,21 @@ class StagingTest(unittest.TestCase):
             self.assertFalse(healthy(marker, now=1000 + LEASE_TTL))
             marker.write_text("{bad protocol")
             self.assertFalse(healthy(marker, now=1001))
+
+    def test_synthetic_drill_diagnostics_preserve_assertion_without_exposing_other_errors(self):
+        for error, expected in (
+            (
+                supervisor.DrillFailure("dispatch marker was not durable"),
+                "drill failed: dispatch marker was not durable",
+            ),
+            (RuntimeError("postgresql://secret"), "RuntimeError"),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch("sys.argv", ["supervisor", "drill"]),
+                patch.object(supervisor, "runtime_dsn", return_value="not-used"),
+                patch.object(supervisor, "drill", side_effect=error),
+                redirect_stderr(StringIO()) as stderr,
+            ):
+                self.assertEqual(supervisor.main(), 1)
+                self.assertEqual(stderr.getvalue(), f"agents staging: {expected}\n")

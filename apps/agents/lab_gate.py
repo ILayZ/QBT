@@ -9,11 +9,14 @@ from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import Path
 
+from . import lab_bootstrap
 from .lab import MAX_INPUT_BYTES, compare, contribution_schedule, read_input, validate_bars, validate_spec
 from .lab import SCHEMA_VERSION as LAB_SCHEMA_VERSION
 from .paper import Bar, InvalidInput, decimal_text, hash_bytes, json_bytes, load_json, parse_decimal, read_bars
 
 GATE_SCHEMA_VERSION = 2
+BOOTSTRAP_SCHEMA_VERSION = 3
+SUPPORTED_GATE_VERSIONS = (1, GATE_SCHEMA_VERSION, BOOTSTRAP_SCHEMA_VERSION)
 GATE_KIND = "qbt.agent_lab.shadow_gate"
 LEGACY_GATE_KIND = "agent_lab_shadow_gate"
 MAX_HOLDOUTS = 16
@@ -59,7 +62,7 @@ def _compute(
     lab_spec: dict,
     comparator: Callable,
     schema_version: int,
-) -> tuple[str, dict[str, dict[str, str]]]:
+) -> tuple[str, dict[str, dict[str, str]], dict]:
     start, end = bounds
     segment = bars[start:end]
     # Hash only the window content, plus domain and absolute half-open bounds.
@@ -76,7 +79,7 @@ def _compute(
     version = result.get("schema_version") if isinstance(result, dict) else None
     if type(version) is not int or version not in (1, LAB_SCHEMA_VERSION):
         raise InvalidInput("unsupported comparator artifact version")
-    return digest, {name: _metrics(result, name) for name in ("dca", "rule", "agent")}
+    return digest, {name: _metrics(result, name) for name in ("dca", "rule", "agent")}, result["participants"]
 
 
 def uncovered_ranges(windows: list[tuple[int, int]], length: int) -> list[list[int]]:
@@ -98,9 +101,12 @@ def evaluate(
     spec: object,
     *,
     comparator: Callable | None = None,
+    bootstrap_seed: int | None = None,
 ) -> dict:
     """Select one challenger on training data and assess it on every holdout."""
-    return _evaluate(bars, data_sha, spec, comparator, GATE_SCHEMA_VERSION)
+    config = lab_bootstrap.config(bootstrap_seed) if bootstrap_seed is not None else None
+    version = BOOTSTRAP_SCHEMA_VERSION if config is not None else GATE_SCHEMA_VERSION
+    return _evaluate(bars, data_sha, spec, comparator, version, config)
 
 
 @dataclass(frozen=True)
@@ -145,8 +151,26 @@ def validate_gate_plan(spec: object, length: int, *, aligned: bool = True) -> Ga
     return GatePlan(lab_spec, train, holdouts, advantage, improvement, shortfall)
 
 
+def select_challenger(scores: dict) -> str:
+    """Rank the fixed challenger set using the frozen training tie-break."""
+    return min(("rule", "agent"), key=lambda name: (
+        -Decimal(scores[name]["twr"]), Decimal(scores[name]["max_drawdown"]), name != "rule",
+    ))
+
+
+def classify_holdout(gain: Decimal, reduction: Decimal, plan: GatePlan) -> tuple[bool, str]:
+    if gain >= plan.advantage:
+        return True, "return_advantage"
+    if reduction >= plan.improvement and gain >= -plan.shortfall:
+        return True, "drawdown_reduction_with_bounded_shortfall"
+    if reduction >= plan.improvement:
+        return False, "excess_return_shortfall"
+    return False, "neither_threshold_met"
+
+
 def _evaluate(
     bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
+    bootstrap: dict | None = None,
 ) -> dict:
     validate_bars(bars, data_sha)
     plan = validate_gate_plan(spec, len(bars), aligned=schema_version >= 2)
@@ -156,27 +180,18 @@ def _evaluate(
 
     with localcontext() as ctx:
         ctx.prec = 200
-        train_sha, scores = _compute(bars, train, lab_spec, comparator, schema_version)
+        train_sha, scores, _ = _compute(bars, train, lab_spec, comparator, schema_version)
         # Training ranks only the challengers. DCA-relative pass criteria are
         # applied out of sample; exact ties favor the deterministic rule.
-        selected = min(("rule", "agent"), key=lambda name: (
-            -Decimal(scores[name]["twr"]), Decimal(scores[name]["max_drawdown"]), name != "rule",
-        ))
+        selected = select_challenger(scores)
         results = []
         for bounds in holdouts:
-            win_sha, win_scores = _compute(bars, bounds, lab_spec, comparator, schema_version)
+            win_sha, win_scores, participants = _compute(bars, bounds, lab_spec, comparator, schema_version)
             baseline, challenger = win_scores["dca"], win_scores[selected]
             gain = Decimal(challenger["twr"]) - Decimal(baseline["twr"])
             reduction = Decimal(baseline["max_drawdown"]) - Decimal(challenger["max_drawdown"])
-            if gain >= plan.advantage:
-                passed, reason = True, "return_advantage"
-            elif reduction >= plan.improvement and gain >= -plan.shortfall:
-                passed, reason = True, "drawdown_reduction_with_bounded_shortfall"
-            elif reduction >= plan.improvement:
-                passed, reason = False, "excess_return_shortfall"
-            else:
-                passed, reason = False, "neither_threshold_met"
-            results.append({
+            passed, reason = classify_holdout(gain, reduction, plan)
+            row = {
                 "window": list(bounds),
                 "dataset_sha256": win_sha,
                 "baseline": baseline,
@@ -185,7 +200,14 @@ def _evaluate(
                 "drawdown_reduction": decimal_text(reduction),
                 "passed": passed,
                 "reason": reason,
-            })
+            }
+            if bootstrap is not None:
+                start, end = bounds
+                span = bars[start + 1].timestamp - bars[start].timestamp
+                regular = all(bars[i].timestamp - bars[i - 1].timestamp == span for i in range(start + 2, end))
+                row["bootstrap"] = lab_bootstrap.sample(participants, selected, end - start,
+                                                        bootstrap["seed"], win_sha, regular=regular)
+            results.append(row)
     return {
         "schema_version": schema_version,
         "kind": GATE_KIND if schema_version >= 2 else LEGACY_GATE_KIND,
@@ -196,6 +218,7 @@ def _evaluate(
         "train": {"window": list(train), "dataset_sha256": train_sha, "scores": scores},
         "holdouts": results,
         **({"uncovered_ranges": uncovered_ranges([train, *holdouts], len(bars))} if schema_version >= 2 else {}),
+        **({"bootstrap": bootstrap} if bootstrap is not None else {}),
         "automatic_promotion": False,
     }
 
@@ -217,12 +240,15 @@ def verify(
     if saved.get("dataset_sha256") != data_sha:
         raise InvalidInput("gate report dataset mismatch")
     version = saved.get("schema_version")
-    if type(version) is not int or version not in (1, GATE_SCHEMA_VERSION):
+    if type(version) is not int or version not in SUPPORTED_GATE_VERSIONS:
         raise InvalidInput("unsupported Agent Lab gate schema version")
     expected_kind = LEGACY_GATE_KIND if version == 1 else GATE_KIND
     if saved.get("kind") != expected_kind:
         raise InvalidInput("not an Agent Lab gate report")
-    rebuilt = encode(_evaluate(bars, data_sha, saved.get("spec"), comparator, version))
+    config = None
+    if version == BOOTSTRAP_SCHEMA_VERSION:
+        config = lab_bootstrap.validate_config(saved.get("bootstrap"))
+    rebuilt = encode(_evaluate(bars, data_sha, saved.get("spec"), comparator, version, config))
     if rebuilt != report:
         raise InvalidInput("gate report differs from canonical offline reevaluation")
     return rebuilt
@@ -235,12 +261,15 @@ def main() -> None:
         command = commands.add_parser(name)
         command.add_argument("--bars", type=Path, required=True)
         command.add_argument("--spec" if name == "run" else "--report", type=Path, required=True)
+    commands.choices["run"].add_argument(
+        "--bootstrap-seed", type=int, help="opt in to report-only paired block resampling (schema v3)",
+    )
     args = parser.parse_args()
     try:
         bars, digest = read_bars(args.bars, max_bytes=MAX_INPUT_BYTES)
         if args.command == "run":
             spec = load_json(read_input(args.spec, max_bytes=MAX_INPUT_BYTES).decode("utf-8"))
-            out = encode(evaluate(bars, digest, spec))
+            out = encode(evaluate(bars, digest, spec, bootstrap_seed=args.bootstrap_seed))
         else:
             out = verify(bars, digest, read_input(args.report, max_bytes=MAX_INPUT_BYTES))
         sys.stdout.buffer.write(out)

@@ -12,7 +12,7 @@ from decimal import Decimal, Inexact, localcontext
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected
 
@@ -22,6 +22,44 @@ SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
+
+# Use the same durable journal point for displayed ages and TTL enforcement.
+# Missing evidence leaves the age unknown; a market bar timestamp is not an
+# order timestamp and cannot safely stand in for one.
+_ORDER_AGE_JOIN = """
+LEFT JOIN LATERAL (
+    SELECT kind, recorded_at FROM agents_journal WHERE session_id=o.session_id
+    AND kind IN ('queued','dispatch_marked')
+    AND kind=CASE WHEN o.state='queued' THEN 'queued' ELSE 'dispatch_marked' END
+    AND payload->>'client_order_id'=o.client_id
+    ORDER BY seq DESC LIMIT 1
+) j ON true
+"""
+
+
+# A started automatic cancel is spent even after process death. The fenced
+# second transaction may record a skip only while certain it did not send.
+# Recheck this condition while holding the session lock before marking again.
+_TTL_ATTEMPT_AVAILABLE = """
+(SELECT kind FROM agents_journal WHERE session_id=o.session_id
+ AND kind IN ('ttl_cancel','ttl_cancel_skipped')
+ AND payload->>'client_order_id'=o.client_id
+ ORDER BY seq DESC LIMIT 1) IS DISTINCT FROM 'ttl_cancel'
+"""
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    state: str
+    outcome: Literal["canceled", "already_terminal", "terminal_during_cancel", "unconfirmed"]
+
+    @property
+    def canceled(self) -> bool:
+        return self.state == "canceled" and self.confirmed
+
+    @property
+    def confirmed(self) -> bool:
+        return self.outcome != "unconfirmed"
 
 
 class GuardError(RuntimeError):
@@ -74,6 +112,7 @@ class SessionConfig:
     max_order_notional: Decimal
     max_observation_age_seconds: int = 120
     paper_account_id: str | None = None
+    max_open_order_age_seconds: int | None = None
 
     def snapshot(self) -> dict:
         if (
@@ -89,6 +128,11 @@ class SessionConfig:
         }
         if self.paper_account_id is not None:
             config["paper_account_id"] = _identifier(self.paper_account_id)
+        age = self.max_open_order_age_seconds
+        if age is not None:
+            if type(age) is not int or not 1 <= age <= 604800:
+                raise GuardError("open order age limit must be 1..604800 seconds")
+            config["max_open_order_age_seconds"] = age
         return config
 
 
@@ -220,7 +264,14 @@ class PaperRuntime:
                 "FROM agents_order WHERE session_id=%s ORDER BY client_id",
                 (session_id,),
             ).fetchall()
-            return {**session, "orders": orders}
+            active = db.execute(
+                "SELECT o.client_id,o.state,j.kind AS age_since,"
+                "extract(epoch FROM (%s-j.recorded_at)) AS age_seconds "
+                "FROM agents_order o " + _ORDER_AGE_JOIN +
+                "WHERE o.session_id=%s AND o.state=ANY(%s) ORDER BY age_seconds DESC NULLS LAST,o.client_id LIMIT 1",
+                (session["db_now"], session_id, list(OPEN)),
+            ).fetchone()
+            return {**session, "orders": orders, "oldest_active_order": active}
 
     def journal(self, session_id: str) -> list[dict]:
         with self._transaction() as db:
@@ -238,26 +289,33 @@ class PaperRuntime:
         if changed:
             self._audit(db, sid, "paused", reason=reason)
 
-    def set_paused(self, session_id: str, paused: bool) -> None:
-        sid = _identifier(session_id)
+    def _set_paused(self, db, session, sid: str, paused: bool) -> None:
         if type(paused) is not bool:
             raise GuardError("paused must be boolean")
+        if paused:
+            # A manual pause must not clear an outstanding venue mismatch.
+            if not session["paused"]:
+                self._pause(db, sid, "operator")
+            return
+        if self._uncertain(db, sid) or session["pause_reason"] in {"venue_mismatch", "balance_mismatch"}:
+            raise GuardError("reconcile uncertainty before unpausing")
+        db.execute(
+            "UPDATE agents_session SET paused=false,pause_reason=NULL WHERE session_id=%s",
+            (sid,),
+        )
+        self._audit(db, sid, "resumed", previous_reason=session["pause_reason"])
+
+    def set_paused(self, session_id: str, paused: bool) -> None:
+        sid = _identifier(session_id)
         with self._transaction() as db:
-            session = self._session(db, sid)
-            if paused:
-                # A manual pause must not clear an outstanding venue mismatch.
-                if not session["paused"]:
-                    self._pause(db, sid, "operator")
-                return
-            if self._uncertain(db, sid) or session["pause_reason"] in {
-                "venue_mismatch", "balance_mismatch",
-            }:
-                raise GuardError("reconcile uncertainty before unpausing")
-            db.execute(
-                "UPDATE agents_session SET paused=false,pause_reason=NULL WHERE session_id=%s",
-                (sid,),
-            )
-            self._audit(db, sid, "resumed", previous_reason=session["pause_reason"])
+            self._set_paused(db, self._session(db, sid), sid, paused)
+
+    def operator_set_paused(self, lease: Lease, paused: bool, *, operator: str) -> None:
+        sid, actor = lease.session_id, _identifier(operator)
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            self._set_paused(db, session, sid, paused)
+            self._audit(db, sid, "operator_action", action="pause" if paused else "resume", operator=actor)
 
     @staticmethod
     def _uncertain(db, sid: str) -> bool:
@@ -466,7 +524,17 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._fence(db, lease)
             current = self._find(db, sid, cid)
-            if session["paused"] or current["state"] != "uncertain":
+            if current["state"] != "uncertain":
+                return None
+            if session["paused"]:
+                # This same leased worker holds the second transaction and
+                # has not called submit. Cancel locally rather than leave a
+                # false ambiguity or send a stale decision after resume.
+                db.execute(
+                    "UPDATE agents_order SET state='canceled',reconcile_needed=false WHERE client_id=%s", (cid,),
+                )
+                self._audit(db, sid, "dispatch_unmarked", client_order_id=cid, reason="paused_before_submit",
+                            state="canceled")
                 return None
             if not self._fresh(session, row["observed_at"]):
                 db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
@@ -489,7 +557,8 @@ class PaperRuntime:
         """Resolve ambiguous and active orders using their stable client IDs."""
         sid = lease.session_id
         with self._transaction() as db:
-            self._fence(db, lease)
+            session = self._fence(db, lease)
+            max_age = session["config"].get("max_open_order_age_seconds")
             ids = [
                 r["client_id"] for r in db.execute(
                     "SELECT client_id FROM agents_order WHERE session_id=%s AND state IN ('uncertain','open') "
@@ -512,40 +581,130 @@ class PaperRuntime:
                 if reply is None:
                     # Even a successful 404 does not prove a timed-out POST will never arrive.
                     db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
-                    if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
-                        self._pause(db, sid, "dispatch_uncertain")
+                    if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch", "cancel_uncertain"}:
+                        reason = "cancel_uncertain" if self._cancel_is_pending(db, row) else "dispatch_uncertain"
+                        self._pause(db, sid, reason)
                 else:
-                    accepted += self._apply(db, session, row, reply)
+                    canceled_pending = self._cancel_is_pending(db, row)
+                    applied = self._apply(db, session, row, reply)
+                    if canceled_pending and applied and reply.status not in TERMINAL:
+                        self._pause_cancel_pending(db, sid)
+                    accepted += applied
+        if max_age is not None:
+            self._cancel_expired_order(lease, venue, max_age)
         return accepted
 
-    def cancel_order(self, lease: Lease, client_id: str, venue: PaperVenue) -> bool:
-        """Explicit operator action distinct from pausing new submissions."""
-        sid, cid = lease.session_id, _identifier(client_id)
+    @staticmethod
+    def _cancel_is_pending(db, row) -> bool:
+        if not row["reconcile_needed"] or row["state"] != "open":
+            return False
+        previous = db.execute(
+            "SELECT kind FROM agents_journal WHERE session_id=%s AND payload->>'client_order_id'=%s "
+            "AND kind IN ('cancel_marked','ttl_cancel','ttl_cancel_skipped','venue_update') "
+            "ORDER BY seq DESC LIMIT 1", (row["session_id"], row["client_id"]),
+        ).fetchone()
+        return previous is not None and previous["kind"] in {"cancel_marked", "ttl_cancel"}
+
+    def _cancel_expired_order(self, lease: Lease, venue: PaperVenue, max_age: int) -> None:
+        # Age starts at the durable dispatch marker, not the market bar time.
+        # Only one automatic attempt is allowed per order, even after restart.
+        sid = lease.session_id
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            if session["paused"]:
+                return
+            row = db.execute(
+                "SELECT o.client_id FROM agents_order o " + _ORDER_AGE_JOIN +
+                "WHERE o.session_id=%s AND o.state='open' AND NOT o.reconcile_needed "
+                "AND j.recorded_at<=%s-make_interval(secs=>%s) AND " + _TTL_ATTEMPT_AVAILABLE +
+                "ORDER BY j.recorded_at,o.client_id LIMIT 1",
+                (sid, session["db_now"], max_age),
+            ).fetchone()
+        if row:
+            self._cancel(lease, row["client_id"], venue, operator=None, automatic=True)
+
+    def cancel_order(
+        self, lease: Lease, client_id: str, venue: PaperVenue | None = None, *, operator: str | None = None,
+    ) -> bool:
+        """Compatibility API: true only for confirmed canceled state."""
+        return self.operator_cancel_order(lease, client_id, venue, operator=operator).canceled
+
+    def operator_cancel_order(
+        self, lease: Lease, client_id: str, venue: PaperVenue | None = None, *, operator: str | None = None,
+    ) -> CancelResult:
+        """Explicit operator action that distinguishes a no-op from uncertainty."""
+        actor = _identifier(operator) if operator is not None else None
+        return self._cancel(lease, _identifier(client_id), venue, operator=actor, automatic=False)
+
+    def _cancel(
+        self, lease: Lease, cid: str, venue: PaperVenue | None, *, operator: str | None, automatic: bool,
+    ) -> CancelResult:
+        sid = lease.session_id
         with self._transaction() as db:
             session = self._fence(db, lease)
             row = self._find(db, sid, cid)
             if row is None:
                 raise GuardError("unknown order")
+            if automatic and (session["paused"] or row["state"] != "open" or row["reconcile_needed"]):
+                return CancelResult(row["state"], "unconfirmed")
             if row["state"] in TERMINAL:
-                return row["state"] == "canceled"
+                if operator is not None:
+                    self._audit(db, sid, "operator_action", action="cancel", client_order_id=cid,
+                                operator=operator, result="already_terminal")
+                return CancelResult(row["state"], "already_terminal")
             if row["state"] == "uncertain":
                 raise GuardError("reconcile dispatch before canceling")
             if row["state"] == "queued":
                 db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
-                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="operator")
-                return True
+                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="operator", operator=operator)
+                return CancelResult("canceled", "canceled")
             if row["reconcile_needed"]:
                 raise GuardError("reconcile previous venue operation before canceling")
+            if venue is None:
+                raise GuardError("paper venue required for a dispatched order")
+            if automatic and db.execute(
+                "SELECT 1 FROM agents_order o WHERE o.session_id=%s AND o.client_id=%s AND " + _TTL_ATTEMPT_AVAILABLE,
+                (sid, cid),
+            ).fetchone() is None:
+                return CancelResult(row["state"], "unconfirmed")
+            # Reserve and journal cancellation before network I/O. A crash
+            # after venue acceptance leaves reconciliation required on restart,
+            # and an automatic TTL request is never resent blindly.
+            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+            self._audit(db, sid, "ttl_cancel" if automatic else "cancel_marked",
+                        client_order_id=cid, operator=operator)
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            row = self._find(db, sid, cid)
+            if row["state"] in TERMINAL:
+                return CancelResult(row["state"], "terminal_during_cancel")
+            if row["state"] != "open" or not row["reconcile_needed"]:
+                return CancelResult(row["state"], "unconfirmed")
+            if automatic and session["paused"]:
+                # The same fenced worker knows it did not send a request.
+                # This durable skip allows a later tick after explicit resume.
+                db.execute("UPDATE agents_order SET reconcile_needed=false WHERE client_id=%s", (cid,))
+                self._audit(db, sid, "ttl_cancel_skipped", client_order_id=cid, reason="paused_before_cancel")
+                return CancelResult(row["state"], "unconfirmed")
             try:
                 reply = venue.cancel(cid, session["config"]["symbol"])
             except VenueError:
                 self._fence(db, lease)
-                db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
-                if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
-                    self._pause(db, sid, "cancel_uncertain")
-                return False
+                self._pause_cancel_pending(db, sid)
+                return CancelResult(row["state"], "unconfirmed")
             self._fence(db, lease)
-            return self._apply(db, session, row, reply) and reply.status == "canceled"
+            accepted = self._apply(db, session, row, reply)
+            if not accepted or reply.status not in TERMINAL:
+                # Acceptance of a cancel request is not a terminal order.
+                db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+                self._pause_cancel_pending(db, sid)
+                current = self._find(db, sid, cid)
+                return CancelResult(current["state"], "unconfirmed")
+            return CancelResult(reply.status, "canceled" if reply.status == "canceled" else "terminal_during_cancel")
+
+    def _pause_cancel_pending(self, db, sid) -> None:
+        if self._session(db, sid)["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
+            self._pause(db, sid, "cancel_uncertain")
 
     def reconcile_balances(self, lease: Lease, cash: Decimal, position: Decimal) -> bool:
         """Verify account state supplied by a trusted dedicated paper-account poll."""

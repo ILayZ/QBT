@@ -6,16 +6,21 @@ import os
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from inspect import signature
 from pathlib import Path
 from uuid import uuid4
 
 from .alpaca import AlpacaMarketData, AlpacaPaper
-from .cycle import ACTIVE, CycleResult, DecisionInput, PaperBalances, RiskLimits, run_cycle
+from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
 from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
-from .venue_contract import VenueError
+from .venue_contract import VenueRejected, VenueUnavailable
+
+EXIT_CONFIG = 2
+EXIT_UNHEALTHY = 3
+EXIT_SOFTWARE = 4
 
 
 def poll_once(
@@ -40,8 +45,8 @@ def poll_once(
             try:
                 cap = venue.probe(symbol)
                 position = venue.available_position(symbol)
-            except VenueError:
-                return CycleResult("waiting", "paper_or_market_data_unavailable")
+            except VenueUnavailable:
+                return _unavailable()
             if cap.account_id != cfg["paper_account_id"]:
                 raise GuardError("paper-account identity does not match the session")
             if runtime.reconcile_balances(lease, cap.cash, position):
@@ -63,8 +68,8 @@ def poll_once(
         q = source.latest_quote(symbol)
         limits = RiskLimits(max_weight, cap.rules.quantity_step, cap.rules.tick_for(q.ask))
         position = venue.available_position(symbol)
-    except VenueError:
-        return CycleResult("waiting", "paper_or_market_data_unavailable")
+    except VenueUnavailable:
+        return _unavailable()
     market = DecisionInput(
         symbol, Bar(last.end, last.open, last.close), int(last.end.timestamp() // 60),
         q.ask, q.bid, q.timestamp, True,
@@ -73,46 +78,178 @@ def poll_once(
                      PaperBalances(cap.account_id, cap.cash, position), limits)
 
 
+def _unavailable() -> CycleResult:
+    return CycleResult("waiting", "paper_or_market_data_unavailable", error_class="VenueUnavailable")
+
+
+def _problem(tick, error_class, safe_message, *, failures=None):
+    event = {"tick": tick, "event": "tick_error", "error_class": error_class, "safe_message": safe_message}
+    if failures is not None:
+        event["consecutive_failures"] = failures
+    return event
+
+
+def _tick(runtime, session_id, owner, venue, source, provider, max_weight, operational_error):
+    lease = runtime.claim(session_id, owner, ttl_seconds=180)
+    try:
+        result = poll_once(runtime, lease, venue, source, provider, max_weight=max_weight)
+    except Exception:
+        try:
+            runtime.release(lease)
+        except (LeaseLost, operational_error):
+            # Preserve the primary failure. If release could not commit, the
+            # old lease expires normally and the next tick must claim anew.
+            pass
+        raise
+    try:
+        runtime.release(lease)
+    except LeaseLost:
+        pass
+    return result
+
+
+def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks, interval_seconds,
+              max_consecutive_failures=5, sleeper=time.sleep, emit=print):
+    """Run bounded, independently fenced ticks. Failed ticks are never replayed."""
+    from psycopg import OperationalError
+
+    owner = "paper-" + uuid4().hex
+    failures = 0
+    for tick in range(1, ticks + 1):
+        try:
+            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, OperationalError)
+        except OperationalError:
+            problem = ("OperationalError", "Database connection interrupted; next tick will claim a new lease.")
+        except LeaseLost:
+            problem = ("LeaseLost", "Paper session lease unavailable.")
+        except InvalidObservation:
+            problem = ("InvalidObservation", "Unsafe observation discarded without a decision.")
+        except VenueUnavailable:
+            problem = ("VenueUnavailable", "Paper venue temporarily unavailable.")
+        except (ConnectionError, TimeoutError):
+            problem = ("NetworkError", "A paper endpoint connection failed.")
+        except (GuardError, VenueRejected):
+            emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
+                             "fatal": True}))
+            return EXIT_CONFIG
+        except Exception:
+            emit(json.dumps({**_problem(tick, "UnexpectedSoftwareError", "Unexpected paper cycle software error."),
+                             "fatal": True}))
+            return EXIT_SOFTWARE
+        else:
+            if result.error_class:
+                problem = (result.error_class, "Paper venue or market data unavailable.")
+            else:
+                problem = None
+                event = asdict(result)
+                event.pop("error_class")
+                emit(json.dumps({"tick": tick, "event": "tick_result", **event}))
+
+        if problem:
+            failures += 1
+            emit(json.dumps(_problem(tick, *problem, failures=failures)))
+            if failures >= max_consecutive_failures:
+                return EXIT_UNHEALTHY
+        else:
+            failures = 0
+        if tick < ticks:
+            # At most 5 minutes extra delay; don't shorten a long normal interval.
+            delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
+            sleeper(delay)
+    return EXIT_UNHEALTHY if failures else 0
+
+
+def make_poll_runtime(dsn: str) -> PaperRuntime:
+    """Bound database connection establishment and classify invalid DSNs."""
+    from psycopg import ProgrammingError
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    try:
+        settings = conninfo_to_dict(dsn)
+        timeout = int(settings.pop("connect_timeout", "5"))
+        if not 1 <= timeout <= 30:
+            raise ValueError
+        normalized_dsn = make_conninfo(connect_timeout=timeout, **settings)
+    except (ProgrammingError, ValueError):
+        raise GuardError("invalid PostgreSQL polling connection configuration") from None
+    return PaperRuntime(normalized_dsn)
+
+
+def _build_clients(model_path: Path, account: str):
+    try:
+        values = load_json(model_path.read_text(encoding="utf-8"))
+        if not isinstance(values, dict) or type(values.get("provider")) is not str:
+            raise ValueError
+        signature(ModelConfig).bind(**values)
+        model_key = os.environ["QBT_MODEL_KEY"]
+        paper_key = os.environ["QBT_ALPACA_PAPER_KEY"]
+        paper_secret = os.environ["QBT_ALPACA_PAPER_SECRET"]
+    except (OSError, KeyError, TypeError, ValueError):
+        raise GuardError("invalid paper client configuration") from None
+    try:
+        model = ModelConfig(**values)
+        gateway = ModelGateway(model, model_key)
+        venue = AlpacaPaper(paper_key, paper_secret, expected_account_id=account)
+        source = AlpacaMarketData(key_id=os.environ.get("QBT_ALPACA_DATA_KEY"),
+                                  secret=os.environ.get("QBT_ALPACA_DATA_SECRET"))
+    except ValueError:
+        raise GuardError("invalid paper client configuration") from None
+    return venue, source, gateway
+
+
+def _parse_max_weight(text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("max weight must be numeric") from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", required=True, help="existing dedicated paper runtime session")
     parser.add_argument("--model-config", type=Path, required=True, help="nonsecret ModelConfig JSON")
-    parser.add_argument("--max-weight", type=Decimal, required=True)
+    parser.add_argument("--max-weight", type=_parse_max_weight, required=True)
     parser.add_argument("--ticks", type=int, default=1, help="bounded run; one paper poll by default")
     parser.add_argument("--interval-seconds", type=int, default=60, help="delay between polls, 30 to 3600 seconds")
+    parser.add_argument("--max-consecutive-failures", type=int, default=5,
+                        help="stop with exit 3 after this many transient failures (1–20)")
     parser.add_argument("--confirm-paper-only", action="store_true", required=True)
     args = parser.parse_args()
     try:
-        if not args.max_weight.is_finite() or not 0 <= args.max_weight <= 1:
-            raise ValueError
-        if not 1 <= args.ticks <= 20_160 or not 30 <= args.interval_seconds <= 3600:
-            raise ValueError
-        runtime = PaperRuntime(os.environ["QBT_AGENTS_DSN"])
+        from psycopg import OperationalError
+    except ImportError:
+        parser.exit(EXIT_CONFIG, "Paper polling requires the PostgreSQL driver.\n")
+    if (
+        not args.max_weight.is_finite() or not 0 <= args.max_weight <= 1
+        or not 1 <= args.ticks <= 20_160 or not 30 <= args.interval_seconds <= 3600
+        or not 1 <= args.max_consecutive_failures <= 20
+    ):
+        parser.exit(EXIT_CONFIG, "Invalid paper polling options.\n")
+    dsn = os.environ.get("QBT_AGENTS_DSN")
+    if not dsn:
+        parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
+    try:
+        runtime = make_poll_runtime(dsn)
         config = runtime.status(args.session)["config"]
         account = config.get("paper_account_id")
         if not account:
             raise GuardError
-        model = ModelConfig(**load_json(args.model_config.read_text(encoding="utf-8")))
-        gateway = ModelGateway(model, os.environ["QBT_MODEL_KEY"])
-        venue = AlpacaPaper(os.environ["QBT_ALPACA_PAPER_KEY"], os.environ["QBT_ALPACA_PAPER_SECRET"],
-                            expected_account_id=account)
-        source = AlpacaMarketData(key_id=os.environ.get("QBT_ALPACA_DATA_KEY"),
-                                  secret=os.environ.get("QBT_ALPACA_DATA_SECRET"))
-        owner = "paper-" + uuid4().hex
-        for i in range(args.ticks):
-            lease = runtime.claim(args.session, owner, ttl_seconds=180)
-            try:
-                result = poll_once(runtime, lease, venue, source, gateway, max_weight=args.max_weight)
-                print(json.dumps(asdict(result)), flush=True)
-            finally:
-                try:
-                    runtime.release(lease)
-                except LeaseLost:
-                    pass
-            if i + 1 < args.ticks:
-                time.sleep(args.interval_seconds)
-    except (OSError, KeyError, TypeError, ValueError, GuardError, VenueError):
-        parser.exit(2, "Paper cycle not completed. Check private configuration, credentials or runtime state.\n")
+        venue, source, gateway = _build_clients(args.model_config, account)
+    except OperationalError:
+        parser.exit(EXIT_UNHEALTHY, "Unable to read the paper session from PostgreSQL.\n")
+    except GuardError:
+        parser.exit(
+            EXIT_CONFIG, "Paper cycle not completed. Check private configuration, credentials or runtime state.\n",
+        )
+    except Exception:
+        parser.exit(EXIT_SOFTWARE, "Unexpected paper setup software error.\n")
+    exit_code = run_polls(
+        runtime, args.session, venue, source, gateway, max_weight=args.max_weight, ticks=args.ticks,
+        interval_seconds=args.interval_seconds, max_consecutive_failures=args.max_consecutive_failures,
+        emit=lambda line: print(line, flush=True),
+    )
+    if exit_code:
+        parser.exit(exit_code)
 
 
 if __name__ == "__main__":
