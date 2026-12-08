@@ -219,24 +219,29 @@ fn v2_cancels_the_carried_sell_before_the_fresh_buy_uses_full_capacity() {
     let mut series = fixture();
     series.bars[0].volume = 20.0;
     series.bars[2].volume = 8.0;
-    let (ledger, _) = simulate_version(
-        2,
-        &series,
-        vec![BUY, SELL, Signal::Buy { amount: 40.0 }],
-        CARRY,
-        BuyBudget::default(),
-        0.0,
-        None,
-    );
-    assert_rows(
-        &ledger,
-        &[
-            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
-            (1, 2, "sell", "partial", 10.0, 1.0, 9910.0),
-            (1, 3, "sell", "cancelled", 10.0, 0.0, 9910.0),
-            (2, 3, "buy", "filled", 10.0, 4.0, 9870.0),
-        ],
-    );
+    for (fresh, allocation) in [
+        (Signal::Buy { amount: 40.0 }, None),
+        (Signal::BuyReserve, Some(140.0)),
+    ] {
+        let (ledger, _) = simulate_version(
+            2,
+            &series,
+            vec![BUY, SELL, fresh],
+            CARRY,
+            BuyBudget::default(),
+            0.0,
+            allocation,
+        );
+        assert_rows(
+            &ledger,
+            &[
+                (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+                (1, 2, "sell", "partial", 10.0, 1.0, 9910.0),
+                (1, 3, "sell", "cancelled", 10.0, 0.0, 9910.0),
+                (2, 3, "buy", "filled", 10.0, 4.0, 9870.0),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -247,22 +252,27 @@ fn partial_sell_carries_quantity_across_a_price_change() {
     let bar = &mut series.bars[3];
     bar.open = 15.0;
     bar.high = 15.0;
-    let (ledger, _) = simulate(
-        &series,
-        vec![BUY, SELL],
-        CARRY,
-        BuyBudget::default(),
-        0.01,
-        None,
-    );
-    assert_rows(
-        &ledger,
-        &[
-            (0, 1, "buy", "filled", 10.0, 10.0, 9899.0),
-            (1, 2, "sell", "partial", 10.0, 1.0, 9908.9),
-            (1, 3, "sell", "filled", 15.0, 9.0, 10042.55),
-        ],
-    );
+    for version in [1, 2] {
+        for signals in [vec![BUY, SELL], vec![BUY, SELL, SELL]] {
+            let (ledger, _) = simulate_version(
+                version,
+                &series,
+                signals,
+                CARRY,
+                BuyBudget::default(),
+                0.01,
+                None,
+            );
+            assert_rows(
+                &ledger,
+                &[
+                    (0, 1, "buy", "filled", 10.0, 10.0, 9899.0),
+                    (1, 2, "sell", "partial", 10.0, 1.0, 9908.9),
+                    (1, 3, "sell", "filled", 15.0, 9.0, 10042.55),
+                ],
+            );
+        }
+    }
 }
 
 #[test]
