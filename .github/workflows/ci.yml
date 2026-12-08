@@ -177,6 +177,7 @@ jobs:
           QBT_AGENTS_LOCAL_TEST_DSN: postgresql://postgres:qbt@127.0.0.1:5432/qbt
         run: |
           python -m unittest discover -s apps/agents/tests -p 'test_runtime.py' -v
+          python -m unittest discover -s apps/agents/tests -p 'test_paper_protocol_conformance.py' -v
           python -m unittest discover -s apps/agents/tests -p 'test_paper_stack.py' -v
           python -m unittest discover -s apps/agents/tests -p 'test_paper_recovery.py' -v
           QBT_AGENTS_STATE_DIR="$(mktemp -d)" python -m apps.agents.deploy.supervisor drill

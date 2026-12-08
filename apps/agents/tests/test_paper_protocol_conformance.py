@@ -1,0 +1,212 @@
+"""Replay a bounded corpus of PaperOrder model traces against PostgreSQL."""
+
+import json
+import os
+import unittest
+from contextlib import contextmanager
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
+from apps.agents.venue_contract import VenueOrder
+
+D = Decimal
+DSN = os.getenv("QBT_AGENTS_TEST_DSN")
+CORPUS = Path(__file__).with_name("fixtures") / "paper_protocol_traces_v1.json"
+FIELDS = ("phase", "reserved", "paused", "submits", "fill_delta", "journal")
+AUDITED = {"queued", "dispatch_marked", "dispatch_unmarked", "paused", "resumed", "venue_update"}
+
+
+class SimulatedCrash(Exception):
+    """Abort one invocation and let its current transaction roll back."""
+
+
+class InMemoryVenue:
+    """One local order and optionally hidden lookup results; never uses a network."""
+
+    def __init__(self):
+        self.submissions = []
+        self.report = None
+        self.crash_on_accept = False
+        self.lookup_missing = False
+
+    def submit(self, order):
+        self.submissions.append(order.client_order_id)
+        self.report = VenueOrder(order.client_order_id, order.symbol, "open", D(0))
+        if self.crash_on_accept:
+            raise SimulatedCrash("venue accepted without a durable acknowledgement")
+        return self.report
+
+    def lookup(self, client_order_id, symbol):
+        if self.lookup_missing:
+            return None
+        assert self.report is not None
+        assert (client_order_id, symbol) == (self.report.client_order_id, self.report.symbol)
+        return self.report
+
+
+class Replay:
+    def __init__(self, runtime, case):
+        self.runtime = runtime
+        self.case = case
+        self.sid = uuid4().hex
+        self.venue = InMemoryVenue()
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D(100), D(100)))
+        self.last_position = D(0)
+        self.journal_cursor = 0
+        self.lease = self.stale = self.client_id = None
+        self.history = []
+
+    def observe(self, action, expected):
+        status = self.runtime.status(self.sid)
+        with self.runtime._transaction() as db:
+            buy, sell = self.runtime._reservations(db, self.sid)
+        orders = status["orders"]
+        assert len(orders) <= 1, f"{self.case}: multiple orders: {orders!r}"
+        order = orders[0] if orders else None
+        phase = {"filled": "terminal"}.get(order["state"], order["state"]) if order else "empty"
+        position = status["position"]
+        delta = position - self.last_position
+        self.last_position = position
+        journal = self.runtime.journal(self.sid)
+        events = [entry["kind"] for entry in journal[self.journal_cursor:] if entry["kind"] in AUDITED]
+        self.journal_cursor = len(journal)
+        assert sell == 0 and buy >= 0, f"{self.case}: unexpected reservation {buy=}, {sell=}"
+        assert (order["filled"] if order else 0) == position, f"{self.case}: order/ledger fill mismatch"
+        assert not self.venue.submissions or set(self.venue.submissions) == {self.client_id}
+        actual = dict(zip(FIELDS, (phase, bool(buy), status["paused"], len(self.venue.submissions), delta, events),
+                          strict=True))
+        wanted = dict(zip(FIELDS, expected, strict=True))
+        self.history.append(f"{action}: {actual!r}")
+        if actual != wanted:
+            trace = "\n".join(f"  {n:02d}. {line}" for n, line in enumerate(self.history, start=1))
+            raise AssertionError(f"{self.case} / {action}\nexpected {wanted!r}\nactual   {actual!r}\ntrace:\n{trace}")
+
+    @contextmanager
+    def after_marker(self, callback):
+        original = self.runtime._transaction
+        intercept = False
+
+        @contextmanager
+        def interleave():
+            nonlocal intercept
+            with original() as db:
+                yield db
+            if not intercept:
+                # The first dispatch transaction committed before this hook.
+                # Set the flag before the callback can start a transaction.
+                intercept = True
+                callback()
+
+        with patch.object(self.runtime, "_transaction", interleave):
+            yield
+
+    def run(self, steps):
+        for index, step in enumerate(steps, start=1):
+            action = step["action"]
+            try:
+                self.apply(action, step)
+                self.observe(action, step["expect"])
+            except (AssertionError, GuardError) as error:
+                raise AssertionError(f"{self.case} step {index} ({action}): {error}") from error
+
+    def apply(self, action, step):
+        rt = self.runtime
+        if action == "claim":
+            self.lease = rt.claim(self.sid, "worker-a", ttl_seconds=300)
+        elif action == "queue":
+            # Use server time for a fresh observation, without waiting on clock expiry.
+            observation = Observation("one", rt.status(self.sid)["db_now"], {"close": "20"})
+            self.client_id = rt.queue(self.lease, observation, "buy", D(2), D(20))
+        elif action == "mark_pause_cancel_unsent":
+            def pause_after_marker():
+                rt.set_paused(self.sid, True)
+                self.observe("Mark → Pause", step["marked"])
+
+            with self.after_marker(pause_after_marker):
+                assert rt.dispatch_one(self.lease, self.venue) is None
+        elif action == "crash_after_mark":
+            def crash():
+                raise SimulatedCrash("crash after durable marker, before venue boundary")
+
+            with self.after_marker(crash), self.expect_exception(SimulatedCrash):
+                rt.dispatch_one(self.lease, self.venue)
+        elif action == "crash_after_accept":
+            self.venue.crash_on_accept = True
+            try:
+                with self.expect_exception(SimulatedCrash):
+                    rt.dispatch_one(self.lease, self.venue)
+            finally:
+                self.venue.crash_on_accept = False
+        elif action == "takeover":
+            self.stale = self.lease
+            # Fault injection: expire ownership only, never touch order or ledger state.
+            with rt._transaction() as db:
+                db.execute("UPDATE agents_session SET lease_until=clock_timestamp() WHERE session_id=%s", (self.sid,))
+            self.lease = rt.claim(self.sid, "worker-b", ttl_seconds=300)
+            assert self.lease.epoch == self.stale.epoch + 1
+        elif action == "stale_dispatch":
+            with self.expect_exception(LeaseLost):
+                rt.dispatch_one(self.stale, self.venue)
+        elif action == "dispatch_blocked":
+            assert rt.dispatch_one(self.lease, self.venue) is None
+        elif action == "lookup_missing":
+            self.venue.lookup_missing = True
+            try:
+                assert rt.reconcile(self.lease, self.venue) == 0
+            finally:
+                self.venue.lookup_missing = False
+        elif action == "report":
+            q = D(step["quantity"])
+            self.venue.report = replace(self.venue.report, status=step["status"], filled_quantity=q,
+                                        average_fill_price=D(20) if q else None)
+            rt.reconcile(self.lease, self.venue)
+        elif action == "resume_refused":
+            with self.expect_exception(GuardError):
+                rt.set_paused(self.sid, False)
+        elif action == "resume":
+            rt.set_paused(self.sid, False)
+        else:
+            raise AssertionError(f"unknown trace action {action!r}")
+
+    @staticmethod
+    @contextmanager
+    def expect_exception(expected):
+        try:
+            yield
+        except expected:
+            return
+        raise AssertionError(f"missing expected {expected.__name__}")
+
+
+@unittest.skipUnless(DSN, "set QBT_AGENTS_TEST_DSN to an isolated disposable PostgreSQL database")
+class PaperProtocolConformanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.runtime = PaperRuntime(DSN)
+        cls.runtime.initialize()
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        if corpus["version"] != 1 or corpus["model"] != "PaperOrder":
+            raise ValueError("unsupported paper protocol trace corpus")
+        cls.traces = {trace["name"]: trace["steps"] for trace in corpus["traces"]}
+
+    def test_curated_model_traces(self):
+        for name, steps in self.traces.items():
+            with self.subTest(trace=name):
+                Replay(self.runtime, name).run(steps)
+
+    def test_unsafe_retry_expectation_is_rejected_with_trace(self):
+        steps = self.traces["accepted-before-lost-ack-duplicate-and-older-reports"][:6]
+        # The weakened TLC control expects a second Submit after MissingLookup.
+        # Demand this unsafe observable count from the real implementation.
+        wrong = steps[-1]["expect"].copy()
+        wrong[FIELDS.index("submits")] = 2
+        steps[-1] = {**steps[-1], "expect": wrong}
+        with self.assertRaises(AssertionError) as error:
+            Replay(self.runtime, "unsafe-retry-control").run(steps)
+        diagnostic = str(error.exception)
+        for part in ("step 6 (dispatch_blocked)", "'submits': 2", "'submits': 1", "trace:", "lookup_missing"):
+            self.assertIn(part, diagnostic)
