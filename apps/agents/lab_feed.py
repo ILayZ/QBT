@@ -177,11 +177,22 @@ def tick(
         return {**base, "outcome": "complete"}
     opening, closing, deadline = forward._bounds(plan, slot)
     base["bar_open"] = forward._stamp(opening)
+
+    def advanced_outcome() -> str | None:
+        # Feed I/O is outside SQLite; another tick may have acted meanwhile.
+        _, _, current_slot, current_prior = _next(path)
+        return "already_captured" if current_slot > slot else current_prior
+
+    def feed_outcome(outcome: str, **diagnostics) -> dict:
+        if current := advanced_outcome():
+            return {**base, "outcome": current}
+        return {**base, "outcome": outcome, **diagnostics}
+
     now = forward._clock_utc(clock)
     if prior:
         return {**base, "outcome": prior}
     if now >= deadline:
-        return {**base, "outcome": "slot_expired"}
+        return feed_outcome("slot_expired")
     if now < closing:
         return {**base, "outcome": "waiting_for_close"}
     if not fixture and not api_key:
@@ -196,10 +207,9 @@ def tick(
         now = forward._clock_utc(clock)
         remaining = (deadline - now).total_seconds()
         if remaining <= 0:
-            return {**base, "outcome": "slot_expired", "feed_attempts": attempt - 1, "feed_reason": reason}
+            return feed_outcome("slot_expired", feed_attempts=attempt - 1, feed_reason=reason)
         if now < closing:
-            return {**base, "outcome": "feed_unavailable", "feed_attempts": attempt - 1,
-                    "feed_reason": "clock_regressed"}
+            return feed_outcome("feed_unavailable", feed_attempts=attempt - 1, feed_reason="clock_regressed")
         try:
             reply = get(int(opening.timestamp()), min(FEED_TIMEOUT, remaining))
             packet = _observation(reply, opening, closing, feed_id)
@@ -210,23 +220,19 @@ def tick(
         else:
             now = forward._clock_utc(clock)
             if now >= deadline:
-                return {**base, "outcome": "slot_expired", "feed_attempts": attempt}
+                return feed_outcome("slot_expired", feed_attempts=attempt)
             if now < closing:
-                return {**base, "outcome": "feed_unavailable", "feed_attempts": attempt,
-                        "feed_reason": "clock_regressed"}
+                return feed_outcome("feed_unavailable", feed_attempts=attempt, feed_reason="clock_regressed")
             try:
                 receipt = collector.collect(path, packet, prompt, "offline-fixture" if fixture else api_key,
                                             clock=clock, transport=model_transport)
             except forward.SlotExpired:
-                return {**base, "outcome": "slot_expired", "feed_attempts": attempt}
+                return feed_outcome("slot_expired", feed_attempts=attempt)
             except InvalidInput:
                 # The collector atomically claims the model attempt. Never
                 # invoke a second attempt after a scheduler race.
-                _, _, current_slot, current_prior = _next(path)
-                if current_slot > slot:
-                    return {**base, "outcome": "already_captured"}
-                if current_prior:
-                    return {**base, "outcome": current_prior}
+                if current := advanced_outcome():
+                    return {**base, "outcome": current}
                 raise
             if receipt["state"] == "failed":
                 reason = receipt["failure"]
@@ -236,9 +242,9 @@ def tick(
                     "record_sha256": receipt["record_sha256"]}
         remaining = (deadline - forward._clock_utc(clock)).total_seconds()
         if remaining <= 0:
-            return {**base, "outcome": "slot_expired", "feed_attempts": attempt, "feed_reason": reason}
+            return feed_outcome("slot_expired", feed_attempts=attempt, feed_reason=reason)
         if not retryable or attempt == TRY_LIMIT or remaining <= RETRY_DELAY:
-            return {**base, "outcome": "feed_unavailable", "feed_attempts": attempt, "feed_reason": reason}
+            return feed_outcome("feed_unavailable", feed_attempts=attempt, feed_reason=reason)
         sleep(RETRY_DELAY)
     raise AssertionError("bounded feed loop did not produce an outcome")
 

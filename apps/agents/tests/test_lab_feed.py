@@ -230,6 +230,21 @@ class FeedRunnerTests(unittest.TestCase):
         self.at_close(1)
         self.assertEqual(self.tick(model_transport=self.fake_model)["slot"], 1)
 
+    def test_late_feed_read_does_not_report_expiry_for_concurrently_captured_slot(self):
+        self.initialize()
+        self.at_close(0)
+
+        def slow_read(epoch, timeout):
+            first = self.tick(model_transport=self.fake_model)
+            self.assertEqual(first["outcome"], "captured")
+            self.at_close(1)
+            return feed._fixture_get(epoch, timeout)
+
+        result = self.tick(feed_transport=slow_read, model_transport=self.fake_model)
+        self.assertEqual((result["slot"], result["outcome"]), (0, "already_captured"))
+        self.assertEqual(len(self.model_calls), 1)
+        self.assertFalse(forward.status(self.path, clock=lambda: self.now)["expired"])
+
     def test_feed_crossing_deadline_cannot_reserve(self):
         self.initialize()
         self.at_close(0)
