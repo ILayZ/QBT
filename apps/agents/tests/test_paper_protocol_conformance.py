@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -22,18 +23,32 @@ MODEL_DIR = Path(__file__).resolve().parents[3] / "verification" / "paper-order"
 MODEL_FILES = ("PaperOrder.tla", "PaperOrder.cfg")
 
 
-def load_corpus():
-    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+def load_corpus(path=CORPUS, model_dir=MODEL_DIR):
+    corpus = json.loads(path.read_text(encoding="utf-8"))
     if corpus["version"] != 1 or corpus["model"] != "PaperOrder":
         raise ValueError("unsupported paper protocol trace corpus")
     expected = corpus["model_sha256"]
     if set(expected) != set(MODEL_FILES):
         raise ValueError("trace corpus must pin both model and configuration")
     for name in MODEL_FILES:
-        actual = sha256((MODEL_DIR / name).read_bytes()).hexdigest()
+        # Git may expand LF to CRLF on checkout; preserve all other bytes.
+        actual = sha256((model_dir / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         if actual != expected[name]:
             raise ValueError(f"{name} no longer matches the curated cases; review them before refreshing the hash")
-    return {trace["name"]: trace["steps"] for trace in corpus["traces"]}
+    traces = corpus["traces"]
+    if not isinstance(traces, list) or not traces:
+        raise ValueError("trace corpus must contain at least one case")
+    cases = {}
+    for trace in traces:
+        name, steps = trace["name"], trace["steps"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("trace case must have a nonempty name")
+        if name in cases:
+            raise ValueError(f"duplicate trace case {name!r}")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"trace case {name!r} must contain at least one step")
+        cases[name] = steps
+    return cases
 
 
 class SimulatedCrash(Exception):
@@ -222,6 +237,34 @@ class Replay:
 class PaperProtocolCorpusTests(unittest.TestCase):
     def test_curated_cases_are_pinned_to_the_model_and_configuration(self):
         self.assertTrue(load_corpus())
+
+    def test_hash_accepts_crlf_checkout_but_rejects_changed_model_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in MODEL_FILES:
+                raw = (MODEL_DIR / name).read_bytes().replace(b"\r\n", b"\n")
+                (directory / name).write_bytes(raw.replace(b"\n", b"\r\n"))
+            self.assertEqual(load_corpus(model_dir=directory), load_corpus())
+            model = directory / MODEL_FILES[0]
+            model.write_bytes(model.read_bytes() + b" ")
+            with self.assertRaisesRegex(ValueError, "no longer matches"):
+                load_corpus(model_dir=directory)
+
+    def test_trace_names_are_unique_and_cases_are_nonempty(self):
+        original = json.loads(CORPUS.read_text(encoding="utf-8"))
+        first = original["traces"][0]
+        bad = [
+            ([], "at least one case"),
+            ([{**first, "steps": []}], "at least one step"),
+            ([first, first], "duplicate trace case"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.json"
+            for traces, diagnostic in bad:
+                with self.subTest(diagnostic=diagnostic):
+                    path.write_text(json.dumps({**original, "traces": traces}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        load_corpus(path=path)
 
 
 @unittest.skipUnless(DSN, "set QBT_AGENTS_TEST_DSN to an isolated disposable PostgreSQL database")
