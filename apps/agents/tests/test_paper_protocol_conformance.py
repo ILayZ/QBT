@@ -1,4 +1,4 @@
-"""Replay a bounded corpus of PaperOrder model traces against PostgreSQL."""
+"""Replay curated PaperOrder conformance cases against PostgreSQL."""
 
 import json
 import os
@@ -6,18 +6,34 @@ import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
-from apps.agents.venue_contract import VenueOrder
+from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
 CORPUS = Path(__file__).with_name("fixtures") / "paper_protocol_traces_v1.json"
 FIELDS = ("phase", "reserved", "paused", "submits", "fill_delta", "journal")
-AUDITED = {"queued", "dispatch_marked", "dispatch_unmarked", "paused", "resumed", "venue_update"}
+MODEL_DIR = Path(__file__).resolve().parents[3] / "verification" / "paper-order"
+MODEL_FILES = ("PaperOrder.tla", "PaperOrder.cfg")
+
+
+def load_corpus():
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    if corpus["version"] != 1 or corpus["model"] != "PaperOrder":
+        raise ValueError("unsupported paper protocol trace corpus")
+    expected = corpus["model_sha256"]
+    if set(expected) != set(MODEL_FILES):
+        raise ValueError("trace corpus must pin both model and configuration")
+    for name in MODEL_FILES:
+        actual = sha256((MODEL_DIR / name).read_bytes()).hexdigest()
+        if actual != expected[name]:
+            raise ValueError(f"{name} no longer matches the curated cases; review them before refreshing the hash")
+    return {trace["name"]: trace["steps"] for trace in corpus["traces"]}
 
 
 class SimulatedCrash(Exception):
@@ -31,19 +47,26 @@ class InMemoryVenue:
         self.submissions = []
         self.report = None
         self.crash_on_accept = False
+        self.timeout_before_accept = False
+        self.pending = None
+        self.missed = False
         self.lookup_missing = False
 
     def submit(self, order):
         self.submissions.append(order.client_order_id)
-        self.report = VenueOrder(order.client_order_id, order.symbol, "open", D(0))
+        report = VenueOrder(order.client_order_id, order.symbol, "open", D(0))
+        if self.timeout_before_accept:
+            self.pending = report
+            raise VenueUnavailable("timeout before remote acceptance became visible")
+        self.report = report
         if self.crash_on_accept:
             raise SimulatedCrash("venue accepted without a durable acknowledgement")
         return self.report
 
     def lookup(self, client_order_id, symbol):
-        if self.lookup_missing:
+        if self.lookup_missing or self.report is None:
+            self.missed = True
             return None
-        assert self.report is not None
         assert (client_order_id, symbol) == (self.report.client_order_id, self.report.symbol)
         return self.report
 
@@ -56,7 +79,7 @@ class Replay:
         self.venue = InMemoryVenue()
         self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D(100), D(100)))
         self.last_position = D(0)
-        self.journal_cursor = 0
+        self.journal_cursor = len(self.runtime.journal(self.sid))
         self.lease = self.stale = self.client_id = None
         self.history = []
 
@@ -72,7 +95,7 @@ class Replay:
         delta = position - self.last_position
         self.last_position = position
         journal = self.runtime.journal(self.sid)
-        events = [entry["kind"] for entry in journal[self.journal_cursor:] if entry["kind"] in AUDITED]
+        events = [entry["kind"] for entry in journal[self.journal_cursor:]]
         self.journal_cursor = len(journal)
         assert sell == 0 and buy >= 0, f"{self.case}: unexpected reservation {buy=}, {sell=}"
         assert (order["filled"] if order else 0) == position, f"{self.case}: order/ledger fill mismatch"
@@ -106,11 +129,12 @@ class Replay:
 
     def run(self, steps):
         for index, step in enumerate(steps, start=1):
-            action = step["action"]
+            action = "<invalid>"
             try:
+                action = step["action"]
                 self.apply(action, step)
                 self.observe(action, step["expect"])
-            except (AssertionError, GuardError) as error:
+            except (AssertionError, GuardError, KeyError, TypeError, ValueError) as error:
                 raise AssertionError(f"{self.case} step {index} ({action}): {error}") from error
 
     def apply(self, action, step):
@@ -141,6 +165,17 @@ class Replay:
                     rt.dispatch_one(self.lease, self.venue)
             finally:
                 self.venue.crash_on_accept = False
+        elif action == "timeout_before_accept":
+            self.venue.timeout_before_accept = True
+            try:
+                assert rt.dispatch_one(self.lease, self.venue) == self.client_id
+            finally:
+                self.venue.timeout_before_accept = False
+            assert rt.status(self.sid)["pause_reason"] == "dispatch_uncertain"
+        elif action == "accept_late":
+            if self.venue.pending is None or not self.venue.missed or self.venue.report is not None:
+                raise AssertionError("late acceptance needs a timed-out submission and a missing lookup")
+            self.venue.report, self.venue.pending = self.venue.pending, None
         elif action == "takeover":
             self.stale = self.lease
             # Fault injection: expire ownership only, never touch order or ledger state.
@@ -160,6 +195,8 @@ class Replay:
             finally:
                 self.venue.lookup_missing = False
         elif action == "report":
+            if self.venue.report is None:
+                raise AssertionError("report requires prior venue acceptance")
             q = D(step["quantity"])
             self.venue.report = replace(self.venue.report, status=step["status"], filled_quantity=q,
                                         average_fill_price=D(20) if q else None)
@@ -182,21 +219,27 @@ class Replay:
         raise AssertionError(f"missing expected {expected.__name__}")
 
 
+class PaperProtocolCorpusTests(unittest.TestCase):
+    def test_curated_cases_are_pinned_to_the_model_and_configuration(self):
+        self.assertTrue(load_corpus())
+
+
 @unittest.skipUnless(DSN, "set QBT_AGENTS_TEST_DSN to an isolated disposable PostgreSQL database")
 class PaperProtocolConformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.runtime = PaperRuntime(DSN)
         cls.runtime.initialize()
-        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
-        if corpus["version"] != 1 or corpus["model"] != "PaperOrder":
-            raise ValueError("unsupported paper protocol trace corpus")
-        cls.traces = {trace["name"]: trace["steps"] for trace in corpus["traces"]}
+        cls.traces = load_corpus()
 
     def test_curated_model_traces(self):
         for name, steps in self.traces.items():
             with self.subTest(trace=name):
                 Replay(self.runtime, name).run(steps)
+
+    def test_report_before_acceptance_has_a_trace_diagnostic(self):
+        with self.assertRaisesRegex(AssertionError, r"bad-report step 1 \(report\): report requires prior"):
+            Replay(self.runtime, "bad-report").run([{"action": "report", "quantity": 0}])
 
     def test_unsafe_retry_expectation_is_rejected_with_trace(self):
         steps = self.traces["accepted-before-lost-ack-duplicate-and-older-reports"][:6]
