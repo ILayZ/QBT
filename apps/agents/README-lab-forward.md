@@ -87,7 +87,8 @@ simulation's trading fees and slippage.
 
 `lab_collector` turns a **trusted closed-bar packet** into a model proposal.
 It doesn't fetch the feed or place orders. A feed adapter or scheduler supplies
-the packet and invokes one bounded tick per closed bar. The collector uses
+the packet and invokes one bounded tick per closed bar. See the [hourly BTC/USD
+runner and offline rehearsal](README-lab-feed.md). The collector uses
 direct TLS to the existing OpenAI or Anthropic gateways, pins a single dated
 model for each journal, and requires exactly `{"action":"buy"}` or
 `{"action":"defer"}`. The user message carries only the current closed bar;
