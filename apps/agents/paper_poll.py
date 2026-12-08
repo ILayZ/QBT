@@ -113,6 +113,28 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
     """Run bounded, independently fenced ticks. Failed ticks are never replayed."""
     from psycopg import OperationalError
 
+    # Restart-then-pause brake (#218-B1): this run's abnormal exit counts
+    # as one durable failure in Postgres, and a previous run that never
+    # exited cleanly is counted when this run starts. Recording is
+    # best-effort so a database outage cannot mask the exit code.
+    def _record_failure(reason):
+        try:
+            return runtime.record_worker_failure(session_id, reason=reason)
+        except Exception:
+            return {"consecutive_failures": 0, "paused": False}
+
+    def _finish(code):
+        try:
+            runtime.note_worker_exit(session_id)
+        except Exception:
+            pass
+        return code
+
+    try:
+        runtime.note_worker_start(session_id)
+    except Exception:
+        pass
+
     owner = "paper-" + uuid4().hex
     failures = 0
     for tick in range(1, ticks + 1):
@@ -131,11 +153,13 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
         except (GuardError, VenueRejected):
             emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
                              "fatal": True}))
-            return EXIT_CONFIG
+            _record_failure("paper_cycle_fatal")
+            return _finish(EXIT_CONFIG)
         except Exception:
             emit(json.dumps({**_problem(tick, "UnexpectedSoftwareError", "Unexpected paper cycle software error."),
                              "fatal": True}))
-            return EXIT_SOFTWARE
+            _record_failure("unexpected_software_error")
+            return _finish(EXIT_SOFTWARE)
         else:
             if result.error_class:
                 problem = (result.error_class, "Paper venue or market data unavailable.")
@@ -149,14 +173,30 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
             failures += 1
             emit(json.dumps(_problem(tick, *problem, failures=failures)))
             if failures >= max_consecutive_failures:
-                return EXIT_UNHEALTHY
+                outcome = _record_failure("consecutive_tick_failures")
+                if outcome["paused"]:
+                    emit(json.dumps({"tick": tick, "event": "session_paused",
+                                     "reason": "repeated_failures",
+                                     "consecutive_failures": outcome["consecutive_failures"]}))
+                return _finish(EXIT_UNHEALTHY)
         else:
             failures = 0
+            try:
+                runtime.record_worker_success(session_id)
+            except Exception:
+                pass
         if tick < ticks:
             # At most 5 minutes extra delay; don't shorten a long normal interval.
             delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
             sleeper(delay)
-    return EXIT_UNHEALTHY if failures else 0
+    if failures:
+        _record_failure("consecutive_tick_failures")
+        return _finish(EXIT_UNHEALTHY)
+    try:
+        runtime.record_worker_success(session_id)
+    except Exception:
+        pass
+    return _finish(0)
 
 
 def make_poll_runtime(dsn: str) -> PaperRuntime:
