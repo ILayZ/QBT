@@ -7,8 +7,6 @@ on:
       - '.github/workflows/paper-order-verification.yml'
       - 'verification/paper-order/**'
       - 'docs/paper-order-verification.md'
-      - 'apps/agents/runtime.py'
-      - 'apps/agents/runtime.sql'
   workflow_dispatch:
 
 permissions:
