@@ -37,11 +37,8 @@ services:
     pids_limit: 48
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    # restart: unless-stopped is safe only because the brake is durable:
-    # each abnormal worker exit is counted in Postgres
-    # (agents_session.consecutive_failures) and the session is paused with
-    # reason "repeated_failures" after 5 consecutive abnormal exits, so a
-    # restart loop cannot keep trading. See runtime.md.
+    # Restarting the process does not clear the session pause or the
+    # durable failure count. See apps/agents/runtime.md.
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-m", "apps.agents.deploy.supervisor", "health"]

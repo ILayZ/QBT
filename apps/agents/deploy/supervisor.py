@@ -68,18 +68,14 @@ def healthy(path: Path, now: float | None = None) -> bool:
 
 def supervise(runtime: PaperRuntime, directory: Path, session: str):
     directory.mkdir(parents=True, exist_ok=True)
+    prepare(runtime, session)
+    with runtime.worker_run(session) as worker:
+        _supervise_worker(runtime, directory, session, worker)
+
+
+def _supervise_worker(runtime, directory, session, worker):
     marker = directory / "heartbeat.json"
     marker.unlink(missing_ok=True)
-    prepare(runtime, session)
-    # Restart-then-pause brake (#218-B1): a previous run that never exited
-    # cleanly counts as one durable failure here, and this run's abnormal
-    # exit counts in the except path below. The counter lives in Postgres,
-    # so restarting the process cannot reset it. Best-effort only: a
-    # database outage must not mask the supervisor's own startup failure.
-    try:
-        runtime.note_worker_start(session)
-    except Exception:
-        pass
     venue = FakeVenue(directory / "supervisor-venue.sqlite")
     owner = f"supervisor-{uuid4().hex}"
     stopped = Event()
@@ -92,6 +88,7 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
     lease = None
     try:
         while not stopped.is_set():
+            worker.check()
             try:
                 if lease is None:
                     lease = runtime.claim(session, owner, LEASE_TTL)
@@ -108,26 +105,11 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
                             raise
                 runtime.dispatch_one(lease, venue)
                 paused = runtime.status(session)["paused"]
+                worker.healthy()
                 beat(marker, paused)
-                if not paused:
-                    # A healthy iteration resets the consecutive-failure
-                    # counter; only abnormal exits accumulate towards pause.
-                    try:
-                        runtime.record_worker_success(session)
-                    except Exception:
-                        pass
             except LeaseLost:
                 lease = None
                 marker.unlink(missing_ok=True)
-            except Exception:
-                # Record the abnormal exit durably, then die so the process
-                # supervisor restarts us; the pause decision is made in
-                # Postgres, not in this process's memory.
-                try:
-                    runtime.record_worker_failure(session, reason="supervisor_error")
-                except Exception:
-                    pass
-                raise
             stopped.wait(POLL_SECONDS)
     finally:
         marker.unlink(missing_ok=True)
@@ -136,10 +118,6 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
                 runtime.release(lease)
             except LeaseLost:
                 pass
-        try:
-            runtime.note_worker_exit(session)
-        except Exception:
-            pass
 
 
 class CrashAfterAcceptVenue(FakeVenue):

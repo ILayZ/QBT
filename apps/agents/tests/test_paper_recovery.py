@@ -244,6 +244,32 @@ class PaperPollLoopTests(TestCase):
         self.assertEqual(self.policy.calls, 0)
         self.assertFalse(self.runtime.status(self.sid)["orders"])
 
+    def test_poll_abnormal_exit_counts_once_and_health_resets_counter(self):
+        self.venue.clock_fault = True
+        self.assertEqual(self.run_ticks(failure_limit=2), EXIT_UNHEALTHY)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["consecutive_failures"], 1)
+        self.assertFalse(status["worker_active"])
+        self.venue.clock_fault = False
+
+        def stop(_):
+            raise SystemExit(0)
+
+        with self.assertRaises(SystemExit) as exc:
+            self.run_ticks(sleeper=stop)
+        self.assertEqual(exc.exception.code, 0)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["consecutive_failures"], 0)
+        self.assertFalse(status["worker_active"])
+
+    def test_poll_without_worker_ownership_never_calls_venue(self):
+        with self.runtime.worker_run(self.sid):
+            self.assertEqual(self.run_ticks(), EXIT_UNHEALTHY)
+            self.assertEqual(self.events[0]["error_class"], "WorkerUnavailable")
+            self.assertTrue(self.runtime.status(self.sid)["worker_active"])
+        self.assertEqual(self.venue.calls, [])
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 0)
+
     def test_distinguishes_guard_rejection_from_software_bug(self):
         for error, code, name in (
             (GuardError, EXIT_CONFIG, "PaperCycleError"),

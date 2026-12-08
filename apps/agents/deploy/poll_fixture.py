@@ -116,15 +116,6 @@ def main():
         result = run_polls(runtime, SESSION, *fixtures(), max_weight=Decimal("0.5"), ticks=20_160,
                            interval_seconds=POLL_SECONDS, sleeper=wait, emit=publish)
         raise SystemExit(result)
-    except SystemExit:
-        # A SIGTERM stop raised by wait() is a clean exit, not a crash:
-        # clear the running marker so the next start does not count this
-        # restart as an unclean one (#218-B1).
-        try:
-            runtime.note_worker_exit(SESSION)
-        except Exception:
-            pass
-        raise
     except OperationalError:
         parser.exit(EXIT_UNHEALTHY, "Unable to initialize the paper staging session in PostgreSQL.\n")
     except GuardError:

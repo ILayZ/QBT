@@ -57,19 +57,22 @@ finally:
   (already in-flight requests may resolve). To remove an existing order,
   separately call `cancel_order`; it will never submit a new order or
   liquidate positions. Cancellation uncertainty also requires reconciliation.
-- Restart-then-pause brake (#218-B1): each abnormal worker exit is counted
-  durably in `agents_session.consecutive_failures` and journaled as
-  `worker_failure`. After 5 consecutive abnormal exits the session is
-  paused with reason `repeated_failures`, and only an explicit operator
-  resume clears it (`resume` is allowed from this reason; the failure
-  count is visible in `status`). A healthy tick resets the counter. A
-  worker killed without an exit path (SIGKILL, OOM, host crash) leaves
-  `worker_active` true, so the next start counts that restart as a
-  failure. This is what makes `restart: unless-stopped` in Compose safe:
-  Docker may restart the process, but it cannot restart trading past the
-  brake. `paper_poll` is a bounded manual run: exiting with
-  `EXIT_UNHEALTHY` after its per-run failure limit counts as one durable
-  failure, so 5 such runs also pause the session.
+- Restart-then-pause brake (#218-B1): each abnormal worker run is counted
+  in `agents_session.consecutive_failures` and journaled as `worker_failure`.
+  Five consecutive failures pause an otherwise unpaused session with
+  `repeated_failures`. An existing pause, including a balance or venue
+  mismatch, keeps its reason and resume restrictions. An explicit successful
+  resume clears the counter; a healthy tick clears it only when unpaused.
+  A database advisory lock permits one supervised or polling worker per
+  session, including between ticks. Normal execution leases still fence all
+  order operations. If a worker dies before recording its exit, its running
+  marker is counted by the next lock owner before that owner runs a tick.
+  Clean stops and competing workers do not add failures. A database outage
+  prevents new work if the worker cannot obtain or verify ownership. A
+  crash before the running marker commits is not counted. The supervisor
+  keeps its last pause through Docker restarts; Docker does not itself resume
+  trading. For bounded `paper_poll`, a run ending in tick failures records
+  one durable failure, not one per tick or per competing lease.
 - This slice excludes fees, transfers and outside activity from ledger
   accounting. Price/time semantics, strategy sizing, and market sessions
   belong to the supervisor and adapter. The balance check fails closed

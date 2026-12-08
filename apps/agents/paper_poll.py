@@ -113,34 +113,34 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
     """Run bounded, independently fenced ticks. Failed ticks are never replayed."""
     from psycopg import OperationalError
 
-    # Restart-then-pause brake (#218-B1): this run's abnormal exit counts
-    # as one durable failure in Postgres, and a previous run that never
-    # exited cleanly is counted when this run starts. Recording is
-    # best-effort so a database outage cannot mask the exit code.
-    def _record_failure(reason):
-        try:
-            return runtime.record_worker_failure(session_id, reason=reason)
-        except Exception:
-            return {"consecutive_failures": 0, "paused": False}
-
-    def _finish(code):
-        try:
-            runtime.note_worker_exit(session_id)
-        except Exception:
-            pass
-        return code
-
     try:
-        runtime.note_worker_start(session_id)
+        with runtime.worker_run(session_id) as worker:
+            return _run_worker_polls(
+                runtime, session_id, worker, venue, source, provider,
+                max_weight, ticks, interval_seconds, max_consecutive_failures, sleeper, emit,
+                OperationalError,
+            )
+    except (LeaseLost, OperationalError):
+        emit(json.dumps(_problem(0, "WorkerUnavailable", "Paper worker ownership unavailable.")))
+        return EXIT_UNHEALTHY
+    except GuardError:
+        emit(json.dumps(_problem(0, "PaperCycleError", "Paper worker setup rejected.")))
+        return EXIT_CONFIG
     except Exception:
-        pass
+        emit(json.dumps(_problem(0, "UnexpectedSoftwareError", "Unexpected paper worker error.")))
+        return EXIT_SOFTWARE
 
+
+def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_weight, ticks,
+                      interval_seconds, max_consecutive_failures, sleeper, emit, operational_error):
     owner = "paper-" + uuid4().hex
     failures = 0
+    only_contention = True
     for tick in range(1, ticks + 1):
+        worker.check()
         try:
-            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, OperationalError)
-        except OperationalError:
+            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, operational_error)
+        except operational_error:
             problem = ("OperationalError", "Database connection interrupted; next tick will claim a new lease.")
         except LeaseLost:
             problem = ("LeaseLost", "Paper session lease unavailable.")
@@ -153,50 +153,41 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
         except (GuardError, VenueRejected):
             emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
                              "fatal": True}))
-            _record_failure("paper_cycle_fatal")
-            return _finish(EXIT_CONFIG)
+            worker.failure_reason = "paper_cycle_fatal"
+            return EXIT_CONFIG
         except Exception:
             emit(json.dumps({**_problem(tick, "UnexpectedSoftwareError", "Unexpected paper cycle software error."),
                              "fatal": True}))
-            _record_failure("unexpected_software_error")
-            return _finish(EXIT_SOFTWARE)
+            worker.failure_reason = "unexpected_software_error"
+            return EXIT_SOFTWARE
         else:
             if result.error_class:
                 problem = (result.error_class, "Paper venue or market data unavailable.")
             else:
                 problem = None
+                worker.healthy()
                 event = asdict(result)
                 event.pop("error_class")
                 emit(json.dumps({"tick": tick, "event": "tick_result", **event}))
 
         if problem:
             failures += 1
+            only_contention &= problem[0] == "LeaseLost"
             emit(json.dumps(_problem(tick, *problem, failures=failures)))
             if failures >= max_consecutive_failures:
-                outcome = _record_failure("consecutive_tick_failures")
-                if outcome["paused"]:
-                    emit(json.dumps({"tick": tick, "event": "session_paused",
-                                     "reason": "repeated_failures",
-                                     "consecutive_failures": outcome["consecutive_failures"]}))
-                return _finish(EXIT_UNHEALTHY)
+                break
         else:
             failures = 0
-            try:
-                runtime.record_worker_success(session_id)
-            except Exception:
-                pass
+            only_contention = True
         if tick < ticks:
             # At most 5 minutes extra delay; don't shorten a long normal interval.
             delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
             sleeper(delay)
     if failures:
-        _record_failure("consecutive_tick_failures")
-        return _finish(EXIT_UNHEALTHY)
-    try:
-        runtime.record_worker_success(session_id)
-    except Exception:
-        pass
-    return _finish(0)
+        if not only_contention:
+            worker.failure_reason = "consecutive_tick_failures"
+        return EXIT_UNHEALTHY
+    return 0
 
 
 def make_poll_runtime(dsn: str) -> PaperRuntime:
