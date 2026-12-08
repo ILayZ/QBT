@@ -1,18 +1,24 @@
 # Advisory Kani check for carried-order staging
 
-This spike verified the engine's actual [carry policy][policy], a small
+Kani checks the production [carry decision table][policy], a small
 branching helper used by both the open's sell pass and the carried-order
 handler. The proof harness imports that source directly; it does not
-duplicate the engine implementation or pull in the full workspace.
+duplicate the helper or pull in the full workspace. It does not import or
+verify the adapters that map concrete `Order` and `Signal` variants into
+sides. The expected table is a stated compatibility contract, not an
+independent proof the trading policy is desirable.
 
 The harness explores **all 18 combinations** of validated execution
 versions (1 and 2), pending side (none, buy, sell), and fresh side (hold,
 buy, sell), with no assumptions filtering inputs. Both ordinary buy and
 buy-from-reserve are mapped to buy by the production adapter. A pending
-sell is a remaining quantity, not the original notional. Unit tests check
-that the adapter and extracted decision preserve the previous guards,
-and existing ledger tests exercise actual v1 and v2 fill/cancel ordering
-through the backtester.
+sell is a remaining quantity: the execution step converts any partial
+notional sell into `Attempt::Remaining(Order::SellQuantity(...))` before
+the carry path can store it. Strategy treats `BuyReserve` as an action;
+configuration rejects versions other than 1 and 2. Unit tests compare the
+adapter and extracted decision against the old guards. Backtester ledger
+regressions exercise a partial notional sell followed by a fresh sell and
+a fresh reserve buy interrupting a carried sell.
 
 The verified result is one of: process the carry in the sell pass, defer
 it until the buy pass, or cancel it before any carried fill. In particular,

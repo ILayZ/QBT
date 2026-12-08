@@ -6,7 +6,8 @@ on:
     paths:
       - '.github/workflows/kani-order-stage.yml'
       - 'verification/kani/**'
-      - 'crates/qbt-engine/src/backtest/execution/models/**'
+      - 'crates/qbt-engine/src/backtest/execution/**'
+      - 'crates/qbt-engine/src/strategy/**'
       - 'docs/kani-order-stage.md'
   workflow_dispatch:
 

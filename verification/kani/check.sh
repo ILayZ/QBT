@@ -18,12 +18,13 @@ printf '%s  %s\n' "$sha256" "$work/$archive" | sha256sum --strict --check -
 tar -xzf "$work/$archive" -C "$work"
 bundle="$work/kani-$version"
 test "$(cat "$bundle/rust-toolchain-version")" = "$toolchain"
-rustup toolchain install "$toolchain" --profile minimal --no-self-update
+timeout --kill-after=5s 180s rustup toolchain install "$toolchain" --profile minimal --no-self-update
 
 export PATH="$bundle/bin:$PATH"
 cd -- "$root"
 timeout --kill-after=5s 90s rustup run "$toolchain" "$bundle/bin/kani-driver" \
     -Z concrete-playback --concrete-playback=print verification/kani/order_stage.rs \
     | tee "$work/results.log"
-# Kani reports a cover miss separately from failure; require all witnesses.
+# Require the explicit proof verdict as well as all reachability witnesses.
+grep -Fxq 'VERIFICATION:- SUCCESSFUL' "$work/results.log"
 grep -Fq '4 of 4 cover properties satisfied' "$work/results.log"
