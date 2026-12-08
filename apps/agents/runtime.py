@@ -18,6 +18,11 @@ from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, Ven
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
+# Restart-then-pause brake (#218-B1): after this many consecutive abnormal
+# worker exits the session is paused with reason "repeated_failures" and an
+# explicit operator resume is required. The count is durable in Postgres so
+# a process supervisor that restarts the worker cannot reset it.
+MAX_RESTART_FAILURES = 5
 SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
@@ -254,6 +259,90 @@ class PaperRuntime:
             db.execute(
                 "UPDATE agents_session SET lease_owner=NULL, lease_until=NULL WHERE session_id=%s",
                 (lease.session_id,),
+            )
+
+    # -- Restart-then-pause brake (#218-B1) ---------------------------------
+    # These methods need no lease: a successor worker must be able to record
+    # the previous worker's abnormal exit, and a crashing worker may no
+    # longer hold a valid lease. Callers should treat a failure to record
+    # (for example, the database being down) as best-effort and preserve
+    # the original exit path.
+
+    def _record_failure_locked(self, db, sid: str, reason: str, *, max_consecutive_failures: int) -> dict:
+        if type(max_consecutive_failures) is not int or not 1 <= max_consecutive_failures <= 20:
+            raise GuardError("restart failure limit must be 1..20")
+        row = self._session(db, sid)
+        failures = int(row["consecutive_failures"]) + 1
+        db.execute(
+            "UPDATE agents_session SET consecutive_failures=%s WHERE session_id=%s",
+            (failures, sid),
+        )
+        self._audit(db, sid, "worker_failure", reason=reason, consecutive_failures=failures)
+        paused = False
+        if failures >= max_consecutive_failures:
+            self._pause(db, sid, "repeated_failures")
+            paused = True
+        return {"consecutive_failures": failures, "paused": paused}
+
+    def record_worker_failure(
+        self, session_id: str, *, reason: str, max_consecutive_failures: int = MAX_RESTART_FAILURES,
+    ) -> dict:
+        """Record one abnormal worker exit; pause the session at the limit."""
+        sid, why = _identifier(session_id), _identifier(reason)
+        with self._transaction() as db:
+            return self._record_failure_locked(db, sid, why, max_consecutive_failures=max_consecutive_failures)
+
+    def record_worker_success(self, session_id: str) -> None:
+        """Reset the consecutive-failure counter after a healthy tick.
+
+        A paused session keeps its counter: the pause is the brake, and the
+        count is the evidence an operator reads before resuming.
+        """
+        sid = _identifier(session_id)
+        with self._transaction() as db:
+            self._session(db, sid)
+            db.execute(
+                "UPDATE agents_session SET consecutive_failures=0 "
+                "WHERE session_id=%s AND NOT paused",
+                (sid,),
+            )
+
+    def note_worker_start(
+        self, session_id: str, *, max_consecutive_failures: int = MAX_RESTART_FAILURES,
+    ) -> dict:
+        """Mark a worker as running; count a previous run that never exited.
+
+        A worker killed without running its exit path (SIGKILL, OOM, host
+        crash) leaves worker_active true, so the next start counts that
+        restart as a failure even though the dying process recorded nothing.
+        Returns the current failure count and whether the session is paused.
+        """
+        sid = _identifier(session_id)
+        with self._transaction() as db:
+            row = self._session(db, sid)
+            if row["worker_active"]:
+                result = self._record_failure_locked(
+                    db, sid, "unclean_restart", max_consecutive_failures=max_consecutive_failures,
+                )
+            else:
+                result = {
+                    "consecutive_failures": int(row["consecutive_failures"]),
+                    "paused": bool(row["paused"]),
+                }
+            db.execute(
+                "UPDATE agents_session SET worker_active=true WHERE session_id=%s",
+                (sid,),
+            )
+            return result
+
+    def note_worker_exit(self, session_id: str) -> None:
+        """Mark a worker as no longer running, after a clean or recorded exit."""
+        sid = _identifier(session_id)
+        with self._transaction() as db:
+            self._session(db, sid)
+            db.execute(
+                "UPDATE agents_session SET worker_active=false WHERE session_id=%s",
+                (sid,),
             )
 
     def status(self, session_id: str) -> dict:
