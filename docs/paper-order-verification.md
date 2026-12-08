@@ -44,6 +44,30 @@ trusted evidence. Finite sink states are therefore intentional. The asserted
 fencing points model lease fencing and transaction boundaries; they do not
 prove that PostgreSQL enforces them in implementation.
 
+## Model-to-runtime map
+
+These are correspondences to [the Python runtime](../apps/agents/runtime.py),
+not conformance tests. The model omits SQL statement-level interleavings
+inside each transaction:
+
+| Model action | Runtime boundary or abstraction |
+| --- | --- |
+| `Claim` | `claim()` advances the session epoch; `_fence()` checks ownership, epoch and expiry on worker transactions. |
+| `Queue` | `queue()` records a queued intent and reserves resources; amount and observation validation are abstracted away. |
+| `Mark`, `Submit` | The first and second transactions of `dispatch_one()`: commit `dispatch_marked`, then authorize and attempt `venue.submit()` under the session lock. |
+| `Pause`, `Resume` | `_set_paused()` paths; the model represents the outstanding ambiguity guard, not every quarantine or resume check. |
+| `CancelKnownUnsent` | The paused-before-submit `dispatch_unmarked` branch in the same `dispatch_one()` invocation. |
+| `CrashOrLoseLease`, `Timeout` | Loss of process-local ownership while the committed marker remains; or `VenueError` on submit and the `dispatch_uncertain` pause. No wall-clock durations or skew are modeled. |
+| `VenueAccept`, `MissingLookup` | Remote acceptance can be delayed; the `reconcile()` missing/error branch retains the reservation and pauses. |
+| `Report` | Trusted cumulative reports through `_apply()` / `_validated_fill()` during dispatch or reconciliation. Includes duplicate and older nonterminal reports, not a byte-level receipt parser. |
+
+Bounds are two workers, three lease epochs, one order, quantities 0–2,
+one distinct missing-lookup event (repeated equivalent misses are
+collapsed), and no modeled wall clock. Safe mode has no retry action;
+the separate weakened run permits a retry after the represented miss
+to witness a second submit. The relevant absence of further states
+is scoped to this abstraction, not a real-world cap on failures.
+
 ## Run locally (Java 11+, Bash and GNU coreutils)
 
 ```sh
@@ -57,7 +81,7 @@ The runner validates the pinned SHA-256 before invoking TLC. The asset also
 matches the upstream [v1.7.4 release checksum](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 CI downloads it in a separate step, then runs the model checker without network
 access, credentials, services or broker calls. The PR job has a 110-second
-checking budget; it is not configured as a required check.
+checking budget. It is intentionally not required by branch protection yet.
 
 The baseline must exhaust the state queue with no violation. Five intentionally
 false witness invariants must each produce a trace, confirming that a full fill,
