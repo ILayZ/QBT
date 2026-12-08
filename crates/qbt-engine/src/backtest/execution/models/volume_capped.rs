@@ -1,3 +1,4 @@
+use super::carry_policy::{CarryAction, Side, carry_action};
 use super::{
     Attempt, ExecutionModel, NextOpenExecution, OpenContext, OpenOutcome, Opening, Order,
     Remainder, Stage, TradingOpen,
@@ -6,6 +7,22 @@ use crate::backtest::{OrderEvent, Portfolio, Trade};
 use crate::strategy::Signal;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+
+fn order_side(order: Order) -> Side {
+    // Carry stores only remainders: a notional sell becomes SellQuantity.
+    match order {
+        Order::Buy(_) => Side::Buy,
+        Order::SellNotional(_) | Order::SellQuantity(_) => Side::Sell,
+    }
+}
+
+fn signal_side(signal: Signal) -> Option<Side> {
+    match signal {
+        Signal::Buy { .. } | Signal::BuyReserve => Some(Side::Buy),
+        Signal::Sell { .. } => Some(Side::Sell),
+        Signal::Hold => None,
+    }
+}
 
 struct Pending {
     order: Order,
@@ -50,12 +67,10 @@ impl VolumeCappedExecution {
             return Ok(Stage::Fresh);
         };
         open.signal_time = pending.signal_time;
-        let same_side = matches!(
-            (pending.order, signal),
-            (Order::Buy(_), Signal::Buy { .. } | Signal::BuyReserve)
-                | (Order::SellQuantity(_), Signal::Sell { .. })
-        );
-        if self.version == 2 && signal.is_action() && !same_side {
+        let pending_side = Some(order_side(pending.order));
+        let fresh_side = signal_side(signal);
+        let same_side = pending_side == fresh_side;
+        if carry_action(self.version, pending_side, fresh_side) == CarryAction::CancelBeforeFill {
             let price = pending.order.price(&self.next_open, ctx.exec_bar.open);
             open.event(pending.order, "cancelled", price, 0.0, 0.0)?;
             open.signal_time = ctx.signal_bar.timestamp;
@@ -130,15 +145,14 @@ impl ExecutionModel for VolumeCappedExecution {
             record,
             self.participation * ctx.signal_bar.volume,
         );
-        let carried_buy = matches!(
-            self.pending,
-            Some(Pending {
-                order: Order::Buy(_),
-                ..
-            })
+        let action = carry_action(
+            self.version,
+            self.pending
+                .as_ref()
+                .map(|pending| order_side(pending.order)),
+            signal_side(signal),
         );
-        let cancel_before_sell = self.version == 2 && matches!(signal, Signal::Sell { .. });
-        let mut stage = if carried_buy && !cancel_before_sell {
+        let mut stage = if action == CarryAction::DeferToBuyPass {
             Stage::Carried
         } else {
             self.carried(signal, ctx, &mut open)?
@@ -172,5 +186,38 @@ impl ExecutionModel for VolumeCappedExecution {
 
     fn reserve(&self) -> f64 {
         self.next_open.reserve()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracted_carry_policy_matches_previous_runtime_guards() {
+        for version in [1, 2] {
+            for pending in [None, Some(Order::Buy(1.0)), Some(Order::SellQuantity(1.0))] {
+                for signal in [
+                    Signal::Hold,
+                    Signal::Buy { amount: 1.0 },
+                    Signal::BuyReserve,
+                    Signal::Sell { amount: 1.0 },
+                ] {
+                    let actual =
+                        carry_action(version, pending.map(order_side), signal_side(signal));
+                    let was_deferred = matches!(pending, Some(Order::Buy(_)))
+                        && !(version == 2 && matches!(signal, Signal::Sell { .. }));
+                    let was_same_side = matches!(
+                        (pending, signal),
+                        (Some(Order::Buy(_)), Signal::Buy { .. } | Signal::BuyReserve)
+                            | (Some(Order::SellQuantity(_)), Signal::Sell { .. })
+                    );
+                    let was_canceled =
+                        pending.is_some() && version == 2 && signal.is_action() && !was_same_side;
+                    assert_eq!(actual == CarryAction::DeferToBuyPass, was_deferred);
+                    assert_eq!(actual == CarryAction::CancelBeforeFill, was_canceled);
+                }
+            }
+        }
     }
 }

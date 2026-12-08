@@ -1,0 +1,40 @@
+name: Kani order-stage verification
+
+on:
+  pull_request:
+    branches: [develop, master, main]
+    paths:
+      - '.github/workflows/kani-order-stage.yml'
+      - 'verification/kani/**'
+      - 'crates/qbt-engine/src/backtest/execution/models/**'
+      - 'docs/kani-order-stage.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-order-stage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  order-stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the production order-stage helper
+        run: |
+          set -o pipefail
+          bash verification/kani/check.sh 2>&1 | tee "$RUNNER_TEMP/kani-order-stage.log"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: kani-order-stage
+          path: ${{ runner.temp }}/kani-order-stage.log
+          if-no-files-found: warn
+          retention-days: 7
