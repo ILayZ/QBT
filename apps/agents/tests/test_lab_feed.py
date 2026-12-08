@@ -242,6 +242,28 @@ class FeedRunnerTests(unittest.TestCase):
         self.assertEqual(self.tick()["outcome"], "slot_expired")
         self.assertEqual(collector.audit(self.path)["attempts"], [])
 
+    def test_recorded_kraken_ohlc_uses_closed_bar_only(self):
+        raw = (Path(__file__).parent / "fixtures" / "kraken_btcusd_ohlc_20261208.json").read_bytes()
+        reply = HttpResponse(200, raw)
+        opening = datetime(2026, 12, 8, 18, tzinfo=timezone.utc)
+        closing = opening + STEP
+        self.assertEqual(feed._observation(reply, opening, closing, feed.KRAKEN_FEED), {
+            "feed_id": feed.KRAKEN_FEED, "symbol": "BTC/USD", "bar_open": "2026-12-08T18:00:00Z",
+            "bar_close": "2026-12-08T19:00:00Z", "open": "46878.9", "close": "47590.3",
+        })
+        with self.assertRaisesRegex(feed.FeedError, "awaiting_exact_finalized_bar"):
+            feed._observation(reply, closing, closing + STEP, feed.KRAKEN_FEED)
+
+    def test_outage_evidence_is_visible_and_incomplete_replay_is_refused(self):
+        self.initialize()
+        self.at_close(1)  # No scheduler tick for slot zero before its deadline.
+        status = forward.status(self.path, clock=lambda: self.now)
+        self.assertEqual((status["expired"], status["expired_slot"], status["captured"]), (True, 0, 0))
+        self.assertEqual(self.tick()["outcome"], "slot_expired")
+        self.assertEqual(collector.audit(self.path)["attempts"], [])
+        with self.assertRaisesRegex(InvalidInput, "capture is incomplete"):
+            forward.export(self.path)
+
     def test_exact_slot_validated_and_unfinished_row_rejected(self):
         self.initialize()
         self.at_close(0)

@@ -58,7 +58,19 @@ returned in an HTTP 200 response. A hard transport deadline stops the current
 tick without an immediate retry because the read may still be in flight.
 A later timer invocation may try the unattempted slot before expiry. Model calls are never
 retried by this runner. Neither a feed error nor a model failure makes a
-synthetic DEFER. No real feed or paid provider was used to verify this PR.
+synthetic DEFER.
+
+Within a tick, finished connection/read errors, HTTP 429 or 5xx, an expected
+candle not yet finalized, and JSON errors consisting only of
+`EAPI:Rate limit exceeded`, `EService:Unavailable` or `EService:Busy` may
+retry. Other 4xx responses, malformed payloads and unknown or mixed API
+errors end the tick. The retry delay and deadline still apply.
+
+The parser regression uses an unchanged [public Kraken response](tests/fixtures/kraken_btcusd_ohlc_20261208.json)
+recorded on 2026-12-08 at 19:08 UTC, with `pair=XBTUSD&interval=60&since=1796745600`.
+It verifies the last closed row is accepted and the unfinished row is not.
+The rest of the rehearsal, including API error fixtures, runs offline;
+no paid model or live order was used.
 
 ### Outcomes and logs
 
@@ -76,9 +88,13 @@ for each slot separately from transient feed diagnostics.
 | 3 | `slot_expired`, `model_failed`, `model_reserved` | Stop the timer. Audit; never resume/backfill that slot. For a recorded attempt, inspect the receipt before assuming no provider charge. |
 | 4 | `feed_unavailable` | Inspect the sanitized reason; the next tick may retry while the slot is open. |
 
-An invocation overlapping an active collector can see `model_reserved`, not
-an instruction to start another request. Inspect whether that existing
-attempt finishes; use a single scheduler in normal operation.
+A persisted `model_failed` is terminal even for a transient provider error:
+the slot cannot be retried, and the experiment cannot produce a complete
+replay. A collector instance commits the unique slot reservation in SQLite
+before model I/O. It does not hold a database lock during that call. A
+concurrent tick may see `model_reserved` while the first call finishes; it
+must never start another call for that slot. Use a single scheduler in normal
+operation.
 
 ## Private systemd runbook (example, not installed)
 
@@ -128,8 +144,17 @@ Test the timer and audit in fixture mode before any authorized Kraken/model
 experiment. With a distinct live journal, switch `--mode` and use the private
 environment file only after confirming the budget, model availability, and
 that credentials will outlast the **last receipt**, not merely the last bar's
-open. Monitor the unit logs and stop on terminal outcomes. Export the
-collector audit daily to independently controlled timestamped storage
-(retain the latest successful `record_sha256`, or the registration digest
-while no slots have completed). Keep the final audit and deterministic ZIP
-together, and replay using the offline commands in the forward guide.
+open. Monitor the journal and stop the timer on terminal outcomes.
+`waiting_for_close` intentionally exits 0. Nonzero exits remain visible
+as failed service invocations in systemd; code 4 can clear on the next timer
+tick. No catch-up run can silently consume an expired slot.
+
+Save `lab_forward status`, `lab_collector audit`, and the service journal
+(e.g. `journalctl -u qbt-lab-feed.service`) to independently controlled,
+timestamped storage daily and at termination. `status` records
+`expired_slot` and `expired_at` even if an outage prevented any model
+attempt. A failed or incomplete experiment has diagnostic evidence, not
+a replay ZIP: `lab_forward export` refuses incomplete captures. For a complete
+run keep the status, audit, and deterministic ZIP together and replay using
+the offline commands in the forward guide. Anchor the latest successful
+`record_sha256`, or the registration digest if no slot has completed.
