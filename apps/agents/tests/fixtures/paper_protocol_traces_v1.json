@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "model": "PaperOrder",
+  "model_sha256": {
+    "PaperOrder.tla": "0bc63e97a2d67d29a22195bb5784a89c2bc642ddebfdfc493a5e8db2d2a879e7",
+    "PaperOrder.cfg": "326cb5dc016e68245d2b1fc063f46af74da77e9184acee3b3892708b0c427e9c"
+  },
+  "traces": [
+    {
+      "name": "pause-between-marker-and-submit",
+      "steps": [
+        {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
+        {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
+        {"action": "mark_pause_cancel_unsent", "marked": ["uncertain", true, true, 0, 0, ["dispatch_marked", "paused"]], "expect": ["canceled", false, true, 0, 0, ["dispatch_unmarked"]]},
+        {"action": "resume", "expect": ["canceled", false, false, 0, 0, ["resumed"]]}
+      ]
+    },
+    {
+      "name": "crash-after-mark-fences-stale-worker",
+      "steps": [
+        {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
+        {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
+        {"action": "crash_after_mark", "expect": ["uncertain", true, false, 0, 0, ["dispatch_marked"]]},
+        {"action": "takeover", "expect": ["uncertain", true, false, 0, 0, []]},
+        {"action": "stale_dispatch", "expect": ["uncertain", true, false, 0, 0, []]},
+        {"action": "lookup_missing", "expect": ["uncertain", true, true, 0, 0, ["paused"]]},
+        {"action": "resume_refused", "expect": ["uncertain", true, true, 0, 0, []]},
+        {"action": "dispatch_blocked", "expect": ["uncertain", true, true, 0, 0, []]}
+      ]
+    },
+    {
+      "name": "accepted-before-lost-ack-duplicate-and-older-reports",
+      "steps": [
+        {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
+        {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
+        {"action": "crash_after_accept", "expect": ["uncertain", true, false, 1, 0, ["dispatch_marked"]]},
+        {"action": "takeover", "expect": ["uncertain", true, false, 1, 0, []]},
+        {"action": "lookup_missing", "expect": ["uncertain", true, true, 1, 0, ["paused"]]},
+        {"action": "dispatch_blocked", "expect": ["uncertain", true, true, 1, 0, []]},
+        {"action": "report", "status": "partially_filled", "quantity": 1, "expect": ["open", true, true, 1, 1, ["venue_update"]]},
+        {"action": "report", "status": "partially_filled", "quantity": 1, "expect": ["open", true, true, 1, 0, []]},
+        {"action": "report", "status": "open", "quantity": 0, "expect": ["open", true, true, 1, 0, []]},
+        {"action": "report", "status": "filled", "quantity": 2, "expect": ["terminal", false, true, 1, 1, ["venue_update"]]},
+        {"action": "report", "status": "filled", "quantity": 2, "expect": ["terminal", false, true, 1, 0, []]},
+        {"action": "resume", "expect": ["terminal", false, false, 1, 0, ["resumed"]]},
+        {"action": "dispatch_blocked", "expect": ["terminal", false, false, 1, 0, []]}
+      ]
+    },
+    {
+      "name": "timeout-missing-lookup-then-late-acceptance",
+      "steps": [
+        {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
+        {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
+        {"action": "timeout_before_accept", "expect": ["uncertain", true, true, 1, 0, ["dispatch_marked", "paused"]]},
+        {"action": "lookup_missing", "expect": ["uncertain", true, true, 1, 0, []]},
+        {"action": "resume_refused", "expect": ["uncertain", true, true, 1, 0, []]},
+        {"action": "dispatch_blocked", "expect": ["uncertain", true, true, 1, 0, []]},
+        {"action": "accept_late", "expect": ["uncertain", true, true, 1, 0, []]},
+        {"action": "report", "status": "filled", "quantity": 2, "expect": ["terminal", false, true, 1, 2, ["venue_update"]]},
+        {"action": "resume", "expect": ["terminal", false, false, 1, 0, ["resumed"]]},
+        {"action": "dispatch_blocked", "expect": ["terminal", false, false, 1, 0, []]}
+      ]
+    }
+  ]
+}
