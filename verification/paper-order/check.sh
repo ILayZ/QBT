@@ -27,6 +27,19 @@ run_tlc() {
         2>&1 | tee "$logs/$name.log"
 }
 
+# Controls replace these declarations. Validate the original first so a
+# dropped baseline assertion cannot be silently reinserted only by a control.
+require_config_line() {
+    if ! grep -Fxq "$1" PaperOrder.cfg; then
+        printf 'Missing required baseline declaration: %s\n' "$1" >&2
+        exit 2
+    fi
+}
+require_config_line 'SPECIFICATION Spec'
+require_config_line '    AllowMissingRetry = FALSE'
+require_config_line 'INVARIANTS TypeOK AtMostOneSubmit ReservationSafety ExactlyOnceFillAccounting'
+require_config_line 'PROPERTIES WorkerWritesAreFenced SendIsFenced MissingDoesNotAuthorize'
+
 run_tlc PaperOrder.cfg baseline
 grep -Fq 'Model checking completed. No error has been found.' "$logs/baseline.log"
 grep -Eq '[0-9]+ distinct states found, 0 states left on queue\.' "$logs/baseline.log"
