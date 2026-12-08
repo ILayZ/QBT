@@ -15,7 +15,7 @@ from .alpaca import AlpacaMarketData, AlpacaPaper
 from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
-from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
+from .runtime import GuardError, Lease, LeaseLost, PaperRuntime, restart_braked
 from .venue_contract import VenueRejected, VenueUnavailable
 
 EXIT_CONFIG = 2
@@ -49,10 +49,11 @@ def poll_once(
                 return _unavailable()
             if cap.account_id != cfg["paper_account_id"]:
                 raise GuardError("paper-account identity does not match the session")
-            if runtime.reconcile_balances(lease, cap.cash, position):
+            matched = runtime.reconcile_balances(lease, cap.cash, position)
+            if matched and not restart_braked(session):
                 # Verification makes manual resume possible; never auto-resume.
                 return CycleResult("waiting", "balance_reconciled")
-        return CycleResult("waiting", "paused")
+        return CycleResult("waiting", "repeated_failures" if restart_braked(session) else "paused")
     if pending:
         return CycleResult("waiting", "outbox_or_order_pending")
     try:
@@ -113,12 +114,34 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
     """Run bounded, independently fenced ticks. Failed ticks are never replayed."""
     from psycopg import OperationalError
 
+    try:
+        with runtime.worker_run(session_id) as worker:
+            return _run_worker_polls(
+                runtime, session_id, worker, venue, source, provider,
+                max_weight, ticks, interval_seconds, max_consecutive_failures, sleeper, emit,
+                OperationalError,
+            )
+    except (LeaseLost, OperationalError):
+        emit(json.dumps(_problem(0, "WorkerUnavailable", "Paper worker ownership unavailable.")))
+        return EXIT_UNHEALTHY
+    except GuardError:
+        emit(json.dumps(_problem(0, "PaperCycleError", "Paper worker setup rejected.")))
+        return EXIT_CONFIG
+    except Exception:
+        emit(json.dumps(_problem(0, "UnexpectedSoftwareError", "Unexpected paper worker error.")))
+        return EXIT_SOFTWARE
+
+
+def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_weight, ticks,
+                      interval_seconds, max_consecutive_failures, sleeper, emit, operational_error):
     owner = "paper-" + uuid4().hex
     failures = 0
+    only_contention = True
     for tick in range(1, ticks + 1):
+        worker.check()
         try:
-            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, OperationalError)
-        except OperationalError:
+            result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, operational_error)
+        except operational_error:
             problem = ("OperationalError", "Database connection interrupted; next tick will claim a new lease.")
         except LeaseLost:
             problem = ("LeaseLost", "Paper session lease unavailable.")
@@ -131,10 +154,12 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
         except (GuardError, VenueRejected):
             emit(json.dumps({**_problem(tick, "PaperCycleError", "Paper cycle rejected; check private setup."),
                              "fatal": True}))
+            worker.failure_reason = "paper_cycle_fatal"
             return EXIT_CONFIG
         except Exception:
             emit(json.dumps({**_problem(tick, "UnexpectedSoftwareError", "Unexpected paper cycle software error."),
                              "fatal": True}))
+            worker.failure_reason = "unexpected_software_error"
             return EXIT_SOFTWARE
         else:
             if result.error_class:
@@ -147,16 +172,25 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
 
         if problem:
             failures += 1
+            only_contention &= problem[0] == "LeaseLost"
             emit(json.dumps(_problem(tick, *problem, failures=failures)))
             if failures >= max_consecutive_failures:
-                return EXIT_UNHEALTHY
+                break
         else:
             failures = 0
+            only_contention = True
         if tick < ticks:
             # At most 5 minutes extra delay; don't shorten a long normal interval.
             delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
             sleeper(delay)
-    return EXIT_UNHEALTHY if failures else 0
+    if failures:
+        if only_contention:
+            # Lost leases alone neither trip the brake nor forgive prior failures.
+            worker.reset_on_clean_exit = False
+        else:
+            worker.failure_reason = "consecutive_tick_failures"
+        return EXIT_UNHEALTHY
+    return 0
 
 
 def make_poll_runtime(dsn: str) -> PaperRuntime:
@@ -230,7 +264,11 @@ def main() -> None:
         parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
         runtime = make_poll_runtime(dsn)
-        config = runtime.status(args.session)["config"]
+        session = runtime.status(args.session)
+        if not {"consecutive_failures", "worker_active"} <= session.keys():
+            # Upgrade an existing dedicated database before opening any provider clients.
+            runtime.initialize()
+        config = session["config"]
         account = config.get("paper_account_id")
         if not account:
             raise GuardError

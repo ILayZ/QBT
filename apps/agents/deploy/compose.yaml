@@ -37,6 +37,8 @@ services:
     pids_limit: 48
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Restarting the process does not clear the session pause or the
+    # durable failure count. See apps/agents/runtime.md.
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-m", "apps.agents.deploy.supervisor", "health"]

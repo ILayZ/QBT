@@ -57,6 +57,27 @@ finally:
   (already in-flight requests may resolve). To remove an existing order,
   separately call `cancel_order`; it will never submit a new order or
   liquidate positions. Cancellation uncertainty also requires reconciliation.
+- Restart-then-pause brake (#218-B1): each abnormal worker run is counted
+  in `agents_session.consecutive_failures` and journaled as `worker_failure`.
+  Five consecutive failures pause an otherwise unpaused session with
+  `repeated_failures`. An existing pause, including a balance or venue
+  mismatch, keeps its reason and resume restrictions. An explicit successful
+  resume clears the counter. A clean worker exit clears it only when
+  unpaused; even a successful tick does not reset a worker's crash streak.
+  A database advisory lock permits one supervised or polling worker per
+  session, including between ticks. Normal execution leases still fence all
+  order operations. If a worker dies before recording its exit, its running
+  marker is counted by the next lock owner before that owner runs a tick.
+  Clean stops and competing workers do not add failures. A run that only
+  hit lease contention does not clear a prior streak. A database outage
+  prevents new work if the worker cannot obtain or verify ownership. A
+  crash before the running marker commits is not counted. The supervisor
+  keeps its last pause through Docker restarts; Docker does not itself resume
+  trading. A braked staging worker keeps reconciling and reports
+  unhealthy until operator resume; an ordinary operator pause stays healthy.
+  For bounded `paper_poll`, a run ending in tick failures records one
+  durable failure even if its final streak is shorter than its per-run limit.
+  The manual poll CLI upgrades an old dedicated schema before building clients.
 - This slice excludes fees, transfers and outside activity from ledger
   accounting. Price/time semantics, strategy sizing, and market sessions
   belong to the supervisor and adapter. The balance check fails closed

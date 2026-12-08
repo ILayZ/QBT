@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
 from apps.agents.deploy.poll_fixture import update_heartbeat
+from apps.agents.deploy.supervisor import healthy
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
 from apps.agents.paper_poll import (
     EXIT_CONFIG,
@@ -28,7 +29,7 @@ from apps.agents.paper_poll import (
     poll_once,
     run_polls,
 )
-from apps.agents.runtime import GuardError, Observation, PaperRuntime, SessionConfig
+from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
 D = Decimal
@@ -244,6 +245,130 @@ class PaperPollLoopTests(TestCase):
         self.assertEqual(self.policy.calls, 0)
         self.assertFalse(self.runtime.status(self.sid)["orders"])
 
+    def test_good_tick_followed_by_exception_does_not_forgive_crash_streak(self):
+        def crash(_):
+            raise RuntimeError("after successful tick")
+
+        for expected in range(1, 6):
+            with self.subTest(expected=expected):
+                self.events.clear()
+                self.assertEqual(self.run_ticks(sleeper=crash), EXIT_SOFTWARE)
+                self.assertEqual(self.events[0]["event"], "tick_result")
+                status = self.runtime.status(self.sid)
+                self.assertEqual(status["consecutive_failures"], expected)
+                self.assertEqual(status["paused"], expected == 5)
+        self.assertEqual(status["pause_reason"], "repeated_failures")
+        self.events.clear()
+        calls = len(self.venue.calls)
+        self.assertEqual(self.run_ticks(), 0)
+        self.assertEqual({event["reason"] for event in self.events}, {"repeated_failures"})
+        self.assertEqual(len(self.venue.calls), calls)
+
+    def test_good_tick_followed_by_process_death_does_not_forgive_crash_streak(self):
+        program = """
+import os, sys
+from apps.agents.tests.test_paper_recovery import Hold, PaperRuntime, SimulatedVenue, Source, D, run_polls
+runtime = PaperRuntime(os.environ["QBT_AGENTS_TEST_DSN"])
+run_polls(runtime, sys.argv[1], SimulatedVenue(sys.argv[2]), Source(), Hold(), max_weight=D("0.5"),
+          ticks=2, interval_seconds=60, emit=lambda line: print(line, flush=True),
+          sleeper=lambda _: os._exit(73))
+"""
+        for previous in range(5):
+            with self.subTest(previous=previous):
+                child = subprocess.run(
+                    [sys.executable, "-c", program, self.sid, self.venue.paper_account_id],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(child.returncode, 73, child.stderr)
+                self.assertEqual(json.loads(child.stdout)["event"], "tick_result")
+                status = self.runtime.status(self.sid)
+                self.assertTrue(status["worker_active"])
+                self.assertEqual(status["consecutive_failures"], previous)
+        # A successor observes the fifth dead process before its first tick.
+        self.assertEqual(self.run_ticks(), 0)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["pause_reason"], "repeated_failures")
+        self.assertEqual(status["consecutive_failures"], 5)
+        self.assertEqual(self.events[0]["reason"], "repeated_failures")
+        self.assertFalse(status["worker_active"])
+
+    def test_only_lease_contention_preserves_prior_failure_count(self):
+        with self.runtime.worker_run(self.sid) as worker:
+            worker.failure_reason = "test_failure"
+        with patch.object(self.runtime, "claim", side_effect=LeaseLost):
+            self.assertEqual(self.run_ticks(), EXIT_UNHEALTHY)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["consecutive_failures"], 1)
+        self.assertFalse(status["worker_active"])
+        self.assertEqual(self.run_ticks(), 0)
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 0)
+
+    def test_cli_migrates_existing_session_before_opening_clients(self):
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+
+        schema = "old_" + uuid4().hex
+        name = sql.Identifier(schema)
+        with self.runtime._transaction() as db:
+            db.execute(sql.SQL("CREATE SCHEMA {}").format(name))
+        try:
+            legacy_dsn = make_conninfo(DSN, options=f"-c search_path={schema}")
+            legacy = PaperRuntime(legacy_dsn)
+            legacy.initialize()
+            legacy.create_session(self.sid, SessionConfig(
+                "AAPL", D(1000), D(300), paper_account_id=self.venue.paper_account_id,
+            ))
+            with legacy._transaction() as db:
+                db.execute("ALTER TABLE agents_session DROP COLUMN consecutive_failures, DROP COLUMN worker_active")
+
+            def build(_path, account):
+                self.assertEqual(account, self.venue.paper_account_id)
+                status = legacy.status(self.sid)
+                self.assertEqual(status["consecutive_failures"], 0)
+                self.assertFalse(status["worker_active"])
+                return self.venue, Source(), self.policy
+
+            argv = ["paper_poll", "--confirm-paper-only", "--session", self.sid,
+                    "--model-config", "fake.json", "--max-weight", "0.5"]
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"QBT_AGENTS_DSN": legacy_dsn}),
+                patch("apps.agents.paper_poll._build_clients", side_effect=build),
+                redirect_stdout(output),
+            ):
+                main()
+            self.assertEqual(json.loads(output.getvalue())["reason"], "policy_hold")
+        finally:
+            with self.runtime._transaction() as db:
+                db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
+
+    def test_poll_abnormal_exit_counts_once_and_health_resets_counter(self):
+        self.venue.clock_fault = True
+        self.assertEqual(self.run_ticks(failure_limit=2), EXIT_UNHEALTHY)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["consecutive_failures"], 1)
+        self.assertFalse(status["worker_active"])
+        self.venue.clock_fault = False
+
+        def stop(_):
+            raise SystemExit(0)
+
+        with self.assertRaises(SystemExit) as exc:
+            self.run_ticks(sleeper=stop)
+        self.assertEqual(exc.exception.code, 0)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["consecutive_failures"], 0)
+        self.assertFalse(status["worker_active"])
+
+    def test_poll_without_worker_ownership_never_calls_venue(self):
+        with self.runtime.worker_run(self.sid):
+            self.assertEqual(self.run_ticks(), EXIT_UNHEALTHY)
+            self.assertEqual(self.events[0]["error_class"], "WorkerUnavailable")
+            self.assertTrue(self.runtime.status(self.sid)["worker_active"])
+        self.assertEqual(self.venue.calls, [])
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 0)
+
     def test_distinguishes_guard_rejection_from_software_bug(self):
         for error, code, name in (
             (GuardError, EXIT_CONFIG, "PaperCycleError"),
@@ -322,6 +447,16 @@ class PaperPollLoopTests(TestCase):
 
 
 class PollHeartbeatTests(TestCase):
+    def test_restart_brake_reports_unhealthy_but_operator_pause_does_not(self):
+        with tempfile.TemporaryDirectory() as work:
+            marker = Path(work) / "heartbeat.json"
+            update_heartbeat(marker, {"event": "tick_result", "reason": "paused"})
+            self.assertTrue(healthy(marker))
+            update_heartbeat(marker, {"event": "tick_result", "reason": "repeated_failures"})
+            self.assertTrue(marker.exists())
+            self.assertTrue(json.loads(marker.read_text())["paused"])
+            self.assertFalse(healthy(marker))
+
     def test_any_tick_result_renews_heartbeat_and_no_payload_is_recorded(self):
         with tempfile.TemporaryDirectory() as work:
             marker = Path(work) / "heartbeat.json"
@@ -332,7 +467,7 @@ class PollHeartbeatTests(TestCase):
                     "client_order_id": "private value that must not reach heartbeat",
                 })
                 doc = json.loads(marker.read_text())
-                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused"})
+                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked"})
                 self.assertEqual(doc["paused"], reason == "paused")
             update_heartbeat(marker, {"event": "tick_error", "error_class": "VenueUnavailable"})
             self.assertFalse(marker.exists())

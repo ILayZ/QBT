@@ -167,6 +167,75 @@ class RuntimePostgresTests(unittest.TestCase):
         with self.assertRaises(LeaseLost):
             self.runtime.reconcile(successor, self.venue)
 
+    def test_restart_failure_counter_pauses_after_five(self):
+        for expected in range(1, 7):
+            with self.runtime.worker_run(self.sid) as worker:
+                worker.failure_reason = "test_failure"
+            status = self.runtime.status(self.sid)
+            self.assertEqual(status["consecutive_failures"], min(expected, 5))
+            self.assertEqual(status["paused"], expected >= 5)
+            self.assertFalse(status["worker_active"])
+        self.assertEqual(status["pause_reason"], "repeated_failures")
+        with self.runtime.worker_run(self.sid):
+            pass
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 5)
+        self.runtime.set_paused(self.sid, False)
+        status = self.runtime.status(self.sid)
+        self.assertFalse(status["paused"])
+        self.assertEqual(status["consecutive_failures"], 0)
+
+    def test_worker_brake_preserves_stronger_pause(self):
+        for reason in ("balance_mismatch", "venue_mismatch"):
+            with self.subTest(reason=reason):
+                with self.runtime._transaction() as db:
+                    self.runtime._pause(db, self.sid, reason)
+                for _ in range(5):
+                    with self.runtime.worker_run(self.sid) as worker:
+                        worker.failure_reason = "test_failure"
+                status = self.runtime.status(self.sid)
+                self.assertEqual(status["pause_reason"], reason)
+                self.assertEqual(status["consecutive_failures"], 5)
+                with self.assertRaisesRegex(GuardError, "reconcile uncertainty"):
+                    self.runtime.set_paused(self.sid, False)
+
+    def test_contending_worker_does_not_count_or_clear_an_active_run(self):
+        with self.runtime.worker_run(self.sid):
+            with (
+                self.assertRaisesRegex(LeaseLost, "already running"),
+                PaperRuntime(DSN).worker_run(self.sid),
+            ):
+                self.fail("contender acquired the worker lock")
+            self.assertTrue(self.runtime.status(self.sid)["worker_active"])
+        status = self.runtime.status(self.sid)
+        self.assertFalse(status["worker_active"])
+        self.assertEqual(status["consecutive_failures"], 0)
+
+    def test_unclean_restart_counts_before_the_next_tick(self):
+        # A separate worker dies without any Python cleanup after committing
+        # its running marker. PostgreSQL releases its advisory lock on exit.
+        with self.runtime.worker_run(self.sid):
+            pass
+        for _ in range(4):
+            with self.runtime.worker_run(self.sid) as worker:
+                worker.failure_reason = "test_failure"
+        child = subprocess.run(
+            [sys.executable, "-c",
+             "import os, sys; from apps.agents.runtime import PaperRuntime\n"
+             "with PaperRuntime(os.environ['QBT_AGENTS_TEST_DSN']).worker_run(sys.argv[1]): os._exit(73)",
+             self.sid],
+            timeout=10,
+        )
+        self.assertEqual(child.returncode, 73)
+        self.assertTrue(self.runtime.status(self.sid)["worker_active"])
+        with self.runtime.worker_run(self.sid):
+            status = self.runtime.status(self.sid)
+            self.assertTrue(status["paused"])
+            self.assertEqual(status["pause_reason"], "repeated_failures")
+            self.assertEqual(status["consecutive_failures"], 5)
+        self.assertFalse(self.runtime.status(self.sid)["worker_active"])
+        failures = [r["payload"]["reason"] for r in self.runtime.journal(self.sid) if r["kind"] == "worker_failure"]
+        self.assertEqual(failures, ["test_failure"] * 4 + ["unclean_restart"])
+
     def test_crash_after_accept_recovers_without_resubmit(self):
         cid = self.queue("4")
         self.venue.failure = RuntimeError("simulate abrupt worker death after venue accepted")

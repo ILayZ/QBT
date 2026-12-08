@@ -12,6 +12,15 @@ CREATE TABLE IF NOT EXISTS agents_session (
     lease_until timestamptz,
     CHECK ((lease_owner IS NULL) = (lease_until IS NULL))
 );
+-- Durable restart-failure brake (#218-B1): how many consecutive abnormal
+-- worker exits this session has seen, and whether a worker is currently
+-- running. A restart that never exits cleanly leaves worker_active true,
+-- so the next start can count it even if the dying process recorded nothing.
+ALTER TABLE agents_session
+    ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0
+        CHECK (consecutive_failures >= 0);
+ALTER TABLE agents_session
+    ADD COLUMN IF NOT EXISTS worker_active boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS agents_order (
     client_id text PRIMARY KEY,
     session_id text NOT NULL REFERENCES agents_session(session_id),

@@ -41,7 +41,9 @@ hash-locked driver versions.
 The supervisor leases a single fixture session, drives one 10-unit simulated
 limit order and reconciles across restarts. Its healthcheck requires a fresh
 heartbeat written only after a successful runtime cycle; an intentional pause
-still allows heartbeats and reconciliation. The operator pause prevents new
+still allows heartbeats and reconciliation. The restart brake marks the
+service unhealthy but leaves reconciliation running; it will not resume
+automatically. The operator pause prevents new
 orders, but does not auto-cancel or liquidate existing positions. The fixture
 has no autonomous strategy, market feed or exposed API.
 
