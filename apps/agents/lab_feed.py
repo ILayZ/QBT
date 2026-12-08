@@ -25,6 +25,7 @@ FIXTURE_MODEL = "fixture-2030-01-01"
 HOST = "api.kraken.com"
 PATH = "/0/public/OHLC?pair=XBTUSD&interval=60"
 PAIR_KEYS = {"XXBTZUSD", "XBTUSD"}
+RETRYABLE_ERRORS = frozenset({"EAPI:Rate limit exceeded", "EService:Unavailable", "EService:Busy"})
 MAX_RESPONSE = 262_144
 TRY_LIMIT = 3
 FEED_TIMEOUT = 5.0
@@ -79,10 +80,16 @@ def _observation(response: gateway.HttpResponse, opening: datetime, closing: dat
     if len(response.body) > MAX_RESPONSE:
         raise FeedError("oversized_response")
     try:
-        payload = forward._object(load_json(response.body.decode("utf-8")), {"error", "result"}, "OHLC")
-        if payload["error"] != []:
-            raise FeedError("upstream_error")
-        content = payload["result"]
+        payload = load_json(response.body.decode("utf-8"))
+        if not isinstance(payload, dict) or set(payload) not in ({"error"}, {"error", "result"}):
+            raise FeedError("invalid_payload")
+        errors = payload["error"]
+        if not isinstance(errors, list) or not all(isinstance(item, str) for item in errors):
+            raise FeedError("invalid_payload")
+        if errors:
+            retryable = all(item in RETRYABLE_ERRORS for item in errors)
+            raise FeedError("upstream_unavailable" if retryable else "upstream_error", retryable=retryable)
+        content = payload.get("result")
         if not isinstance(content, dict) or type(content.get("last")) is not int:
             raise FeedError("invalid_payload")
         keys = set(content) - {"last"}
@@ -138,8 +145,13 @@ def _next(path: Path) -> tuple[dict, str, int, str | None]:
         row = conn.execute("SELECT receipt FROM collector_attempt WHERE slot=?", (slot,)).fetchone()
         prior = None
         if row is not None:
-            prior = load_json(row[0].decode("ascii"))["state"]
-            if prior not in ("failed", "reserved"):
+            receipt = load_json(row[0].decode("ascii"))
+            state = receipt["state"]
+            if state == "reserved":
+                prior = "model_reserved"
+            elif state == "failed":
+                prior = "slot_expired" if receipt.get("failure") == "expired" else "model_failed"
+            else:
                 raise InvalidInput("inconsistent attempt state for next capture slot")
     return seal["plan"], origin, slot, prior
 
@@ -167,7 +179,7 @@ def tick(
     base["bar_open"] = forward._stamp(opening)
     now = forward._clock_utc(clock)
     if prior:
-        return {**base, "outcome": "model_failed" if prior == "failed" else "model_reserved"}
+        return {**base, "outcome": prior}
     if now >= deadline:
         return {**base, "outcome": "slot_expired"}
     if now < closing:
@@ -214,11 +226,12 @@ def tick(
                 if current_slot > slot:
                     return {**base, "outcome": "already_captured"}
                 if current_prior:
-                    return {**base, "outcome": "model_failed" if current_prior == "failed" else "model_reserved"}
+                    return {**base, "outcome": current_prior}
                 raise
             if receipt["state"] == "failed":
-                return {**base, "outcome": "model_failed", "feed_attempts": attempt,
-                        "model_reason": receipt["failure"]}
+                reason = receipt["failure"]
+                return {**base, "outcome": "slot_expired" if reason == "expired" else "model_failed",
+                        "feed_attempts": attempt, "model_reason": reason}
             return {**base, "outcome": "captured", "feed_attempts": attempt,
                     "record_sha256": receipt["record_sha256"]}
         remaining = (deadline - forward._clock_utc(clock)).total_seconds()

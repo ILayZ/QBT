@@ -123,6 +123,64 @@ class FeedRunnerTests(unittest.TestCase):
         self.assertEqual(self.tick(model_transport=self.fake_model)["slot"], 1)
         self.assertEqual(len(self.model_calls), 2)
 
+    def test_http_200_kraken_errors_retry_only_when_all_are_recognized_transient(self):
+        self.initialize()
+        self.at_close(0)
+        calls = []
+
+        def mixed_errors(epoch, timeout):
+            calls.append(epoch)
+            return HttpResponse(200, json_bytes({"error": ["EService:Unavailable", "EGeneral:Secret"]}))
+
+        result = self.tick(feed_transport=mixed_errors, model_transport=self.fake_model)
+        self.assertEqual((result["outcome"], result["feed_reason"], len(calls)),
+                         ("feed_unavailable", "upstream_error", 1))
+        self.assertNotIn("Secret", str(result))
+        self.assertEqual(collector.audit(self.path)["attempts"], [])
+        transient = iter(["EAPI:Rate limit exceeded", "EService:Unavailable"])
+
+        def recovering(epoch, timeout):
+            error = next(transient, None)
+            if error is not None:
+                return HttpResponse(200, json_bytes({"error": [error]}))
+            return feed._fixture_get(epoch, timeout)
+
+        sleeps = []
+        result = self.tick(feed_transport=recovering, model_transport=self.fake_model, sleep=sleeps.append)
+        self.assertEqual((result["outcome"], result["feed_attempts"]), ("captured", 3))
+        self.assertEqual(sleeps, [feed.RETRY_DELAY] * 2)
+        self.assertEqual(len(self.model_calls), 1)
+
+    def test_transport_deadline_stops_tick_without_restarting_read(self):
+        self.initialize()
+        self.at_close(0)
+        calls = []
+
+        def deadline(*args):
+            calls.append(args)
+            raise feed.FeedError("transport_deadline")
+
+        result = self.tick(feed_transport=deadline, model_transport=self.fake_model)
+        self.assertEqual((result["outcome"], result["feed_reason"], len(calls)),
+                         ("feed_unavailable", "transport_deadline", 1))
+        self.assertEqual(collector.audit(self.path)["attempts"], [])
+        self.assertEqual(self.tick(model_transport=self.fake_model)["outcome"], "captured")
+
+    def test_deadline_after_reservation_is_expiry_and_is_not_retried(self):
+        self.initialize()
+        self.at_close(0)
+        opened = self.now
+        expired = START + STEP * 2
+        times = iter([opened] * 4 + [expired] * 2)
+        result = feed.tick(self.path, PROMPT, fixture=True, clock=lambda: next(times),
+                           model_transport=self.fake_model)
+        self.assertEqual((result["outcome"], result["model_reason"]), ("slot_expired", "expired"))
+        self.assertEqual(self.model_calls, [])
+        self.assertEqual(collector.audit(self.path)["attempts"][0]["failure"], "expired")
+        self.at_close(1)
+        self.assertEqual(self.tick(model_transport=self.fake_model)["outcome"], "slot_expired")
+        self.assertEqual(self.model_calls, [])
+
     def test_model_failure_remains_terminal_after_restarts(self):
         self.initialize()
         self.at_close(0)

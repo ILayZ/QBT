@@ -51,9 +51,12 @@ is fetched by direct TLS, without credentials or redirects. The adapter
 rejects the wrong pair/slot and never consumes Kraken's last, uncommitted row.
 It sends only the six collector fields; no unrelated OHLC rows, payloads or
 headers are logged. The journal's receipt window is close-inclusive, next
-close-exclusive. Feed checks can retry up to three reads within the tick
-(5 seconds per read, 1 second between retryable failures); later timer
-invocations may try an unattempted slot before expiry. Model calls are never
+close-exclusive. A tick makes up to three feed reads (at most 5 seconds
+per read, 1 second between retryable failures). This includes known temporary
+[Kraken API errors](https://support.kraken.com/articles/360001491786-api-error-messages)
+returned in an HTTP 200 response. A hard transport deadline stops the current
+tick without an immediate retry because the read may still be in flight.
+A later timer invocation may try the unattempted slot before expiry. Model calls are never
 retried by this runner. Neither a feed error nor a model failure makes a
 synthetic DEFER. No real feed or paid provider was used to verify this PR.
 
@@ -70,7 +73,7 @@ for each slot separately from transient feed diagnostics.
 | --- | --- | --- |
 | 0 | `waiting_for_close`, `captured`, `already_captured`, `complete` | On `complete`, stop the timer and export. |
 | 2 | Invalid setup or unreadable journal | Check plan, prompt, collector configuration and local permissions. |
-| 3 | `slot_expired`, `model_failed`, `model_reserved` | Stop the timer. Audit; never resume/backfill that slot. A reserved request may have been charged. |
+| 3 | `slot_expired`, `model_failed`, `model_reserved` | Stop the timer. Audit; never resume/backfill that slot. For a recorded attempt, inspect the receipt before assuming no provider charge. |
 | 4 | `feed_unavailable` | Inspect the sanitized reason; the next tick may retry while the slot is open. |
 
 An invocation overlapping an active collector can see `model_reserved`, not
