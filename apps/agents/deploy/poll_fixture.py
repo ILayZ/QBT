@@ -71,7 +71,9 @@ def fixtures():
 def update_heartbeat(marker, event):
     """Report worker liveness without persisting any tick payload fields."""
     if event["event"] == "tick_result":
-        beat(marker, paused=event["reason"] == "paused")
+        reason = event["reason"]
+        beat(marker, paused=reason in {"paused", "balance_reconciled", "repeated_failures"},
+             braked=reason == "repeated_failures")
     else:
         marker.unlink(missing_ok=True)
 

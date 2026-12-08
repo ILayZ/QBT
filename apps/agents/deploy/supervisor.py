@@ -14,7 +14,7 @@ from threading import Event
 from urllib.parse import quote
 from uuid import uuid4
 
-from ..runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
+from ..runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig, restart_braked
 from .fake_venue import FakeVenue
 
 CONFIG = SessionConfig("TEST", Decimal("100"), Decimal("10"))
@@ -51,9 +51,11 @@ def prepare(runtime: PaperRuntime, session: str):
     runtime.create_session(session, CONFIG)
 
 
-def beat(path: Path, paused: bool):
+def beat(path: Path, paused: bool, *, braked: bool = False):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"beat_epoch": time.time(), "mode": "fake-paper", "paused": paused}))
+    tmp.write_text(json.dumps({
+        "beat_epoch": time.time(), "mode": "fake-paper", "paused": paused, "restart_braked": braked,
+    }))
     tmp.replace(path)
 
 
@@ -61,7 +63,10 @@ def healthy(path: Path, now: float | None = None) -> bool:
     try:
         current = time.time() if now is None else now
         result = json.loads(path.read_text())
-        return result["mode"] == "fake-paper" and 0 <= current - result["beat_epoch"] < LEASE_TTL
+        return (
+            result["mode"] == "fake-paper" and result["restart_braked"] is False
+            and 0 <= current - result["beat_epoch"] < LEASE_TTL
+        )
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
@@ -104,9 +109,8 @@ def _supervise_worker(runtime, directory, session, worker):
                         if not runtime.status(session)["paused"]:
                             raise
                 runtime.dispatch_one(lease, venue)
-                paused = runtime.status(session)["paused"]
-                worker.healthy()
-                beat(marker, paused)
+                current = runtime.status(session)
+                beat(marker, current["paused"], braked=restart_braked(current))
             except LeaseLost:
                 lease = None
                 marker.unlink(missing_ok=True)

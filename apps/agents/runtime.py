@@ -155,25 +155,20 @@ class Lease:
     epoch: int
 
 
+def restart_braked(session: dict) -> bool:
+    return session["paused"] and session["consecutive_failures"] >= MAX_RESTART_FAILURES
+
+
 class _WorkerRun:
-    def __init__(self, db, sid: str):
+    def __init__(self, db):
         self._db = db
-        self._sid = sid
         self.failure_reason: str | None = None
+        self.reset_on_clean_exit = True
 
     def check(self) -> None:
         # Probe the same connection that owns the worker lock before a tick.
         with self._db.transaction():
             self._db.execute("SELECT 1")
-
-    def healthy(self) -> None:
-        with self._db.transaction():
-            self._db.execute(
-                "UPDATE agents_session SET consecutive_failures=0 "
-                "WHERE session_id=%s AND NOT paused AND consecutive_failures<>0",
-                (self._sid,),
-            )
-
 
 class PaperRuntime:
     """Store operator state and drive one paper session using a fenced lease."""
@@ -312,7 +307,7 @@ class PaperRuntime:
                 self._record_worker_failure(db, sid, "unclean_restart")
             db.execute("UPDATE agents_session SET worker_active=true WHERE session_id=%s", (sid,))
             db.commit()
-            worker = _WorkerRun(db, sid)
+            worker = _WorkerRun(db)
             try:
                 yield worker
             except BaseException as error:
@@ -321,20 +316,28 @@ class PaperRuntime:
                 )
                 reason = None if clean else "worker_error"
                 try:
-                    self._finish_worker(db, sid, reason)
+                    self._finish_worker(db, sid, reason, reset=clean and worker.reset_on_clean_exit)
                 except Exception:
                     # Preserve the original exception. A failed exit commit
                     # leaves the marker for the next owner to count.
                     pass
                 raise
             else:
-                self._finish_worker(db, sid, worker.failure_reason)
+                self._finish_worker(
+                    db, sid, worker.failure_reason,
+                    reset=worker.failure_reason is None and worker.reset_on_clean_exit,
+                )
 
-    def _finish_worker(self, db, sid: str, reason: str | None) -> None:
+    def _finish_worker(self, db, sid: str, reason: str | None, *, reset: bool) -> None:
         with db.transaction():
             if reason is not None:
                 self._record_worker_failure(db, sid, reason)
-            db.execute("UPDATE agents_session SET worker_active=false WHERE session_id=%s", (sid,))
+            # Never forgive a crash streak mid-run, or erase evidence while paused.
+            db.execute(
+                "UPDATE agents_session SET worker_active=false, consecutive_failures="
+                "CASE WHEN %s AND NOT paused THEN 0 ELSE consecutive_failures END WHERE session_id=%s",
+                (reset, sid),
+            )
 
     def status(self, session_id: str) -> dict:
         with self._transaction() as db:

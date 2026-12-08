@@ -176,8 +176,8 @@ class RuntimePostgresTests(unittest.TestCase):
             self.assertEqual(status["paused"], expected >= 5)
             self.assertFalse(status["worker_active"])
         self.assertEqual(status["pause_reason"], "repeated_failures")
-        with self.runtime.worker_run(self.sid) as worker:
-            worker.healthy()
+        with self.runtime.worker_run(self.sid):
+            pass
         self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 5)
         self.runtime.set_paused(self.sid, False)
         status = self.runtime.status(self.sid)

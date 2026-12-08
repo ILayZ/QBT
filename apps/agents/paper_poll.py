@@ -15,7 +15,7 @@ from .alpaca import AlpacaMarketData, AlpacaPaper
 from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
-from .runtime import GuardError, Lease, LeaseLost, PaperRuntime
+from .runtime import GuardError, Lease, LeaseLost, PaperRuntime, restart_braked
 from .venue_contract import VenueRejected, VenueUnavailable
 
 EXIT_CONFIG = 2
@@ -49,10 +49,11 @@ def poll_once(
                 return _unavailable()
             if cap.account_id != cfg["paper_account_id"]:
                 raise GuardError("paper-account identity does not match the session")
-            if runtime.reconcile_balances(lease, cap.cash, position):
+            matched = runtime.reconcile_balances(lease, cap.cash, position)
+            if matched and not restart_braked(session):
                 # Verification makes manual resume possible; never auto-resume.
                 return CycleResult("waiting", "balance_reconciled")
-        return CycleResult("waiting", "paused")
+        return CycleResult("waiting", "repeated_failures" if restart_braked(session) else "paused")
     if pending:
         return CycleResult("waiting", "outbox_or_order_pending")
     try:
@@ -165,7 +166,6 @@ def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_
                 problem = (result.error_class, "Paper venue or market data unavailable.")
             else:
                 problem = None
-                worker.healthy()
                 event = asdict(result)
                 event.pop("error_class")
                 emit(json.dumps({"tick": tick, "event": "tick_result", **event}))
@@ -184,7 +184,10 @@ def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_
             delay = max(interval_seconds, min(300, interval_seconds * (2 ** min(6, failures))))
             sleeper(delay)
     if failures:
-        if not only_contention:
+        if only_contention:
+            # Lost leases alone neither trip the brake nor forgive prior failures.
+            worker.reset_on_clean_exit = False
+        else:
             worker.failure_reason = "consecutive_tick_failures"
         return EXIT_UNHEALTHY
     return 0
@@ -261,7 +264,11 @@ def main() -> None:
         parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
         runtime = make_poll_runtime(dsn)
-        config = runtime.status(args.session)["config"]
+        session = runtime.status(args.session)
+        if not {"consecutive_failures", "worker_active"} <= session.keys():
+            # Upgrade an existing dedicated database before opening any provider clients.
+            runtime.initialize()
+        config = session["config"]
         account = config.get("paper_account_id")
         if not account:
             raise GuardError
