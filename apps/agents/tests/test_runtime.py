@@ -167,6 +167,43 @@ class RuntimePostgresTests(unittest.TestCase):
         with self.assertRaises(LeaseLost):
             self.runtime.reconcile(successor, self.venue)
 
+    def test_restart_failure_counter_pauses_after_five(self):
+        # #218-B1: the brake is durable in Postgres, not in process memory.
+        for expected in (1, 2, 3, 4):
+            outcome = self.runtime.record_worker_failure(self.sid, reason="supervisor_error")
+            self.assertEqual(outcome, {"consecutive_failures": expected, "paused": False})
+            self.assertFalse(self.runtime.status(self.sid)["paused"])
+        outcome = self.runtime.record_worker_failure(self.sid, reason="supervisor_error")
+        self.assertEqual(outcome, {"consecutive_failures": 5, "paused": True})
+        status = self.runtime.status(self.sid)
+        self.assertTrue(status["paused"])
+        self.assertEqual(status["pause_reason"], "repeated_failures")
+        self.assertEqual(
+            [x["kind"] for x in self.runtime.journal(self.sid)].count("worker_failure"), 5,
+        )
+        # A paused session keeps its counter until an explicit resume.
+        self.runtime.record_worker_success(self.sid)
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 5)
+        self.runtime.set_paused(self.sid, False)
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+        self.runtime.record_worker_success(self.sid)
+        self.assertEqual(self.runtime.status(self.sid)["consecutive_failures"], 0)
+
+    def test_unclean_restart_counts_as_a_failure(self):
+        # #218-B1: a worker killed without an exit path leaves worker_active
+        # true, so the next start counts the restart even though the dying
+        # process recorded nothing.
+        self.runtime.note_worker_start(self.sid)
+        self.assertTrue(self.runtime.status(self.sid)["worker_active"])
+        outcome = self.runtime.note_worker_start(self.sid)
+        self.assertEqual(outcome["consecutive_failures"], 1)
+        self.assertFalse(outcome["paused"])
+        self.runtime.note_worker_exit(self.sid)
+        self.assertFalse(self.runtime.status(self.sid)["worker_active"])
+        outcome = self.runtime.note_worker_start(self.sid)
+        self.assertEqual(outcome["consecutive_failures"], 1)
+        self.runtime.note_worker_exit(self.sid)
+
     def test_crash_after_accept_recovers_without_resubmit(self):
         cid = self.queue("4")
         self.venue.failure = RuntimeError("simulate abrupt worker death after venue accepted")
