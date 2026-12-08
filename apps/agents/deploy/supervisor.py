@@ -71,6 +71,15 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
     marker = directory / "heartbeat.json"
     marker.unlink(missing_ok=True)
     prepare(runtime, session)
+    # Restart-then-pause brake (#218-B1): a previous run that never exited
+    # cleanly counts as one durable failure here, and this run's abnormal
+    # exit counts in the except path below. The counter lives in Postgres,
+    # so restarting the process cannot reset it. Best-effort only: a
+    # database outage must not mask the supervisor's own startup failure.
+    try:
+        runtime.note_worker_start(session)
+    except Exception:
+        pass
     venue = FakeVenue(directory / "supervisor-venue.sqlite")
     owner = f"supervisor-{uuid4().hex}"
     stopped = Event()
@@ -98,10 +107,27 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
                         if not runtime.status(session)["paused"]:
                             raise
                 runtime.dispatch_one(lease, venue)
-                beat(marker, runtime.status(session)["paused"])
+                paused = runtime.status(session)["paused"]
+                beat(marker, paused)
+                if not paused:
+                    # A healthy iteration resets the consecutive-failure
+                    # counter; only abnormal exits accumulate towards pause.
+                    try:
+                        runtime.record_worker_success(session)
+                    except Exception:
+                        pass
             except LeaseLost:
                 lease = None
                 marker.unlink(missing_ok=True)
+            except Exception:
+                # Record the abnormal exit durably, then die so the process
+                # supervisor restarts us; the pause decision is made in
+                # Postgres, not in this process's memory.
+                try:
+                    runtime.record_worker_failure(session, reason="supervisor_error")
+                except Exception:
+                    pass
+                raise
             stopped.wait(POLL_SECONDS)
     finally:
         marker.unlink(missing_ok=True)
@@ -110,6 +136,10 @@ def supervise(runtime: PaperRuntime, directory: Path, session: str):
                 runtime.release(lease)
             except LeaseLost:
                 pass
+        try:
+            runtime.note_worker_exit(session)
+        except Exception:
+            pass
 
 
 class CrashAfterAcceptVenue(FakeVenue):
