@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Thread
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -18,6 +20,7 @@ _PAPER = "https://paper-api.alpaca.markets"
 _DATA = "https://data.alpaca.markets"
 _MAX_RESPONSE = 1_048_576
 _TIMEOUT = 8
+_IN_FLIGHT = BoundedSemaphore(1)
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.]{0,14}")
 _SPOT = re.compile(r"[A-Z][A-Z0-9]{0,11}/USD")
 _ORDER_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
@@ -41,6 +44,39 @@ class Transport(Protocol):
 
 def _transport(method: str, url: str, headers: Mapping[str, str],
                body: bytes | None) -> tuple[int, bytes]:
+    """Bound caller wait across DNS, TLS and reads, with no overlapping retries."""
+    if not _IN_FLIGHT.acquire(blocking=False):
+        raise VenueUnavailable("Previous Alpaca request has not finished")
+    result: Queue[tuple[int, bytes] | None] = Queue(maxsize=1)
+
+    def exchange():
+        value = None
+        try:
+            value = _socket_transport(method, url, headers, body)
+        except Exception:
+            pass  # The worker must not print vendor exceptions or request data.
+        finally:
+            _IN_FLIGHT.release()
+            result.put_nowait(value)
+
+    try:
+        # Keep socket-level timeouts as well. If the total deadline expires,
+        # the caller must treat any write as ambiguous, not as known unsent.
+        Thread(target=exchange, name="qbt-alpaca", daemon=True).start()
+    except RuntimeError:
+        _IN_FLIGHT.release()
+        raise VenueUnavailable("Unable to start Alpaca transport") from None
+    try:
+        value = result.get(timeout=_TIMEOUT)
+    except Empty:
+        raise VenueUnavailable("Alpaca request exceeded its deadline") from None
+    if value is None:
+        raise VenueUnavailable("Alpaca transport unavailable")
+    return value
+
+
+def _socket_transport(method: str, url: str, headers: Mapping[str, str],
+                      body: bytes | None) -> tuple[int, bytes]:
     """Use TLS verification and never honor environmental proxies or redirects."""
     req = Request(url, data=body, headers=dict(headers), method=method)
     opener = build_opener(ProxyHandler({}), _NoRedirect())

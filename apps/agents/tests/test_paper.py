@@ -78,6 +78,44 @@ class OfflinePaperTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidInput, "bar dataset"):
             replay_paper(self.bars, "different", journal)
 
+    def test_external_digest_rejects_an_independently_replayable_rewrite(self):
+        from hashlib import sha256
+
+        original = run_paper(self.bars, self.digest, self.settings, self.script)
+        changed_settings = Settings.from_values("BTC-USD", "2000", "0.5")
+        rewritten = run_paper(self.bars, self.digest, changed_settings, self.script)
+        self.assertEqual(replay_paper(self.bars, self.digest, rewritten), rewritten)
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "journal.jsonl"
+            journal.write_bytes(rewritten)
+            args = ("replay", "--bars", BARS, "--journal", journal, "--expected-journal-sha256")
+            bad = cli(*args, sha256(original).hexdigest())
+            self.assertEqual((bad.returncode, bad.stdout), (2, b""))
+            self.assertIn(b"externally supplied SHA-256", bad.stderr)
+            valid = cli(*args, sha256(rewritten).hexdigest())
+            self.assertEqual((valid.returncode, valid.stdout), (0, rewritten))
+
+    def test_malformed_replay_is_invalid_input(self):
+        for raw in (b"\xff", b"{\n"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(InvalidInput, "invalid journal JSONL"):
+                replay_paper(self.bars, self.digest, raw)
+
+    def test_cli_rejects_oversized_input_before_parsing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            large = Path(tmp) / "large"
+            with large.open("wb") as file:
+                file.truncate(33 * 1024 * 1024)
+            args = ("run", "--symbol", "BTC-USD")
+            for command, label in (
+                ((*args, "--bars", large, "--decisions", DECISIONS), b"bars CSV"),
+                ((*args, "--bars", BARS, "--decisions", large), b"decisions JSON"),
+                (("replay", "--bars", BARS, "--journal", large), b"journal"),
+            ):
+                with self.subTest(label=label):
+                    result = cli(*command)
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    self.assertIn(label + b" exceeds the input size limit", result.stderr)
+
     def test_fractional_quantity_floors_and_cannot_overdraw(self):
         settings = Settings.from_values("XYZ-USD", "1", "1")
         script = ScriptedProvider.from_values(

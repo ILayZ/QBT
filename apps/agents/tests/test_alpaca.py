@@ -4,6 +4,7 @@ import json
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from threading import BoundedSemaphore, Event
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +25,34 @@ CRYPTO = {"symbol": "BTC/USD", "class": "crypto", "status": "active", "tradable"
 def raw_order(**fields):
     return {"id": "alpaca-1", "client_order_id": "paper-1", "symbol": "AAPL", "side": "buy", "qty": "2",
             "limit_price": "125", "filled_qty": "0", "filled_avg_price": None, "status": "accepted", **fields}
+
+
+class TransportDeadlineTests(unittest.TestCase):
+    def test_total_deadline_returns_ambiguous_without_overlapping_request(self):
+        started, release = Event(), Event()
+        slot = BoundedSemaphore(1)
+
+        def stalled(*_args):
+            started.set()
+            release.wait(5)
+            return 200, b"{}"
+
+        with (
+            patch("apps.agents.alpaca._socket_transport", side_effect=stalled) as socket_transport,
+            patch("apps.agents.alpaca._IN_FLIGHT", slot),
+            patch("apps.agents.alpaca._TIMEOUT", 0.1),
+        ):
+            try:
+                with self.assertRaisesRegex(VenueUnavailable, "deadline"):
+                    _transport("POST", "https://paper-api.alpaca.markets/v2/orders", {}, b"{}")
+                self.assertTrue(started.is_set())
+                with self.assertRaisesRegex(VenueUnavailable, "Previous"):
+                    _transport("POST", "https://paper-api.alpaca.markets/v2/orders", {}, b"{}")
+                self.assertEqual(socket_transport.call_count, 1)
+            finally:
+                release.set()
+                if slot.acquire(timeout=2):
+                    slot.release()
 
 
 class Fake:

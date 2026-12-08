@@ -343,8 +343,14 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._session(db, _identifier(session_id))
             orders = db.execute(
-                "SELECT client_id,state,side,quantity,limit_price,filled,venue_id,reconcile_needed "
-                "FROM agents_order WHERE session_id=%s ORDER BY client_id",
+                "SELECT o.client_id,o.state,o.side,o.quantity,o.limit_price,o.filled,o.venue_id,o.reconcile_needed,"
+                "c.recorded_at AS canceled_at,c.reason AS cancel_reason FROM agents_order o "
+                "LEFT JOIN LATERAL (SELECT j.recorded_at,coalesce(j.payload->>'reason','venue_reported') AS reason "
+                "FROM agents_journal j WHERE j.session_id=o.session_id AND j.payload->>'client_order_id'=o.client_id "
+                "AND (j.kind IN ('unsent_canceled','dispatch_unmarked') "
+                "OR (j.kind='venue_update' AND j.payload->>'state'='canceled')) "
+                "ORDER BY j.seq DESC LIMIT 1) c ON o.state='canceled' "
+                "WHERE o.session_id=%s ORDER BY o.client_id",
                 (session_id,),
             ).fetchall()
             active = db.execute(
@@ -394,10 +400,11 @@ class PaperRuntime:
         with self._transaction() as db:
             self._set_paused(db, self._session(db, sid), sid, paused)
 
-    def operator_set_paused(self, lease: Lease, paused: bool, *, operator: str) -> None:
-        sid, actor = lease.session_id, _identifier(operator)
+    def operator_set_paused(self, session_id: str, paused: bool, *, operator: str) -> None:
+        """Serialize emergency controls with dispatch without requiring the worker lease."""
+        sid, actor = _identifier(session_id), _identifier(operator)
         with self._transaction() as db:
-            session = self._fence(db, lease)
+            session = self._session(db, sid)
             self._set_paused(db, session, sid, paused)
             self._audit(db, sid, "operator_action", action="pause" if paused else "resume", operator=actor)
 
@@ -550,6 +557,11 @@ class PaperRuntime:
                 raise GuardError("observation identifier already has a non-executable decision")
             if session["paused"] or self._uncertain(db, sid):
                 raise GuardError("session paused or reconciliation required")
+            if db.execute(
+                "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
+                (sid, list(OPEN)),
+            ).fetchone():
+                raise GuardError("an active order already exists")
             if not self._fresh(session, observation.observed_at):
                 raise GuardError("observation is stale or future-dated")
             if qty * limit > Decimal(session["config"]["max_order_notional"]):

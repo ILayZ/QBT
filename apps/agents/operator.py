@@ -4,11 +4,20 @@ import argparse
 import json
 import os
 import sys
+from datetime import timezone
 from uuid import uuid4
 
 from .alpaca import AlpacaPaper
+from .paper import hash_bytes, json_bytes, verify_digest
 from .runtime import TERMINAL, GuardError, LeaseLost, PaperRuntime, _identifier
 from .venue_contract import VenueError
+
+
+def _find_order(session: dict, cid: str) -> dict:
+    order = next((row for row in session["orders"] if row["client_id"] == cid), None)
+    if order is None:
+        raise GuardError("unknown order")
+    return order
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,11 +26,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm-paper-only", action="store_true", required=True)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
+    journal = commands.add_parser("journal", help="fingerprint the durable journal through a sequence number")
+    journal.add_argument("--through-seq", type=int)
+    journal.add_argument("--expected-sha256")
     for action in ("cancel", "pause", "resume"):
         command = commands.add_parser(action)
         command.add_argument("--operator", required=True, help="non-secret operator identifier for the journal")
         if action == "cancel":
             command.add_argument("client_order_id")
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true", help="inspect only; no lease, write or venue call")
+            mode.add_argument("--confirm-cancel", metavar="CLIENT_ORDER_ID", help="repeat this exact order ID")
     args = parser.parse_args(argv)
     try:
         import psycopg
@@ -33,18 +48,44 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "status":
             print(json.dumps(runtime.status(args.session), default=str, sort_keys=True))
             return 0
+        if args.action == "journal":
+            if args.expected_sha256 is not None and args.through_seq is None:
+                raise GuardError("verification requires the externally recorded --through-seq")
+            rows = runtime.journal(args.session)
+            through = args.through_seq if args.through_seq is not None else (rows[-1]["seq"] if rows else 0)
+            prefix = [row for row in rows if row["seq"] <= through]
+            if through <= 0 or not prefix or prefix[-1]["seq"] != through:
+                raise GuardError("journal checkpoint sequence missing")
+            snapshot = {
+                "version": 1, "session": args.session, "through_seq": through,
+                "events": [{**row, "recorded_at": row["recorded_at"].astimezone(timezone.utc).isoformat()}
+                           for row in prefix],
+            }
+            contents = json_bytes(snapshot)
+            verify_digest(contents, args.expected_sha256)
+            print(json.dumps({"through_seq": through, "events": len(prefix), "sha256": hash_bytes(contents)}))
+            return 0
         actor = _identifier(args.operator)
+        if args.action in ("pause", "resume"):
+            runtime.operator_set_paused(args.session, args.action == "pause", operator=actor)
+            print(json.dumps({"session": args.session, "paused": args.action == "pause"}))
+            return 0
+        cid = _identifier(args.client_order_id)
+        if args.dry_run:
+            order = _find_order(runtime.status(args.session), cid)
+            state = order["state"]
+            action = ("noop" if state in TERMINAL else "blocked" if state == "uncertain" or order["reconcile_needed"]
+                      else "local_cancel" if state == "queued" else "venue_cancel")
+            print(json.dumps({"client_order_id": cid, "state": state, "dry_run": True, "action": action}))
+            return 0
+        if args.confirm_cancel != cid:
+            raise GuardError("confirmation must match the order identifier")
         owner = "operator-" + uuid4().hex
         lease = runtime.claim(args.session, owner, ttl_seconds=180)
         try:
-            if args.action in ("pause", "resume"):
-                runtime.operator_set_paused(lease, args.action == "pause", operator=actor)
-                print(json.dumps({"session": args.session, "paused": args.action == "pause"}))
-                return 0
-            cid = _identifier(args.client_order_id)
             session = runtime.status(args.session)
-            order = next((row for row in session["orders"] if row["client_id"] == cid), None)
-            if order is None or order["state"] == "uncertain":
+            order = _find_order(session, cid)
+            if order["state"] not in TERMINAL and (order["state"] == "uncertain" or order["reconcile_needed"]):
                 raise GuardError("reconcile dispatch before canceling")
             venue = None
             if order["state"] not in ("queued", *TERMINAL):

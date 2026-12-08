@@ -532,6 +532,58 @@ class RuntimePostgresTests(unittest.TestCase):
         self.runtime.reconcile(self.lease, self.venue)
         self.assertEqual(self.venue.cancellations, [])
 
+    def test_operator_pause_and_dry_run_work_while_worker_owns_lease(self):
+        cid = self.queue("4")
+        argv = ["--session", self.sid, "--confirm-paper-only"]
+        initial = self.runtime.journal(self.sid)
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), patch.object(operator, "AlpacaPaper") as venue:
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(operator.main([*argv, "cancel", cid, "--operator", "ops", "--dry-run"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["action"], "local_cancel")
+            self.assertEqual(self.runtime.journal(self.sid), initial)
+            self.assertEqual(operator.main([*argv, "cancel", cid, "--operator", "ops", "--confirm-cancel", "other"]), 2)
+            self.assertEqual(self.runtime.journal(self.sid), initial)
+            with redirect_stdout(StringIO()):
+                self.assertEqual(operator.main([*argv, "pause", "--operator", "ops"]), 0)
+                self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+                self.assertEqual(operator.main([*argv, "resume", "--operator", "ops"]), 0)
+            venue.assert_not_called()
+        self.assertEqual([x["payload"]["action"] for x in self.runtime.journal(self.sid)
+                          if x["kind"] == "operator_action"], ["pause", "resume"])
+
+    def test_anchored_journal_prefix_survives_append_but_detects_mutation(self):
+        self.queue("1")
+        argv = ["--session", self.sid, "--confirm-paper-only", "journal"]
+
+        def journal(*args):
+            with redirect_stdout(StringIO()) as out, patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}):
+                code = operator.main([*argv, *args])
+            return code, json.loads(out.getvalue()) if out.getvalue() else None
+
+        code, checkpoint = journal()
+        self.assertEqual(code, 0)
+        anchor = ["--through-seq", str(checkpoint["through_seq"]), "--expected-sha256", checkpoint["sha256"]]
+        self.runtime.set_paused(self.sid, True)
+        self.assertEqual(journal(*anchor), (0, checkpoint))
+        with self.runtime._transaction() as db:
+            db.execute("UPDATE agents_journal SET payload=payload || jsonb_build_object('altered',true) "
+                       "WHERE session_id=%s AND kind='queued'", (self.sid,))
+        self.assertEqual(journal(*anchor), (2, None))
+
+    def test_queue_rejects_second_active_order_even_when_assets_are_available(self):
+        first = self.queue("1")
+        for state in ("queued", "open"):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(GuardError, "active order"):
+                    self.queue("1", observation=self.obs("second"))
+                if state == "queued":
+                    self.runtime.dispatch_one(self.lease, self.venue)
+        self.assertTrue(self.runtime.cancel_order(self.lease, first, self.venue))
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual(order["cancel_reason"], "venue_reported")
+        self.assertIsNotNone(order["canceled_at"])
+        self.assertNotEqual(self.queue("1", observation=self.obs("second")), first)
+
     def test_operator_cli_cancel_queued_and_status_then_pause_resume(self):
         cid = self.queue("4")
         self.runtime.release(self.lease)
@@ -544,7 +596,7 @@ class RuntimePostgresTests(unittest.TestCase):
 
         self.assertEqual(run("status")["oldest_active_order"]["client_id"], cid)
         self.assertTrue(run("pause", "--operator", "incident-owner")["paused"])
-        self.assertTrue(run("cancel", cid, "--operator", "incident-owner")["canceled"])
+        self.assertTrue(run("cancel", cid, "--operator", "incident-owner", "--confirm-cancel", cid)["canceled"])
         self.assertFalse(run("resume", "--operator", "incident-owner")["paused"])
         self.assertIsNone(run("status")["oldest_active_order"])
         kinds = [(x["kind"], x["payload"].get("operator")) for x in self.runtime.journal(self.sid)]
@@ -563,7 +615,7 @@ class RuntimePostgresTests(unittest.TestCase):
             for state, cid in ids.items():
                 with self.subTest(state=state), redirect_stdout(StringIO()) as output:
                     rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                        "--operator", "incident-owner"])
+                                        "--operator", "incident-owner", "--confirm-cancel", cid])
                     self.assertEqual(rc, 0)
                     self.assertEqual(json.loads(output.getvalue()), {
                         "client_order_id": cid, "state": state, "canceled": state == "canceled",
@@ -599,7 +651,7 @@ class RuntimePostgresTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue):
             with redirect_stdout(StringIO()) as output:
                 rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                    "--operator", "incident-owner"])
+                                    "--operator", "incident-owner", "--confirm-cancel", cid])
         self.assertEqual(rc, 3)
         self.assertEqual(json.loads(output.getvalue()), {
             "client_order_id": cid, "state": "open", "canceled": False, "outcome": "unconfirmed",
@@ -618,7 +670,7 @@ class RuntimePostgresTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue) as adapter:
             with redirect_stdout(StringIO()) as output:
                 rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                    "--operator", "incident-owner"])
+                                    "--operator", "incident-owner", "--confirm-cancel", cid])
         self.assertEqual(rc, 0)
         result = json.loads(output.getvalue())
         self.assertTrue(result["canceled"])

@@ -237,5 +237,10 @@ def run_cycle(
             raise
         except GuardError:
             return halt("reject", "runtime_guard")
-    runtime.dispatch_one(lease, venue)
+    if runtime.dispatch_one(lease, venue) != cid:
+        after = runtime.status(session_id)
+        order = next((order for order in after["orders"] if order["client_id"] == cid), None)
+        if order is not None and order["state"] == "canceled":
+            return CycleResult("skipped", order.get("cancel_reason") or "canceled_before_submit", cid)
+        return CycleResult("waiting", "paused" if after["paused"] else "not_submitted", cid)
     return CycleResult("queued", "approved", cid)

@@ -104,17 +104,26 @@ reports the pause reason and the oldest active order's age in seconds. Age
 uses the database clock and the durable queue timestamp for queued orders,
 or the same dispatch marker as the TTL policy for dispatched orders.
 Without that journal timestamp the age is unknown. It does not require broker
-credentials. Stop the worker or wait for its lease to be released before a
-mutating operation.
+credentials. Pause and resume are audited and serialize with the session
+transaction without claiming the worker lease. They may wait for one in-flight
+venue request. Confirmed cancellation still requires the order-execution lease;
+wait for a bounded poll to release it, or stop a continuously leased staging
+worker. Dry run needs neither a lease nor broker credentials. Status derives
+`canceled_at` and `cancel_reason` from terminal evidence; missing evidence stays
+null. A broker observation is labeled `venue_reported`, not attributed to an
+operator merely because a cancel was attempted.
 
 ```sh
 op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }
 op status
 op pause --operator incident-owner
-op cancel CLIENT_ORDER_ID --operator incident-owner
+op cancel CLIENT_ORDER_ID --operator incident-owner --dry-run
+op cancel CLIENT_ORDER_ID --operator incident-owner --confirm-cancel CLIENT_ORDER_ID
 op resume --operator incident-owner
 ```
 
+Cancel always targets exactly one client order ID; there is no bulk cancel.
+Preview is informational, and execution re-reads state under a fenced lease.
 A queued order is canceled locally; a dispatched open order additionally
 requires the standard `QBT_ALPACA_PAPER_KEY` and `QBT_ALPACA_PAPER_SECRET` and
 the account ID pinned in the session. A cancellation is journaled before I/O;
@@ -147,3 +156,15 @@ No new decision is accepted while the order remains active. A failed or
 nonterminal cancel keeps the reservation and pauses the worker pending
 reconciliation; a valid terminal report accounts for any fills before freeing
 the unfilled quantity. Resuming a paused session remains explicit.
+
+## External journal checkpoints
+
+`op journal` prints a SHA-256 digest and the last sequence included. Store
+both outside PostgreSQL; later run
+`op journal --through-seq SEQ --expected-sha256 DIGEST` to verify the same
+prefix after further events have been appended. Sequence values are global
+database identities and can have gaps across sessions or rollbacks; do not
+infer deletion from them. Verification covers the versioned session ID,
+ordered sequence, UTC timestamp, event kinds and payloads up to the selected
+event. It does not certify later events, reconstruct a broker account, or
+protect against tampering before the checkpoint was recorded.

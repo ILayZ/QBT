@@ -80,6 +80,17 @@ class CycleTests(TestCase):
         self.assertEqual(self.run_with(p).reason, "already_decided")
         self.assertEqual(p.calls, 1)
 
+    def test_canceled_during_dispatch_is_not_reported_as_approved(self):
+        def cancel(_lease, _venue):
+            self.runtime.snapshot["orders"] = [
+                {"client_id": "fixture", "state": "canceled", "cancel_reason": "paused_before_submit"},
+            ]
+            return None
+
+        self.runtime.dispatch_one = cancel
+        result = self.run_with(Policy({"action": "target_weight", "weight": "0.4"}))
+        self.assertEqual((result.state, result.reason), ("skipped", "paused_before_submit"))
+
     def test_closed_stale_identity_and_mismatch_fail_before_provider(self):
         p = Policy({"action": "hold"})
         self.assertEqual(self.run_with(p, replace(self.market, market_open=False)).reason, "market_closed")
