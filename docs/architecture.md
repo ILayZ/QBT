@@ -50,9 +50,10 @@ passed both cross-version round-trip tests.
 Parquet output stores timestamps as whole milliseconds, the unit legacy
 readers expect. Parquet input may carry finer units, so writing a series with a
 sub-millisecond or leap-second timestamp fails with the bar position before the
-output file is created or truncated. QBT never rounds such timestamps or
-rewrites source files; keep the original file or reduce precision explicitly
-upstream.
+output file is created or truncated. A rejected write leaves the destination
+and the source untouched and never rounds the timestamps; keep the original
+file or reduce precision explicitly upstream. An accepted write still creates
+or replaces its destination path.
 
 Parquet input is capped at 10 million rows per file (about 19 years of
 one-minute bars). CSV has no equivalent row cap. Both loaders reject

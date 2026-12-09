@@ -82,8 +82,12 @@ fn signed_zero_matches_legacy_fixture_hashes() -> Result<()> {
 
 #[test]
 fn parquet_output_preserves_bar_hashes_or_rejects_precision_loss() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("qbt-precision-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("qbt-precision-{}-{nonce}", std::process::id()));
+    // Exclusive creation keeps the fixture isolated from leftovers of earlier runs.
+    std::fs::create_dir(&dir)?;
     let result = (|| {
         let header = "timestamp,open,high,low,close,volume\n";
         let aligned = dir.join("aligned.csv");
