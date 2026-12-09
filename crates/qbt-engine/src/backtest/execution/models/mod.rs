@@ -105,8 +105,14 @@ impl NextOpenExecution {
     }
 
     /// Whether the per-fill minimum stops a fill worth `notional` before fees.
+    ///
+    /// The comparison allows a relative rounding tolerance: a carried sell quantity is a
+    /// difference of floats, so a remainder worth exactly the minimum can price a hair
+    /// below it (100/9 - 10 units at 9 is 9.999999999999996, not 10) and would otherwise
+    /// be blocked at every open until it expires, stranding the position.
     fn blocks_fill(&self, notional: f64, minimum: f64) -> bool {
-        self.min_notional_scope == MinNotionalScope::Fill && notional < minimum
+        const TOLERANCE: f64 = 1e-9;
+        self.min_notional_scope == MinNotionalScope::Fill && notional < minimum * (1.0 - TOLERANCE)
     }
 
     /// Whether a carried remainder can never produce a fill that meets the per-fill minimum.

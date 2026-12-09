@@ -664,6 +664,84 @@ fn per_fill_minimum_applies_to_carried_sells_at_their_execution_price() {
 }
 
 #[test]
+fn per_fill_minimum_blocks_a_small_partial_fill_of_a_fresh_sell_and_carries_it_whole() {
+    // Buy 10 units at 10, then sell the whole position (worth 100, so the order meets the
+    // minimum) into 1, 1 and 10 units of liquidity.
+    let series = tape(&[
+        (10.0, 100.0),
+        (10.0, 1.0),
+        (10.0, 1.0),
+        (10.0, 10.0),
+        (10.0, 10.0),
+    ]);
+    let signals = vec![BUY, SELL];
+    let (ledger, _) = Scoped::new(ORDER, 25.0).run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 2, "sell", "partial", 10.0, 1.0, 9910.0),
+            (1, 3, "sell", "partial", 10.0, 1.0, 9920.0),
+            (1, 4, "sell", "filled", 10.0, 8.0, 10_000.0),
+        ],
+    );
+    // The fresh sell's 1-unit fill is worth 10, so nothing executes and the whole position
+    // carries to the open that can take it in one fill.
+    let (ledger, result) = Scoped::new(FILL, 25.0).run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 4, "sell", "filled", 10.0, 10.0, 10_000.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(2));
+    // Under cancel the blocked fresh sell expires at its first open with the position intact.
+    let mut cancel = Scoped::new(FILL, 25.0);
+    cancel.remainder = Remainder::Cancel;
+    let (ledger, result) = cancel.run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 2, "sell", "expired", 10.0, 0.0, 9900.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(1));
+    // When the carry runs out before liquidity returns, the whole order expires unfilled.
+    let mut thin = series.clone();
+    thin.bars[3].volume = 1.0;
+    let (ledger, result) = Scoped::new(FILL, 25.0).run(&thin, signals);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 4, "sell", "expired", 10.0, 0.0, 9900.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(1));
+}
+
+#[test]
+fn per_fill_minimum_tolerates_rounding_in_a_carried_sell_worth_exactly_the_minimum() {
+    // 100/9 units bought at 9; selling 10 of them leaves 100/9 - 10, which prices at
+    // 9.999999999999996 rather than 10 and must still clear a minimum of 10.
+    let remainder = 100.0 / 9.0 - 10.0;
+    assert!(remainder * 9.0 < 10.0);
+    let series = tape(&[(9.0, 1000.0), (9.0, 10.0), (9.0, 1000.0), (9.0, 1000.0)]);
+    let (ledger, result) = Scoped::new(FILL, 10.0).run(&series, vec![BUY, SELL]);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 9.0, 100.0 / 9.0, 9900.0),
+            (1, 2, "sell", "partial", 9.0, 10.0, 9990.0),
+            (1, 3, "sell", "filled", 9.0, remainder, 10_000.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(3));
+}
+
+#[test]
 fn blocked_fill_leaves_the_daily_allowance_for_the_carried_order() {
     let series = tape(&[(10.0, 1.0), (10.0, 10.0), (10.0, 10.0), (10.0, 10.0)]);
     for (scope, expected) in [
