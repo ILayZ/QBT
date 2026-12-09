@@ -97,6 +97,40 @@ QBT_AGENTS_TEST_DSN=postgresql://qbt_agent@127.0.0.1/qbt_agents_test \
 Without a DSN, only pure policy tests run. No real venue or paper credentials
 are used by this test suite.
 
+## Recover an order that was durably prepared but never authorized
+
+Dispatch now commits a prepared order and its `dispatch_prepared` audit
+event before committing a separate `dispatch_marked` authorization. Only
+the invocation that commits authorization can send, after it rechecks the
+lease, pause, order state, and observation age under the session lock. A
+crash after preparation leaves the reserve intact. A worker that encounters
+such an order pauses without a venue lookup; it does not retry the decision.
+
+With the worker stopped or its lease released, inspect the status and
+journal. Pause the session if necessary. Then use the dedicated operator
+command with the same client order ID twice:
+
+```sh
+op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }
+op pause --operator incident-owner
+op resolve-unsent CLIENT_ORDER_ID --operator incident-owner --confirm-unsent CLIENT_ORDER_ID
+op status
+```
+
+This command uses no broker credentials or network calls to the broker. It
+requires a paused session, a current lease, a prepared row with no fills or
+venue ID, and a matching audit entry with no authorization or conflicting
+evidence. It retains the canceled order and decision ID, releases its
+reservation and records the operator and preparation sequence. It never
+resumes the session. Review balances and resume explicitly if appropriate.
+
+There is **no override** for a legacy uncertain row or a row with durable
+authorization, even if the worker actually died before the request. A
+missing broker order, elapsed time, and absence of an audit marker are not
+proof that a request could never reach the broker. Keep the reservation and
+use ordinary reconciliation. The worker's startup migration adds the
+nullable dispatch stage without converting older rows into prepared orders.
+
 ## Paper operator commands
 
 Use the PostgreSQL DSN of the dedicated agents database. The status command
@@ -150,7 +184,8 @@ client ID while the worker is stopped or has released its lease. It uses
 the same pinned paper account and credentials as cancellation. It applies
 only validated cumulative venue evidence, journals the operator and result,
 and never submits, cancels (including TTL), or resumes. A confirmed terminal
-order is a local no-op; an inconsistent terminal row still flagged for
+order is normally a local no-op; explicitly resolved orders are an exception
+as described below. An inconsistent terminal row still flagged for
 reconciliation returns 3 without clearing the flag. Rechecking an open order
 does perform another lookup, but the same cumulative fill is not booked twice.
 A matching open or terminal report returns 0 unless cancellation remains
@@ -159,6 +194,33 @@ returns 3 (`lookup_missing` or `lookup_unavailable`); unconfirmed evidence
 also returns 3. Invalid use or lease contention returns 2. The bounded
 lookup holds the session lock, so another worker or operator may have to
 wait for it to finish.
+
+For a prepared order, reconcile reports `known_unsent` (exit 3) without
+releasing the reservation; use the separate resolution workflow above.
+After resolution, an explicit reconcile of that same ID checks the pinned
+paper account. Any report about this provably unsent order quarantines the
+session without booking a fill; an unavailable lookup is not confirmation.
+The normal polling loop does not monitor these canceled IDs.
+
+**Quarantine runbook.** An unexpected report on a resolved ID trips
+`venue_mismatch`. Missing or contradictory local preparation evidence
+instead returns `dispatch_evidence_mismatch` (exit 3) without contacting
+the venue or releasing the reservation. Neither quarantine can be cleared
+with `resume`, a subsequent missing lookup, or a passing balance check.
+
+1. Keep the session paused and stop its worker. Save the session status,
+   affected IDs, journal fingerprint (with its sequence number), and a
+   database backup as incident evidence. Do not edit rows or the journal.
+2. For a venue mismatch, verify the pinned paper account and compare the
+   broker's order and fill history, balances, and positions with that
+   evidence. For an evidence mismatch, investigate the row and journal
+   against a trusted backup and externally saved fingerprint. Do not treat
+   an absent broker report as proof that the order was never authorized.
+3. There is no supported in-place recovery from either quarantine. Retain
+   the old session and its evidence. Only after resolving the discrepancy
+   and accounting for outstanding orders and fills should an operator
+   provision a fresh session with a verified clean dedicated paper account
+   and confirm starting balances and zero position before enabling its worker.
 
 A 404, a missing open order and a waiting period do not prove a timed-out
 submission will never appear. The order and its reservation stay unresolved

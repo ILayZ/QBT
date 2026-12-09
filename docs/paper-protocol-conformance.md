@@ -34,7 +34,7 @@ resume refusal during ambiguity and eventual manual resume after reconciliation.
 | Trace action | Runtime boundary | Model action or projection |
 | --- | --- | --- |
 | `claim`, `queue` | `claim()`, `queue()` under the session fence | `Claim`, `Queue` |
-| `mark_pause_cancel_unsent` | Interleave pause after the first real `dispatch_one()` transaction commits; inspect state before returning to the second transaction | `Mark → Pause → CancelKnownUnsent`. The real row appears `uncertain` at the intermediate checkpoint; the model has a distinct private `marked` phase. |
+| `mark_pause_cancel_unsent` | Interleave pause after the real authorization transaction commits; inspect state before entering the send transaction | `Mark → Pause → CancelKnownUnsent`. The real row appears `uncertain` at the intermediate checkpoint; the model has a distinct private `marked` phase. |
 | `crash_after_mark`, `crash_after_accept` | Raise between dispatch transactions, or have the fake venue accept then raise before an acknowledgement can be written | `Mark → CrashOrLoseLease`, or `Mark → Submit → VenueAccept → CrashOrLoseLease`. The process-local continuation is lost; the durable order and obligation survive. |
 | `takeover`, `stale_dispatch` | Expire only the test lease via the PostgreSQL clock, claim the successor, and exercise the old worker's guard | Lease loss, then `Claim`; stale dispatch is a refusal, not an enabled model transition. |
 | `timeout_before_accept`, `accept_late` | Fake submit times out before acceptance is visible, then accepts after a subsequent missing lookup | `Mark → Submit → Timeout → MissingLookup → VenueAccept`; no resend or released reservation. |
@@ -43,6 +43,9 @@ resume refusal during ambiguity and eventual manual resume after reconciliation.
 
 One case hides a lookup after acceptance; a separate case accepts after the
 missing lookup. Absence is never treated as proof the submit did not land. The
+corpus includes the preparation event in each exact journal expectation;
+pre-authorization recovery is tested separately in the PostgreSQL runtime
+suite because it has no counterpart in the TLA+ model. The conformance
 test does not clear an ambiguous reservation or mutate an order in SQL. It
 forces lease expiry only to avoid sleeps, and the pause hook runs after the
 real commit rather than mocking the transaction itself. Fake-venue reports

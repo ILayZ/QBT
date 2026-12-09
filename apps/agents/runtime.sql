@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS agents_order (
     reconcile_needed boolean NOT NULL DEFAULT false,
     UNIQUE (session_id, observation_id)
 );
+-- Old rows remain NULL: absence of a journal record is not proof of no send.
+ALTER TABLE agents_order
+    ADD COLUMN IF NOT EXISTS dispatch_stage text CHECK (dispatch_stage IN ('prepared', 'authorized'));
 CREATE TABLE IF NOT EXISTS agents_journal (
     seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id text NOT NULL REFERENCES agents_session(session_id),
@@ -56,3 +59,5 @@ CREATE INDEX IF NOT EXISTS agents_journal_cancel_evidence
     ON agents_journal(session_id, (payload->>'client_order_id'), seq DESC)
     WHERE kind IN ('unsent_canceled','dispatch_unmarked')
         OR (kind='venue_update' AND payload->>'state'='canceled');
+CREATE UNIQUE INDEX IF NOT EXISTS agents_journal_dispatch_preparation
+    ON agents_journal(session_id, (payload->>'client_order_id')) WHERE kind='dispatch_prepared';
