@@ -151,11 +151,15 @@ fn portfolio_manifest_replays_all_artifacts_and_names_the_modified_leg() -> Resu
     assert_eq!(summary["quote_currency"], "USD");
     assert_eq!(summary["legs"][0]["symbol"], "BTC");
     assert_eq!(summary["legs"][1]["symbol"], "ETH");
+    assert_eq!(summary["daily_buy_limit_scope"], "per_leg");
     assert!(dir.read("orders.csv")?.starts_with(
         "symbol,strategy,signal_time,execution_time,side,status,price,quantity,fee,cash\n"
     ));
     let html = dir.read("portfolio.html")?;
     assert!(html.contains("<h2>Legs</h2>"));
+    assert!(html.contains(
+        "<tr><td><b>Daily buy limit scope</b></td><td>Per leg (legs share cash)</td></tr>"
+    ));
     assert!(html.contains("<td>ETH</td><td>MomentumSMA</td>"));
     let final_quantity = summary["legs"][0]["final_quantity"].as_f64().unwrap();
     assert!(html.contains(&format!(
@@ -535,5 +539,16 @@ fn failed_output_staging_preserves_existing_artifacts_and_cleans_up() -> Result<
                 .starts_with(".qbt-portfolio-")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn portfolio_help_states_the_per_leg_daily_limit_scope() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_qbt"))
+        .args(["portfolio", "--help"])
+        .output()?;
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{help}");
+    assert!(help.contains("per-leg scope, not account-wide"), "{help}");
     Ok(())
 }

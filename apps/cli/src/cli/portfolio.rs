@@ -21,7 +21,9 @@ use crate::manifest::{PortfolioManifest, distinct_paths};
 #[derive(FromArgs)]
 #[argh(subcommand, name = "portfolio")]
 pub struct PortfolioArgs {
-    /// portfolio specification JSON path
+    /// portfolio specification JSON path; its budget.daily_limit caps each leg's buys per
+    /// UTC date separately (per-leg scope, not account-wide) while all legs share one cash
+    /// account
     #[argh(option)]
     spec: Option<PathBuf>,
     /// replay an existing portfolio manifest

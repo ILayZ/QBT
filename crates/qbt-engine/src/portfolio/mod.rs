@@ -1,4 +1,13 @@
 //! Multi-asset simulation on one shared cash account.
+//!
+//! # Daily buy budget scope
+//!
+//! Every leg spends from one shared cash balance, but `budget.daily_limit` is enforced
+//! **per leg**: each leg owns its execution model, which tracks its own spending per UTC
+//! date. Two legs may each spend up to the limit on the same day, so with a limit of 100
+//! and enough cash, two legs can each buy 80 (160 in total). Shared cash is the only
+//! account-wide constraint on buys. This is the legacy behaviour and the only scope
+//! supported; see [`PortfolioSpec::DAILY_BUY_LIMIT_SCOPE`].
 
 use crate::backtest::execution::{ExecutionModel, OpenContext};
 use crate::backtest::{
@@ -38,6 +47,9 @@ pub struct PortfolioSpec {
     pub version: u32,
     pub legs: Vec<Leg>,
     pub config: BacktestConfig,
+    /// Buy budget applied to each leg separately. `daily_limit` caps one leg's buys per UTC
+    /// date ([`Self::DAILY_BUY_LIMIT_SCOPE`]); it is not an account-wide cap, and legs
+    /// together may spend up to `daily_limit` times the number of legs if cash allows.
     #[serde(default)]
     pub budget: BuyBudget,
     #[serde(default)]
@@ -63,6 +75,9 @@ pub struct PortfolioResult {
 impl PortfolioSpec {
     pub const VERSION: u32 = 1;
     pub const MAX_LEGS: usize = 20;
+    /// Scope of `budget.daily_limit` in a portfolio: each leg has its own daily allowance,
+    /// reset on each new UTC date, while all legs draw on one shared cash balance.
+    pub const DAILY_BUY_LIMIT_SCOPE: &'static str = "per_leg";
 
     pub fn validate(&self, series: &[PriceSeries]) -> Result<()> {
         ensure!(
@@ -279,6 +294,8 @@ fn event_clock(series: &[PriceSeries]) -> Vec<DateTime<Utc>> {
     clock
 }
 
+/// One leg's simulation state. Its `model` keeps the leg's own daily buy spending, so
+/// `budget.daily_limit` applies per leg; only `cash` is shared between legs.
 struct LegState<'a> {
     strategy: &'a Strategy,
     series: &'a PriceSeries,
@@ -317,6 +334,7 @@ impl<'a> LegState<'a> {
             runtime,
             position_policy,
             has_allocation: allocation.is_some(),
+            // A model per leg: its daily spent counter is this leg's alone.
             model: config.execution.build(
                 config.trading_fee,
                 config.slippage,
@@ -345,6 +363,9 @@ impl<'a> LegState<'a> {
     }
 
     /// Run one phase of this leg's open: its leading sells, or the rest when `finish` is set.
+    ///
+    /// `budget` is the portfolio-wide spec, but the daily limit it carries is checked
+    /// against this leg's own spending; `cash` is the shared account balance.
     fn open(
         &mut self,
         finish: bool,
@@ -725,6 +746,55 @@ mod tests {
                 ("B", "buy", "insufficient_cash", 400.0),
             ]
         );
+        reconcile(&series_list, &out, &ledger);
+        Ok(())
+    }
+
+    #[test]
+    fn daily_limit_is_per_leg_not_account_wide() -> Result<()> {
+        // Two legs each buy 80 on the same UTC date under a daily limit of 100. Together they
+        // spend 160, which an account-wide cap would block, but the limit is per leg.
+        let rows = [(0, 100.0, 110.0), (1, 100.0, 110.0), (2, 100.0, 100.0)];
+        let series_list = [series("A", &rows), series("B", &rows)];
+        let mut portfolio_spec = spec(
+            vec![
+                ("A", bar_rule("AlphaRule", "close_above_open", 80.0)),
+                ("B", bar_rule("BetaRule", "close_above_open", 80.0)),
+            ],
+            1000.0,
+            0.0,
+            MissingBars::Error,
+        );
+        portfolio_spec.budget.daily_limit = Some(100.0);
+        assert_eq!(PortfolioSpec::DAILY_BUY_LIMIT_SCOPE, "per_leg");
+        let (out, ledger) = run(&portfolio_spec, &series_list)?;
+        let rows: Vec<_> = ledger
+            .iter()
+            .map(|(symbol, _, e)| (e.execution_time, symbol.as_str(), e.side, e.status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (hour(1), "A", "buy", "filled"),
+                (hour(1), "B", "buy", "filled"),
+                (hour(2), "A", "buy", "filled"),
+                (hour(2), "B", "buy", "filled"),
+            ]
+        );
+        // Both legs fill 80 at hour 1 (160 together), then each is cut to its own remaining
+        // allowance of 20 at hour 2, still on the same UTC date: 100 per leg, 200 in total.
+        let spent: Vec<_> = ledger
+            .iter()
+            .map(|(_, _, e)| e.price * e.quantity)
+            .collect();
+        for (actual, expected) in spent.iter().zip([80.0, 80.0, 20.0, 20.0]) {
+            near(*actual, expected);
+        }
+        for (_, _, event) in &ledger {
+            assert_eq!(event.execution_time.date_naive(), hour(0).date_naive());
+        }
+        near(ledger[1].2.cash, 840.0);
+        near(ledger[3].2.cash, 800.0);
         reconcile(&series_list, &out, &ledger);
         Ok(())
     }

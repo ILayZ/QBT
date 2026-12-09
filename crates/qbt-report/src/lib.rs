@@ -32,6 +32,9 @@ impl HtmlReport {
     }
 }
 
+/// How a portfolio report describes `budget.daily_limit`: enforced per leg, cash shared.
+pub const DAILY_BUY_LIMIT_SCOPE_LABEL: &str = "Per leg (legs share cash)";
+
 /// Data needed to render the report without access to the simulation.
 #[derive(Serialize, Deserialize)]
 pub struct ReportData {
@@ -176,6 +179,11 @@ impl ReportData {
         quote_currency: Option<&str>,
     ) -> Result<Self> {
         let mut report = Self::with_currency(std::slice::from_ref(result), false, quote_currency)?;
+        // Portfolio legs share cash, but each leg keeps its own daily buy allowance.
+        report.portfolios[0].rows.push((
+            "Daily buy limit scope".into(),
+            DAILY_BUY_LIMIT_SCOPE_LABEL.into(),
+        ));
         report.legs = legs
             .into_iter()
             .map(|(leg, strategy)| LegReport {
