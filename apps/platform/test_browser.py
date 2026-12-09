@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
@@ -12,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
+from parity_test_support import sample_comparison_artifacts
 from shared import BINARY, LOCAL_PROJECT_ID, connect
 
 pytestmark = [pytest.mark.db, pytest.mark.browser]
@@ -467,7 +469,8 @@ def run(playwright):
     expect(ledger).to_be_visible()
     with page.expect_download() as received:
         ledger.click()
-    assert Path(received.value.path()).read_bytes() == Path(".e2e/min.csv").read_bytes()
+    reference_ledger, _ = sample_comparison_artifacts()
+    assert Path(received.value.path()).read_bytes() == reference_ledger
     expect(page.get_by_role("link", name="Download HTML report")).to_be_visible()
     expect(page.get_by_role("link", name="Download replay manifest")).to_be_visible()
     comparison = page.get_by_role("region", name="Strategy comparison")
@@ -498,7 +501,7 @@ def run(playwright):
     expect(comparison.locator("#order-range")).to_contain_text("Orders 26–50 of")
     ledger_filter.select_option("DipDCA")
     expect(comparison.locator("#order-range")).to_contain_text("Orders 1–25 of")
-    with Path(".e2e/min.csv").open() as stream:
+    with StringIO(reference_ledger.decode("utf-8"), newline="") as stream:
         dip_orders = [row for row in csv.DictReader(stream) if row["strategy"] == "DipDCA"]
     reasons = {"filled": "Filled", "daily_limit": "Skipped · Daily limit",
                "below_min_notional": "Skipped · Below minimum order",

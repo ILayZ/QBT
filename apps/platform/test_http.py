@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 
 from migrations import MIGRATIONS
+from parity_test_support import sample_comparison_artifacts
 from shared import LOCAL_PROJECT_ID, JsonLogFormatter, connect
 from test_migrations import scratch_database
 
@@ -523,8 +524,9 @@ def main():
     files = status["artifacts"]
     with urlopen(BASE + files["orders.csv"], timeout=10) as response:
         assert response.headers["X-Content-Type-Options"] == "nosniff"
-    assert request(files["orders.csv"]) == Path(".e2e/min.csv").read_bytes()
-    assert request(files["report.html"]) == Path(".e2e/min.html").read_bytes()
+    reference_ledger, reference_report = sample_comparison_artifacts()
+    assert request(files["orders.csv"]) == reference_ledger
+    assert request(files["report.html"]) == reference_report
     assert json.loads(request(files["manifest.json"]))["spec"]["include_benchmarks"]
     summary = json.loads(request(files["summary.json"]))
     equity = json.loads(request(files["equity.json"]))
