@@ -13,15 +13,16 @@ model, not the Python, SQL, venue, accounting amounts, or trading strategy.
 - `Queue` and `Mark` model the durable queued row and the committed
   `dispatch_marked` transaction. `marked` is a private distinction in the
   spec: the actual row is already `uncertain`. `Submit` atomically models
-  the second `dispatch_one` transaction's authorization and the attempt at
-  the venue-call boundary. It reads a valid token and unpaused state, and
+  the invocation's attempt at the venue-call boundary after authorization. It reads a valid token and unpaused state, and
   requires the epoch that wrote the marker. In the runtime, the session row
   lock serializes pause/takeover and this call; subsequent pause does not
   revoke an attempt already authorized.
 - `CancelKnownUnsent` only applies within the marker-writing invocation's
   still-owned epoch, before it sends and after pause. It abstracts the
   `dispatch_unmarked` path. A crashed invocation loses this local knowledge;
-  takeover must never infer non-delivery from the journal marker alone.
+  takeover must never infer non-delivery after authorization. Before that
+  marker, a distinct persisted preparation stage can be resolved offline; this
+  pre-authorization recovery is outside the TLA+ model and tested in PostgreSQL.
 - `VenueAccept` can occur after lease loss or after a negative lookup.
   `CrashOrLoseLease` preserves the order's reservation on ambiguity; it does
   not itself synthesize an operator pause. `Timeout` and `MissingLookup`
@@ -54,7 +55,7 @@ inside each transaction:
 | --- | --- |
 | `Claim` | `claim()` advances the session epoch; `_fence()` checks ownership, epoch and expiry on worker transactions. |
 | `Queue` | `queue()` records a queued intent and reserves resources; amount and observation validation are abstracted away. |
-| `Mark`, `Submit` | The first and second transactions of `dispatch_one()`: commit `dispatch_marked`, then authorize and attempt `venue.submit()` under the session lock. |
+| `Mark`, `Submit` | Commit the durable authorization `dispatch_marked`, then attempt `venue.submit()` under the session lock. The preceding preparation transaction has no TLA+ action. |
 | `Pause`, `Resume` | `_set_paused()` paths; the model represents the outstanding ambiguity guard, not every quarantine or resume check. |
 | `CancelKnownUnsent` | The paused-before-submit `dispatch_unmarked` branch in the same `dispatch_one()` invocation. |
 | `CrashOrLoseLease`, `Timeout` | Loss of process-local ownership while the committed marker remains; or `VenueError` on submit and the `dispatch_uncertain` pause. No wall-clock durations or skew are modeled. |

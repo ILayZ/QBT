@@ -11,7 +11,7 @@
       "steps": [
         {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
         {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
-        {"action": "mark_pause_cancel_unsent", "marked": ["uncertain", true, true, 0, 0, ["dispatch_marked", "paused"]], "expect": ["canceled", false, true, 0, 0, ["dispatch_unmarked"]]},
+        {"action": "mark_pause_cancel_unsent", "marked": ["uncertain", true, true, 0, 0, ["dispatch_prepared", "dispatch_marked", "paused"]], "expect": ["canceled", false, true, 0, 0, ["dispatch_unmarked"]]},
         {"action": "resume", "expect": ["canceled", false, false, 0, 0, ["resumed"]]}
       ]
     },
@@ -20,7 +20,7 @@
       "steps": [
         {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
         {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
-        {"action": "crash_after_mark", "expect": ["uncertain", true, false, 0, 0, ["dispatch_marked"]]},
+        {"action": "crash_after_mark", "expect": ["uncertain", true, false, 0, 0, ["dispatch_prepared", "dispatch_marked"]]},
         {"action": "takeover", "expect": ["uncertain", true, false, 0, 0, []]},
         {"action": "stale_dispatch", "expect": ["uncertain", true, false, 0, 0, []]},
         {"action": "lookup_missing", "expect": ["uncertain", true, true, 0, 0, ["paused"]]},
@@ -33,7 +33,7 @@
       "steps": [
         {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
         {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
-        {"action": "crash_after_accept", "expect": ["uncertain", true, false, 1, 0, ["dispatch_marked"]]},
+        {"action": "crash_after_accept", "expect": ["uncertain", true, false, 1, 0, ["dispatch_prepared", "dispatch_marked"]]},
         {"action": "takeover", "expect": ["uncertain", true, false, 1, 0, []]},
         {"action": "lookup_missing", "expect": ["uncertain", true, true, 1, 0, ["paused"]]},
         {"action": "dispatch_blocked", "expect": ["uncertain", true, true, 1, 0, []]},
@@ -51,7 +51,7 @@
       "steps": [
         {"action": "claim", "expect": ["empty", false, false, 0, 0, []]},
         {"action": "queue", "expect": ["queued", true, false, 0, 0, ["queued"]]},
-        {"action": "timeout_before_accept", "expect": ["uncertain", true, true, 1, 0, ["dispatch_marked", "paused"]]},
+        {"action": "timeout_before_accept", "expect": ["uncertain", true, true, 1, 0, ["dispatch_prepared", "dispatch_marked", "paused"]]},
         {"action": "lookup_missing", "expect": ["uncertain", true, true, 1, 0, []]},
         {"action": "resume_refused", "expect": ["uncertain", true, true, 1, 0, []]},
         {"action": "dispatch_blocked", "expect": ["uncertain", true, true, 1, 0, []]},

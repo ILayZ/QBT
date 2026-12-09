@@ -126,17 +126,16 @@ class Replay:
     @contextmanager
     def after_marker(self, callback):
         original = self.runtime._transaction
-        intercept = False
+        commits = 0
 
         @contextmanager
         def interleave():
-            nonlocal intercept
+            nonlocal commits
             with original() as db:
                 yield db
-            if not intercept:
-                # The first dispatch transaction committed before this hook.
-                # Set the flag before the callback can start a transaction.
-                intercept = True
+            commits += 1
+            if commits == 2:
+                # The first commit prepares; the second authorizes send.
                 callback()
 
         with patch.object(self.runtime, "_transaction", interleave):

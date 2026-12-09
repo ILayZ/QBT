@@ -622,29 +622,32 @@ class PaperRuntime:
                 db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
                 self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
                 return None
-            db.execute("UPDATE agents_order SET state='uncertain' WHERE client_id=%s", (cid,))
-            self._audit(db, sid, "dispatch_marked", client_order_id=cid)
-        # Second transaction: retain the session lock while submitting, so
-        # pause/takeover cannot interleave with the irreversible venue call.
-        # The venue adapter is required to have a short network timeout.
+            db.execute("UPDATE agents_order SET state='uncertain',dispatch_stage='prepared' WHERE client_id=%s",
+                       (cid,))
+            self._audit(db, sid, "dispatch_prepared", client_order_id=cid, lease_epoch=lease.epoch)
+        # Preparation is durable but grants no permission to contact the venue.
+        # Only the preparing invocation can proceed through this second fence.
         with self._transaction() as db:
             session = self._fence(db, lease)
             current = self._find(db, sid, cid)
-            if current["state"] != "uncertain":
+            if current["state"] != "uncertain" or not self._preparation_seq(db, current):
                 return None
-            if session["paused"]:
-                # This same leased worker holds the second transaction and
-                # has not called submit. Cancel locally rather than leave a
-                # false ambiguity or send a stale decision after resume.
-                db.execute(
-                    "UPDATE agents_order SET state='canceled',reconcile_needed=false WHERE client_id=%s", (cid,),
-                )
-                self._audit(db, sid, "dispatch_unmarked", client_order_id=cid, reason="paused_before_submit",
-                            state="canceled")
+            if self._cancel_before_send(db, session, current):
                 return None
-            if not self._fresh(session, row["observed_at"]):
-                db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
-                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+            if current["reconcile_needed"]:
+                return None
+            db.execute("UPDATE agents_order SET dispatch_stage='authorized' WHERE client_id=%s", (cid,))
+            self._audit(db, sid, "dispatch_marked", client_order_id=cid)
+        # Only after the authorization commits may this invocation send.
+        # Keep the session lock across the bounded request, as before.
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            current = self._find(db, sid, cid)
+            if current["state"] != "uncertain" or current["dispatch_stage"] != "authorized":
+                return None
+            if self._cancel_before_send(db, session, current):
+                return None
+            if current["reconcile_needed"]:
                 return None
             order = self._order(session, current)
             try:
@@ -658,6 +661,56 @@ class PaperRuntime:
             self._fence(db, lease)
             self._apply(db, session, current, reply)
         return cid
+
+    def _cancel_before_send(self, db, session, row) -> bool:
+        sid, cid = row["session_id"], row["client_id"]
+        if session["paused"]:
+            db.execute("UPDATE agents_order SET state='canceled',reconcile_needed=false WHERE client_id=%s", (cid,))
+            self._audit(db, sid, "dispatch_unmarked", client_order_id=cid, reason="paused_before_submit",
+                        state="canceled")
+            return True
+        if not self._fresh(session, row["observed_at"]):
+            db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
+            self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+            return True
+        return False
+
+    @staticmethod
+    def _preparation_seq(db, row) -> int | None:
+        if (row["state"] != "uncertain" or row["dispatch_stage"] != "prepared"
+                or row["filled"] or row["notional"] or row["venue_id"] is not None):
+            return None
+        evidence = db.execute(
+            "SELECT count(*) FILTER (WHERE kind='dispatch_prepared') AS prepared_count, "
+            "max(seq) FILTER (WHERE kind='dispatch_prepared') AS preparation_seq, "
+            "count(*) FILTER (WHERE kind<>'dispatch_prepared') AS contradictory "
+            "FROM agents_journal WHERE session_id=%s AND payload->>'client_order_id'=%s "
+            "AND kind IN ('dispatch_prepared','dispatch_marked','venue_update','venue_result_rejected',"
+            "'cancel_marked','ttl_cancel','dispatch_unmarked','unsent_canceled')",
+            (row["session_id"], row["client_id"]),
+        ).fetchone()
+        if evidence["prepared_count"] == 1 and not evidence["contradictory"]:
+            return evidence["preparation_seq"]
+        return None
+
+    def operator_resolve_unsent(self, lease: Lease, client_id: str, *, operator: str) -> dict:
+        """Cancel only a paused order with durable preparation but no authorization."""
+        sid, cid, actor = lease.session_id, _identifier(client_id), _identifier(operator)
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            row = self._find(db, sid, cid)
+            if row is None:
+                raise GuardError("unknown order")
+            if not session["paused"]:
+                raise GuardError("pause the paper session before resolving an unsent order")
+            seq = self._preparation_seq(db, row)
+            if seq is None:
+                raise GuardError("order is not provably unsent; reconcile with the venue")
+            db.execute("UPDATE agents_order SET state='canceled',reconcile_needed=false "
+                       "WHERE session_id=%s AND client_id=%s", (sid, cid))
+            self._audit(db, sid, "dispatch_unmarked", client_order_id=cid, reason="never_authorized",
+                        state="canceled", operator=actor, preparation_seq=seq)
+            return {"client_order_id": cid, "state": "canceled", "paused": True, "preparation_seq": seq}
 
     def reconcile(self, lease: Lease, venue: PaperVenue) -> int:
         """Resolve ambiguous and active orders using their stable client IDs."""
@@ -697,7 +750,12 @@ class PaperRuntime:
                 raise GuardError("unknown order")
             state = row["state"]
             if state in TERMINAL:
-                outcome = "terminal_reconciliation_required" if row["reconcile_needed"] else "already_terminal"
+                if row["reconcile_needed"]:
+                    outcome = "terminal_reconciliation_required"
+                elif self._is_resolved_preparation(db, row):
+                    outcome = self._check_resolved_preparation(db, session, row, lease, venue)
+                else:
+                    outcome = "already_terminal"
             else:
                 if state not in ("uncertain", "open") or venue is None:
                     raise GuardError("reconciliation requires a dispatched order and a paper venue")
@@ -706,10 +764,44 @@ class PaperRuntime:
             self._audit(db, sid, "operator_action", action="reconcile", operator=actor, client_order_id=cid,
                         result=outcome)
             return {"client_order_id": cid, "state": row["state"], "outcome": outcome,
-                    "confirmed": outcome in {"already_terminal", "venue_terminal", "venue_open"}}
+                    "confirmed": outcome in {"already_terminal", "venue_terminal", "venue_open",
+                                             "resolved_unsent_no_report"}}
+
+    @staticmethod
+    def _is_resolved_preparation(db, row) -> bool:
+        if row["state"] != "canceled" or row["dispatch_stage"] != "prepared":
+            return False
+        return db.execute(
+            "SELECT 1 FROM agents_journal WHERE session_id=%s AND payload->>'client_order_id'=%s "
+            "AND kind='dispatch_unmarked' AND payload->>'reason'='never_authorized' LIMIT 1",
+            (row["session_id"], row["client_id"]),
+        ).fetchone() is not None
+
+    def _check_resolved_preparation(self, db, session, row, lease, venue) -> str:
+        # A report about a provably unsent order contradicts our account
+        # assumptions. Quarantine; do not apply it or change the reservation.
+        if venue is None:
+            raise GuardError("checking a resolved order requires a paper venue")
+        sid, cid = row["session_id"], row["client_id"]
+        try:
+            reply = venue.lookup(cid, session["config"]["symbol"])
+        except VenueError:
+            self._fence(db, lease)
+            return "lookup_unavailable"
+        self._fence(db, lease)
+        if reply is None:
+            return "resolved_unsent_no_report"
+        self._pause(db, sid, "venue_mismatch")
+        self._audit(db, sid, "venue_result_rejected", client_order_id=cid, reason="resolved_unsent_has_venue_report")
+        return "unexpected_venue_report"
 
     def _reconcile_order(self, db, session, row, lease, venue):
         sid, cid = row["session_id"], row["client_id"]
+        if row["dispatch_stage"] == "prepared":
+            known = self._preparation_seq(db, row) is not None
+            if not session["paused"]:
+                self._pause(db, sid, "dispatch_not_authorized" if known else "venue_mismatch")
+            return False, "known_unsent" if known else "venue_report_unconfirmed"
         failure = "lookup_missing"
         try:
             reply = venue.lookup(cid, session["config"]["symbol"])

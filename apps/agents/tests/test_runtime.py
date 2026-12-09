@@ -329,6 +329,106 @@ class RuntimePostgresTests(unittest.TestCase):
         self.runtime.set_paused(self.sid, False)
         self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
 
+    def _kill_dispatch_after_commit(self, commits):
+        code = """
+import os
+import sys
+from contextlib import contextmanager
+from apps.agents.runtime import Lease, PaperRuntime
+
+runtime = PaperRuntime(os.environ["QBT_AGENTS_TEST_DSN"])
+original = runtime._transaction
+remaining = int(sys.argv[1])
+
+@contextmanager
+def die_after_commit():
+    global remaining
+    with original() as db:
+        yield db
+    remaining -= 1
+    if not remaining:
+        os._exit(73)
+
+runtime._transaction = die_after_commit
+runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=None)
+"""
+        rc = subprocess.run(
+            [sys.executable, "-c", code, str(commits), self.sid, self.lease.owner, str(self.lease.epoch)],
+            check=False,
+        ).returncode
+        self.assertEqual(rc, 73)
+
+    def test_operator_resolves_prepared_order_after_process_death_without_retry(self):
+        cid = self.queue("5")
+        self._kill_dispatch_after_commit(1)
+        self.expire()
+        lease = self.runtime.claim(self.sid, "successor")
+        with self.runtime._transaction() as db:
+            self.assertEqual(self.runtime._reservations(db, self.sid), (D(100), D(0)))
+        with self.assertRaises(GuardError):
+            self.runtime.operator_resolve_unsent(lease, cid, operator="ops")
+        with patch.object(self.venue, "lookup", side_effect=AssertionError("no venue lookup for preparation")):
+            self.assertEqual(self.runtime.reconcile(lease, self.venue), 0)
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "dispatch_not_authorized")
+        self.runtime.release(lease)
+        env = {**os.environ, "QBT_AGENTS_DSN": DSN}
+        env.pop("QBT_ALPACA_PAPER_KEY", None)
+        env.pop("QBT_ALPACA_PAPER_SECRET", None)
+        cmd = [sys.executable, "-m", "apps.agents.operator", "--session", self.sid, "--confirm-paper-only",
+               "resolve-unsent", cid, "--operator", "ops", "--confirm-unsent"]
+        bad = subprocess.run([*cmd, "other"], env=env, capture_output=True, check=False)
+        self.assertEqual(bad.returncode, 2)
+        good = subprocess.run([*cmd, cid], env=env, capture_output=True, check=True)
+        recovered = json.loads(good.stdout)
+        self.assertTrue(recovered["paused"])
+        self.assertEqual(recovered["state"], "canceled")
+        events = self.runtime.journal(self.sid)
+        prepare = next(e for e in events if e["kind"] == "dispatch_prepared")
+        self.assertEqual(recovered["preparation_seq"], prepare["seq"])
+        self.assertEqual(events[-1]["payload"]["operator"], "ops")
+        self.assertEqual(events[-1]["payload"]["reason"], "never_authorized")
+        self.assertNotIn("dispatch_marked", [e["kind"] for e in events])
+        self.assertEqual(self.runtime.status(self.sid)["orders"][0]["cancel_reason"], "never_authorized")
+        with self.runtime._transaction() as db:
+            self.assertEqual(self.runtime._reservations(db, self.sid), (D(0), D(0)))
+        now = self.runtime.claim(self.sid, "new-worker")
+        self.runtime.operator_set_paused(self.sid, False, operator="ops")
+        self.assertIsNone(self.runtime.dispatch_one(now, self.venue))
+        fresh = self.runtime.queue(now, self.obs("later"), "buy", D(5), D(20))
+        self.assertNotEqual(fresh, cid)
+        self.assertEqual(self.runtime.dispatch_one(now, self.venue), fresh)
+        self.assertEqual(self.venue.submissions, [fresh])
+        clean = self.runtime.operator_reconcile_order(now, cid, self.venue, operator="ops")
+        self.assertEqual(clean["outcome"], "resolved_unsent_no_report")
+        before = self.runtime.status(self.sid)
+        self.venue.orders[cid] = VenueOrder(cid, "BTC/USD", "filled", D(5), D(20))
+        late = self.runtime.operator_reconcile_order(now, cid, self.venue, operator="ops")
+        self.assertEqual((late["confirmed"], late["outcome"]), (False, "unexpected_venue_report"))
+        after = self.runtime.status(self.sid)
+        self.assertEqual(after["pause_reason"], "venue_mismatch")
+        self.assertEqual((after["cash"], after["position"]), (before["cash"], before["position"]))
+        self.assertEqual(self.venue.submissions, [fresh])
+
+    def test_operator_refuses_authorized_order_after_process_death_and_missing_lookup(self):
+        cid = self.queue("5")
+        self._kill_dispatch_after_commit(2)
+        self.expire()
+        lease = self.runtime.claim(self.sid, "successor")
+        self.assertEqual(self.runtime.reconcile(lease, self.venue), 0)
+        with self.assertRaisesRegex(GuardError, "not provably unsent"):
+            self.runtime.operator_resolve_unsent(lease, cid, operator="ops")
+        with self.assertRaises(GuardError):
+            self.runtime.operator_set_paused(self.sid, False, operator="ops")
+        with self.runtime._transaction() as db:
+            self.assertEqual(self.runtime._reservations(db, self.sid), (D(100), D(0)))
+        # Losing the audit marker alone must not make an authorized row recoverable.
+        with self.runtime._transaction() as db:
+            db.execute("DELETE FROM agents_journal WHERE session_id=%s AND kind='dispatch_marked'", (self.sid,))
+        with self.assertRaisesRegex(GuardError, "not provably unsent"):
+            self.runtime.operator_resolve_unsent(lease, cid, operator="ops")
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "dispatch_uncertain")
+        self.assertEqual(self.venue.submissions, [])
+
     def test_known_unsent_pause_releases_reservation_without_submission(self):
         cid = self.queue("5")
         transaction = self.runtime._transaction
