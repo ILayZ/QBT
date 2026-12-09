@@ -506,8 +506,8 @@ def capacity():
             ), queue AS (
                 SELECT count(*) FILTER (WHERE state = 'queued') AS queued,
                        count(*) FILTER (WHERE state = 'running') AS running,
-                       EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at)))
-                           FILTER (WHERE state = 'queued') AS oldest_queued_seconds
+                       EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at) FILTER (WHERE state = 'queued')))
+                           AS oldest_queued_seconds
                 FROM qbt_runs
             ), synthetic AS (
                 SELECT EXTRACT(EPOCH FROM (statement_timestamp() - MAX(finished_at)))
