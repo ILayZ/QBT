@@ -1,5 +1,7 @@
 use super::execution::{ExecutionModel, OpenContext};
-use super::{BacktestConfig, BacktestResult, BuyBudget, CashFlowMetrics, OrderEvent, Trade};
+use super::{
+    BacktestConfig, BacktestResult, BuyBudget, CashFlowMetrics, OrderEvent, Trade, TwrMethod,
+};
 use crate::data::{Bar, Timeframe};
 use crate::metrics::{PerformanceMetrics, xirr};
 use crate::strategy::{BarContext, PortfolioView, PositionPolicy, Strategy, StrategyRuntime};
@@ -292,6 +294,7 @@ impl Simulation {
         }
         let bar = &bars[signal_index + 1];
         let cash_before_flow = portfolio.cash;
+        let mut open_values = None;
         let mut applied_flow = 0.0;
         if let Some(flow) = flows
             .get(*flow_cursor)
@@ -306,7 +309,10 @@ impl Simulation {
                 flow.timestamp,
                 portfolio.cash
             );
+            let open_before = (config.twr_method == TwrMethod::OpenLinkedV2)
+                .then(|| portfolio.value_at(bar.open));
             portfolio.cash += applied_flow;
+            open_values = open_before.map(|before| (before, portfolio.value_at(bar.open)));
             ensure!(
                 portfolio.cash.is_finite(),
                 "Cash flow at {} makes cash non-finite",
@@ -357,13 +363,26 @@ impl Simulation {
             *weight_count += 1;
         }
         if !flows.is_empty() {
-            let denominator = equity.last().unwrap() + applied_flow;
-            // An unfunded account earns no return until it is funded again.
-            adjusted_returns.push(if denominator == 0.0 && value == 0.0 {
-                0.0
+            let previous_close = *equity.last().unwrap();
+            let adjusted = if let Some((before, after)) = open_values {
+                // Both marks are before any execution, so its fees and slippage
+                // remain in the open-to-close return rather than in the flow.
+                let linked = growth_factor(previous_close, before)? * growth_factor(after, value)?;
+                ensure!(
+                    linked.is_finite(),
+                    "Cash-flow-adjusted return is non-finite"
+                );
+                linked - 1.0
             } else {
-                value / denominator - 1.0
-            });
+                let denominator = previous_close + applied_flow;
+                // Preserve the historical calculation, also used without a flow.
+                if denominator == 0.0 && value == 0.0 {
+                    0.0
+                } else {
+                    value / denominator - 1.0
+                }
+            };
+            adjusted_returns.push(adjusted);
         }
         equity.push(value);
         *last_timestamp = bar.timestamp;
@@ -439,6 +458,7 @@ impl Simulation {
                     .map(|ret| 1.0 + ret)
                     .product::<f64>()
                     - 1.0,
+                twr_method: self.config.twr_method,
                 xirr: xirr(&investor),
             });
         }
@@ -452,6 +472,18 @@ impl Simulation {
 
         metrics
     }
+}
+
+fn growth_factor(start: f64, end: f64) -> Result<f64> {
+    // A fully withdrawn account is flat until it is funded again.
+    if start == 0.0 && end == 0.0 {
+        return Ok(1.0);
+    }
+    ensure!(
+        start.is_finite() && start > 0.0 && end.is_finite() && end >= 0.0,
+        "Invalid valuation interval for cash-flow-adjusted returns"
+    );
+    Ok(end / start)
 }
 
 pub(crate) fn calculate_metrics(
