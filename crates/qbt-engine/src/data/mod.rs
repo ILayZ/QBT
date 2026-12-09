@@ -410,7 +410,15 @@ impl PriceSeries {
     /// Fails before creating or truncating `path` when a timestamp has
     /// sub-millisecond precision, because writing it would change the bars.
     pub fn to_parquet(&self, path: &Path) -> Result<()> {
-        let batch = self.to_record_batch()?;
+        // Validate (and build) everything before touching the destination, so a
+        // rejected write never creates or truncates `path`.
+        let batch = self.to_record_batch().map_err(|error| {
+            anyhow::anyhow!(
+                "{error:#}. Nothing was written: {} was not created or modified, \
+                 and the source data is unchanged",
+                path.display()
+            )
+        })?;
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
             .build();
@@ -428,6 +436,11 @@ impl PriceSeries {
 /// Convert a bar timestamp to the Parquet writer's millisecond unit without losing precision.
 fn millisecond_timestamp(timestamp: DateTime<Utc>, position: usize) -> Result<i64> {
     let nanos = timestamp.timestamp_subsec_nanos();
+    // Chrono represents a leap second as nanos in 1_000_000_000..2_000_000_000, so the
+    // upper bound is needed to reject leap seconds; do not drop it as redundant.
+    // Pre-1970 instants are safe: `timestamp_subsec_nanos` is never negative and
+    // `timestamp_millis` floors toward negative infinity, so whole-millisecond
+    // values map exactly (see the pre-1970 round-trip and rejection tests).
     ensure!(
         nanos < 1_000_000_000 && nanos.is_multiple_of(1_000_000),
         "Bar {position}: timestamp {} cannot be written to Parquet without changing it; \
@@ -835,8 +848,10 @@ mod tests {
         Ok(())
     }
 
-    fn series_with_offsets(nanos: &[u32]) -> PriceSeries {
-        let mut series = series_with_timestamps(&[0, 3600]);
+    /// Two hourly bars starting `base` seconds from the epoch, with `nanos` as each
+    /// bar's sub-second part (a negative `base` gives pre-1970 bars).
+    fn series_with_offsets(base: i64, nanos: &[u32]) -> PriceSeries {
+        let mut series = series_with_timestamps(&[base, base + 3600]);
         for (bar, &nanos) in series.bars.iter_mut().zip(nanos) {
             bar.timestamp = DateTime::from_timestamp(bar.timestamp.timestamp(), nanos).unwrap();
         }
@@ -845,8 +860,16 @@ mod tests {
 
     #[test]
     fn parquet_round_trips_millisecond_timestamps_byte_for_byte() -> Result<()> {
-        for nanos in [[0, 0], [123_000_000, 999_000_000]] {
-            let sample = series_with_offsets(&nanos);
+        for (base, nanos, first_millis) in [
+            (0, [0, 0], 0),
+            (0, [123_000_000, 999_000_000], 123),
+            // Pre-1970: -1 s + 999 ms is -1 ms; `timestamp_subsec_nanos` stays
+            // non-negative while `timestamp_millis` floors toward negative infinity.
+            (-1, [999_000_000, 999_000_000], -1),
+            (-7200, [0, 1_000_000], -7_200_000),
+        ] {
+            let sample = series_with_offsets(base, &nanos);
+            assert_eq!(sample.bars[0].timestamp.timestamp_millis(), first_millis);
             let first = temp_file("aligned-first.parquet");
             let second = temp_file("aligned-second.parquet");
             let result = (|| {
@@ -858,6 +881,7 @@ mod tests {
             let _ = std::fs::remove_file(&first);
             let _ = std::fs::remove_file(&second);
             let (loaded, first_bytes, second_bytes) = result?;
+            assert_eq!(loaded.bars.len(), sample.bars.len());
             for (loaded, original) in loaded.bars.iter().zip(&sample.bars) {
                 assert_eq!(loaded.timestamp, original.timestamp);
                 assert_eq!(
@@ -865,29 +889,45 @@ mod tests {
                     original.timestamp.timestamp_subsec_nanos()
                 );
             }
-            assert_eq!(first_bytes, second_bytes, "{nanos:?}");
+            assert_eq!(loaded.bars[0].timestamp.timestamp_millis(), first_millis);
+            assert_eq!(first_bytes, second_bytes, "{base} {nanos:?}");
         }
         Ok(())
     }
 
     #[test]
     fn parquet_writer_rejects_sub_millisecond_timestamps_without_touching_output() -> Result<()> {
-        for (nanos, text) in [
-            (1_000, "1970-01-01T01:00:00.000001000Z"),
-            (1, "1970-01-01T01:00:00.000000001Z"),
-            (123_456_789, "1970-01-01T01:00:00.123456789Z"),
+        for (base, nanos, position) in [
+            (0, [0, 1_000], 2),
+            (0, [0, 1], 2),
+            (0, [0, 123_456_789], 2),
+            (0, [500_000, 0], 1),
+            // Pre-1970: -1 s + 999.5 ms is -0.5 ms, and must be rejected rather
+            // than floored to -1 ms.
+            (-1, [999_500_000, 999_000_000], 1),
+            (-7200, [0, 999_999_999], 2),
         ] {
-            let sample = series_with_offsets(&[0, nanos]);
+            let sample = series_with_offsets(base, &nanos);
+            let text = sample.bars[position - 1]
+                .timestamp
+                .to_rfc3339_opts(SecondsFormat::Nanos, true);
             let expected = format!(
-                "Bar 2: timestamp {text} cannot be written to Parquet without changing it; \
+                "Bar {position}: timestamp {text} cannot be written to Parquet without changing it; \
                  the dataset writer stores whole milliseconds"
             );
             assert_eq!(sample.to_record_batch().unwrap_err().to_string(), expected);
+            let untouched = |path: &Path| {
+                format!(
+                    "{expected}. Nothing was written: {} was not created or modified, \
+                     and the source data is unchanged",
+                    path.display()
+                )
+            };
 
             let missing = temp_file("fractional-missing.parquet");
             assert_eq!(
                 sample.to_parquet(&missing).unwrap_err().to_string(),
-                expected
+                untouched(&missing)
             );
             assert!(!missing.exists(), "a rejected write must not create output");
 
@@ -896,7 +936,7 @@ mod tests {
             let error = sample.to_parquet(&existing).unwrap_err().to_string();
             let bytes = std::fs::read(&existing);
             std::fs::remove_file(&existing)?;
-            assert_eq!(error, expected);
+            assert_eq!(error, untouched(&existing));
             assert_eq!(bytes?, b"original bytes");
         }
 

@@ -88,7 +88,10 @@ fn parquet_output_preserves_bar_hashes_or_rejects_precision_loss() -> Result<()>
     let dir = std::env::temp_dir().join(format!("qbt-precision-{}-{nonce}", std::process::id()));
     // Exclusive creation keeps the fixture isolated from leftovers of earlier runs.
     std::fs::create_dir(&dir)?;
-    let result = (|| {
+    // Armed only after this run created the directory, so it never deletes a
+    // directory it does not own, and it also cleans up when an assertion panics.
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    (|| {
         let header = "timestamp,open,high,low,close,volume\n";
         let aligned = dir.join("aligned.csv");
         std::fs::write(
@@ -127,15 +130,23 @@ fn parquet_output_preserves_bar_hashes_or_rejects_precision_loss() -> Result<()>
         let error = series.to_parquet(&output).unwrap_err().to_string();
         ensure!(
             error.contains("2020-01-01T01:00:00.000000500Z")
-                && error.contains("whole milliseconds"),
+                && error.contains("whole milliseconds")
+                && error.contains("was not created or modified"),
             "unexpected error: {error}"
         );
         ensure!(!output.exists(), "rejected output was created");
         assert_eq!(std::fs::read(&fractional)?, source);
         Ok(())
-    })();
-    std::fs::remove_dir_all(dir)?;
-    result
+    })()
+}
+
+/// Removes a test-owned temporary directory when dropped, including during a panic.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]

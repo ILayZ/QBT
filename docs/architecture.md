@@ -50,7 +50,8 @@ passed both cross-version round-trip tests.
 Parquet output stores timestamps as whole milliseconds, the unit legacy
 readers expect. Parquet input may carry finer units, so writing a series with a
 sub-millisecond or leap-second timestamp fails with the bar position before the
-output file is created or truncated. A rejected write leaves the destination
+output file is created or truncated; the error says that nothing was written
+and the source data is unchanged. A rejected write leaves the destination
 and the source untouched and never rounds the timestamps; keep the original
 file or reduce precision explicitly upstream. An accepted write still creates
 or replaces its destination path.
