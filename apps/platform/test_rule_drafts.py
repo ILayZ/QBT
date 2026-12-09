@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import threading
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
@@ -68,13 +69,22 @@ def test_unrecognized_operator_stays_data(operator):
     assert any(err["path"].startswith("entry.when") for err in result["diagnostics"])
 
 
-def test_api_configuration_quota_and_timeout(monkeypatch):
+@pytest.fixture
+def offline_api(monkeypatch):
     import api
+
+    # Exercise HTTP and lifespan state without initializing the real PostgreSQL pool.
+    monkeypatch.setattr(api, "database_pool", lambda **_kwargs: nullcontext())
+    monkeypatch.setattr(api, "initialize", lambda: None)
+    monkeypatch.setattr(api, "access_mode", lambda: False)
+    return api
+
+
+def test_api_configuration_quota_and_timeout(monkeypatch, offline_api):
+    api = offline_api
 
     for key in ("QBT_LLM_URL", "QBT_LLM_MODEL", "QBT_LLM_STUB_FILE"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(api, "initialize", lambda: None)
-    monkeypatch.setattr(api, "access_mode", lambda: False)
     with TestClient(api.app, base_url="http://localhost") as client:
         route = "/v1/rule-drafts"
         assert not client.get("/v1/run-options").json()["rule_drafting"]
@@ -185,8 +195,8 @@ def test_reject_remote_http_key_before_request(monkeypatch):
     assert rule_drafts.configured_provider() is not None
 
 
-def test_api_provider_deadline_covers_headers_and_body(monkeypatch):
-    import api
+def test_api_provider_deadline_covers_headers_and_body(monkeypatch, offline_api):
+    api = offline_api
 
     release_body = threading.Event()
     sent_headers = threading.Event()
@@ -202,8 +212,6 @@ def test_api_provider_deadline_covers_headers_and_body(monkeypatch):
             sent_headers.set()
             release_body.wait(6)
 
-    monkeypatch.setattr(api, "initialize", lambda: None)
-    monkeypatch.setattr(api, "access_mode", lambda: False)
     monkeypatch.setattr(rule_drafts, "TIMEOUT", 2)
     monkeypatch.delenv("QBT_LLM_STUB_FILE", raising=False)
     monkeypatch.delenv("QBT_LLM_API_KEY", raising=False)

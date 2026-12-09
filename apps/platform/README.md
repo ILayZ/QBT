@@ -322,24 +322,68 @@ docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
     -c requirements.lock --output-file=requirements-dev.lock requirements-dev.in'
 ```
 
-Use a disposable PostgreSQL instance and a built release CLI (or set `QBT_BINARY`
-to its path). Generate the comparison fixtures before running the live suite:
+Run the test profiles from a clean checkout. Use the locked Python environment
+above (Python 3.12), or set `PYTHON` to its interpreter. For profiles that need
+the host CLI, build it with `cargo build --locked --release --bin qbt` or set
+`QBT_BINARY` to an executable from this checkout. Report tests need working
+Fontconfig and a sans-serif font; on Debian/Ubuntu install
+`libfontconfig1-dev` and `fonts-dejavu-core` for local builds.
+
+| Profile | Command | Prerequisites |
+| --- | --- | --- |
+| CLI smoke | `bash scripts/test_profiles.sh cli` | Host CLI, Python, checked-in sample data. Writes its own smoke artifacts under `.e2e/`. |
+| Platform unit | `bash scripts/test_profiles.sh unit` | Locked Python environment and host CLI (API catalog and adapter checks). No PostgreSQL, S3, or browser. |
+| Platform PostgreSQL | `bash scripts/test_profiles.sh db` | Locked Python environment, host CLI, `DATABASE_URL` for a disposable database; loopback port 8765 free. |
+| S3 | `bash scripts/test_profiles.sh s3` | Locked Python environment, private disposable bucket with conditional PutObject and signed URLs; S3 test variables and test credentials below. No PostgreSQL. |
+| Browser | `bash scripts/test_profiles.sh browser` | Platform PostgreSQL prerequisites plus Chromium and its system libraries. |
+| Compose smoke/restore | `bash scripts/test_profiles.sh compose` | A running disposable Compose project (see below) and Python. Builds and uses a CLI inside the stack. |
+
+For the PostgreSQL and browser profiles, use a test login that can create and
+drop databases. Never use a deployment database. Install a browser first if
+system Chromium or Google Chrome is unavailable:
 
 ```bash
-bash scripts/e2e_verify.sh
-DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt python -m pytest apps/platform -m 'not compose and not s3'
+export DATABASE_URL=postgresql://postgres:qbt@127.0.0.1:5432/qbt
+bash scripts/test_profiles.sh db
+python -m playwright install chromium
+bash scripts/test_profiles.sh browser
 ```
 
-Select dependencies with the `db`, `browser`, `s3` and `compose` markers. Test
-modules declare them with `pytestmark` or a decorator; only `test_compose.py` is
-marked in `conftest.py` because it also runs on hosts without pytest. For
-example, `-m 'not db and not browser and not s3 and not compose'` selects cases
-that need no external test service. Browser tests use Chromium. The S3 and
-Compose scenarios need independently running services; CI configures those
-separately. Pytest starts a local API and worker for live tests unless
-`QBT_TEST_REUSE_SERVICES=1` is set. With `QBT_TEST_FORBID_SKIPS=1`, any skipped
-test fails the run. Behind an HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` so
-the readiness checks reach the local API. The test scripts can still run directly.
+The HTTP and browser parity checks build their reference report and ledger using the host
+CLI in a temporary directory. It does not read `.e2e/` or require the CLI
+smoke profile to run first. The DB/browser profiles start the needed local
+API and worker themselves. Direct pytest callers can opt in to an independently
+started test API and worker with `QBT_TEST_REUSE_SERVICES=1`.
+
+For the S3 profile, point at a **test-only** S3-compatible service (CI uses
+RustFS). Pre-create a private test bucket and use credentials for that bucket:
+
+```bash
+export QBT_TEST_OBJECT_ENDPOINT=http://127.0.0.1:19000
+export QBT_TEST_OBJECT_BUCKET=qbt-test
+# Configure test-only AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_DEFAULT_REGION.
+bash scripts/test_profiles.sh s3
+```
+
+Start the Compose smoke with its own project and local port. Run this in a
+subshell so the environment and teardown are scoped to this test:
+
+```bash
+(
+  set -e
+  export COMPOSE_PROJECT_NAME="qbt-test-$$" QBT_PORT=18765
+  trap 'docker compose down --volumes' EXIT
+  docker compose up --build --wait --wait-timeout 90
+  bash scripts/test_profiles.sh compose
+)
+```
+
+The Compose profile runs the local API/artifact and PostgreSQL backup/restore
+smoke; the additional paired PostgreSQL/RustFS restore uses the separate CI
+recipe in `.github/workflows/compose.yml`. Python test profiles select the
+registered `db`, `browser`, `s3` and `compose` markers and set
+`QBT_TEST_FORBID_SKIPS=1`. Direct pytest runs can set the same variable to
+fail on skips. Keep loopback addresses exempt from any HTTP proxy.
 
 ### Optional AI rule drafts
 
