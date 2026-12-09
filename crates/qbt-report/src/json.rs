@@ -2,7 +2,7 @@ use crate::strategy_warnings;
 use anyhow::{Result, ensure};
 use qbt_engine::backtest::BacktestResult;
 use qbt_engine::data::PriceSeries;
-use qbt_engine::portfolio::PortfolioResult;
+use qbt_engine::portfolio::{PortfolioResult, PortfolioSpec};
 use serde::Serialize;
 use serde_json::json;
 use std::fs::File;
@@ -112,6 +112,8 @@ pub fn portfolio_summary(
             "version": 1,
             "kind": "portfolio",
             "quote_currency": quote_currency,
+            // Additive field: budget.daily_limit applies to each leg, not the whole account.
+            "daily_buy_limit_scope": PortfolioSpec::DAILY_BUY_LIMIT_SCOPE,
             "portfolio": summary_fields(&result.result),
             "legs": result.legs,
         }),
