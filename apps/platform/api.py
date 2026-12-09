@@ -45,7 +45,8 @@ from shared import (
     ARTIFACTS,
     BINARY,
     DATASET_LABEL_PATTERN,
-    MAX_DATASET_BYTES,
+    LOCAL_PROJECT_ID,
+MAX_DATASET_BYTES,
     access_mode,
     build_id,
     configure_logging,
@@ -490,19 +491,47 @@ def _age_seconds(value):
     return None if value is None else float(value)
 
 
+def _live_worker_grace_seconds():
+    # A worker counts as live while its heartbeat is within 3 x the worker lease,
+    # the same grace reconcile() uses to fail stranded builds (worker.Settings.lease,
+    # default 30 seconds, from QBT_WORKER_LEASE_SECONDS). An invalid setting falls
+    # back to the default: the worker itself refuses to start on one.
+    try:
+        lease = float(os.environ.get("QBT_WORKER_LEASE_SECONDS", "30"))
+        if not math.isfinite(lease) or lease <= 0:
+            raise ValueError
+    except ValueError:
+        lease = 30.0
+    return 3 * lease
+    
+        
+
 @app.get("/capacity", include_in_schema=False)
-def capacity():
+def capacity(request: Request, account_id: AccountID):
     # Private execution-capacity signal: unlike /metrics it also answers in shared mode,
-    # so a dead worker fleet cannot hide behind a healthy API probe. It carries no
-    # project or run identifiers. API startup and submissions never wait on a worker;
-    # this endpoint only reads the heartbeat and run tables. It adds no admission gating.
+    # so a dead worker fleet cannot hide behind a healthy API probe. In shared mode it
+    # is operator-only: only the Local project owner (Basic auth with the owner token)
+    # may read it, so it stays private behind a reverse proxy. In local mode the API
+    # is single-user on loopback by construction. It carries no project or run
+    # identifiers. API startup and submissions never wait on a worker; this endpoint
+    # only reads the heartbeat and run tables. It adds no admission gating.
+    # Workers count as compatible only while live (seen within the grace above);
+    # a dead worker's stale heartbeat must not look like capacity.
+    if request.app.state.shared_access:
+        with connect() as db:
+            owner = db.execute("SELECT 1 FROM qbt_projects WHERE id = %s AND owner_id = %s",
+                               (LOCAL_PROJECT_ID, account_id)).fetchone()
+        if owner is None:
+            raise HTTPException(403, "Local project owner required")
     with connect() as db:
         row = db.execute("""
             WITH workers AS (
                 SELECT count(*) AS compatible,
                        EXTRACT(EPOCH FROM (statement_timestamp() - MAX(last_seen))) AS newest_seen_seconds,
                        EXTRACT(EPOCH FROM (statement_timestamp() - MIN(last_seen))) AS oldest_seen_seconds
-                FROM qbt_workers WHERE build = %s
+                FROM qbt_workers
+                WHERE build = %s
+                  AND last_seen >= statement_timestamp() - %s * interval '1 second'
             ), queue AS (
                 SELECT count(*) FILTER (WHERE state = 'queued') AS queued,
                        count(*) FILTER (WHERE state = 'running') AS running,
@@ -518,7 +547,7 @@ def capacity():
             SELECT w.compatible, w.newest_seen_seconds, w.oldest_seen_seconds,
                    q.queued, q.running, q.oldest_queued_seconds, s.last_completed_seconds
             FROM workers w, queue q, synthetic s
-        """, (app.state.build,)).fetchone()
+        """, (app.state.build, _live_worker_grace_seconds())).fetchone()
     return JSONResponse({
         "build": app.state.build,
         "workers": {
