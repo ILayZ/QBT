@@ -100,6 +100,7 @@ impl LookaheadArgs {
                     .map(CashFlow::from_csv)
                     .transpose()?
                     .unwrap_or_default(),
+                ..BacktestConfig::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
