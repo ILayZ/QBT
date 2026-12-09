@@ -180,12 +180,7 @@ impl PortfolioManifest {
             "Unsupported manifest version {} (this QBT reads version 1)",
             self.version
         );
-        ensure!(
-            self.spec.version == PortfolioSpec::VERSION,
-            "Unsupported portfolio spec version {} (this QBT reads version {})",
-            self.spec.version,
-            PortfolioSpec::VERSION
-        );
+        self.spec.validate_version()?;
         ensure!(
             self.legs.len() == self.spec.legs.len() && self.legs.len() == series.len(),
             "Portfolio manifest leg count mismatch"

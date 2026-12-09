@@ -106,18 +106,24 @@ pub fn portfolio_summary(
     result: &PortfolioResult,
     quote_currency: Option<&str>,
 ) -> Result<()> {
-    write_json(
-        path,
-        &json!({
-            "version": 1,
-            "kind": "portfolio",
-            "quote_currency": quote_currency,
-            // Additive field: budget.daily_limit applies to each leg, not the whole account.
-            "daily_buy_limit_scope": PortfolioSpec::DAILY_BUY_LIMIT_SCOPE,
-            "portfolio": summary_fields(&result.result),
-            "legs": result.legs,
-        }),
-    )
+    let mut summary = json!({
+        "version": 1,
+        "kind": "portfolio",
+        "quote_currency": quote_currency,
+        // Additive field: budget.daily_limit applies to each leg, not the whole account.
+        "daily_buy_limit_scope": PortfolioSpec::DAILY_BUY_LIMIT_SCOPE,
+        "portfolio": summary_fields(&result.result),
+        "legs": result.legs,
+    });
+    if let Some(calendar) = &result.calendar_metrics {
+        summary["portfolio"]["cagr"] = json!(calendar.cagr);
+        summary["valuation_calendar"] = json!({
+            "elapsed_seconds": calendar.elapsed_seconds,
+            "complete_regular_grid": calendar.complete_regular_grid,
+            "annualization_days": 365,
+        });
+    }
+    write_json(path, &summary)
 }
 
 pub fn portfolio_equity(path: &Path, result: &PortfolioResult) -> Result<()> {

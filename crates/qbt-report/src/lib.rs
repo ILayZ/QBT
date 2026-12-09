@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::SecondsFormat;
 use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
 use qbt_engine::metrics::ProfitFactor;
-use qbt_engine::portfolio::LegSummary;
+use qbt_engine::portfolio::{LegSummary, PortfolioResult};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -174,11 +174,30 @@ impl ReportData {
     }
 
     pub fn portfolio<'a>(
-        result: &BacktestResult,
+        result: &PortfolioResult,
         legs: impl IntoIterator<Item = (&'a LegSummary, &'a str)>,
         quote_currency: Option<&str>,
     ) -> Result<Self> {
-        let mut report = Self::with_currency(std::slice::from_ref(result), false, quote_currency)?;
+        let mut report =
+            Self::with_currency(std::slice::from_ref(&result.result), false, quote_currency)?;
+        if let Some(calendar) = &result.calendar_metrics {
+            let rows = &mut report.portfolios[0].rows;
+            if let Some((label, value)) = rows.iter_mut().find(|(label, _)| label == "CAGR") {
+                *label = "CAGR (elapsed time)".into();
+                *value = calendar
+                    .cagr
+                    .map_or_else(|| "N/A".into(), |cagr| format!("{:.2}%", cagr * 100.0));
+            }
+            rows.push((
+                "Valuation calendar".into(),
+                if calendar.complete_regular_grid {
+                    "Complete common grid".into()
+                } else {
+                    "Incomplete or irregular common grid; Sharpe and Sortino are not reported"
+                        .into()
+                },
+            ));
+        }
         // Portfolio legs share cash, but each leg keeps its own daily buy allowance.
         report.portfolios[0].rows.push((
             "Daily buy limit scope".into(),

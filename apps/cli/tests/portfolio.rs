@@ -554,3 +554,111 @@ fn portfolio_help_states_the_per_leg_daily_limit_scope() -> Result<()> {
     assert!(flat.contains("(per-leg scope, not account-wide)"), "{help}");
     Ok(())
 }
+
+#[test]
+fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut spec = dir.json("portfolio.json")?;
+    spec["legs"] = json!([{
+        "symbol": "BTC",
+        "strategy": {"DCA": {"interval_hours": 1, "amount": 100}},
+        "quote_currency": "USD",
+    }]);
+    spec["config"] =
+        json!({"initial_capital": 100, "trading_fee": 0, "slippage": 0, "risk_free_rate": 0});
+    spec["missing_bars"] = json!("skip");
+    let csv = |last_hour: &str| {
+        format!(
+            "timestamp,open,high,low,close,volume\n\
+             2024-01-01T00:00:00Z,100,100,100,100,1000\n\
+             2024-01-01T01:00:00Z,100,100,100,100,1000\n\
+             2024-01-01T{last_hour}:00:00Z,100.01,100.01,100.01,100.01,1000\n"
+        )
+    };
+    for (name, version, last_hour) in [
+        ("v1-regular", 1, "02"),
+        ("v1-sparse", 1, "08"),
+        ("v2-regular", 2, "02"),
+        ("v2-sparse", 2, "08"),
+    ] {
+        spec["version"] = json!(version);
+        dir.write("spec.json", &spec.to_string())?;
+        dir.write("btc.csv", &csv(last_hour))?;
+        dir.success(&[
+            "portfolio",
+            "--spec",
+            "spec.json",
+            "--input",
+            "BTC=btc.csv",
+            "--output",
+            &format!("{name}.html"),
+            "--summary",
+            &format!("{name}.json"),
+            "--ledger",
+            &format!("{name}.csv"),
+            "--equity",
+            &format!("{name}-equity.json"),
+            "--save-manifest",
+            &format!("{name}-manifest.json"),
+        ])?;
+    }
+    let old_regular = dir.json("v1-regular.json")?;
+    let old_sparse = dir.json("v1-sparse.json")?;
+    let regular = dir.json("v2-regular.json")?;
+    let sparse = dir.json("v2-sparse.json")?;
+    assert_eq!(old_regular, old_sparse);
+    assert!(old_sparse.get("valuation_calendar").is_none());
+    assert!(old_sparse["portfolio"].get("cagr").is_none());
+    assert_eq!(
+        regular["portfolio"]["sharpe_ratio"],
+        old_regular["portfolio"]["sharpe_ratio"]
+    );
+    assert!(regular["portfolio"]["sharpe_ratio"].is_number());
+    assert_eq!(regular["valuation_calendar"]["complete_regular_grid"], true);
+    assert_eq!(sparse["valuation_calendar"]["complete_regular_grid"], false);
+    assert_eq!(sparse["valuation_calendar"]["elapsed_seconds"], 28800.0);
+    for (summary, hours) in [(&regular, 2.0), (&sparse, 8.0)] {
+        let expected = 1.0001_f64.powf(365.0 * 24.0 / hours) - 1.0;
+        assert!((summary["portfolio"]["cagr"].as_f64().unwrap() - expected).abs() < 1e-10);
+        assert_eq!(
+            summary["portfolio"]["final_equity"],
+            old_sparse["portfolio"]["final_equity"]
+        );
+    }
+    assert!(sparse["portfolio"]["sharpe_ratio"].is_null());
+    assert!(sparse["portfolio"]["sortino_ratio"].is_null());
+    assert!(
+        dir.read("v2-sparse.html")?
+            .contains("Incomplete or irregular common grid")
+    );
+    assert!(dir.read("v2-sparse.html")?.contains("11.57%"));
+    assert_eq!(dir.read("v2-sparse.csv")?, dir.read("v1-sparse.csv")?);
+    assert_eq!(
+        dir.read("v2-sparse-equity.json")?,
+        dir.read("v1-sparse-equity.json")?
+    );
+
+    for version in [1, 2] {
+        let name = format!("v{version}-sparse");
+        dir.success(&[
+            "portfolio",
+            "--manifest",
+            &format!("{name}-manifest.json"),
+            "--input",
+            "BTC=btc.csv",
+            "--output",
+            "replay.html",
+            "--summary",
+            "replay.json",
+            "--ledger",
+            "replay.csv",
+        ])?;
+        for extension in ["html", "json", "csv"] {
+            assert_eq!(
+                dir.read(&format!("{name}.{extension}"))?,
+                dir.read(&format!("replay.{extension}"))?
+            );
+        }
+    }
+    Ok(())
+}
