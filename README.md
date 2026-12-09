@@ -280,8 +280,10 @@ notional at the execution price before fees.
   executes there and the order is left whole: no ledger row, cash, daily allowance
   or reserve is used. `{"policy":"cancel"}` then records `expired`, and a carry
   retries at the next open and records `expired` when it runs out of opens. A buy
-  remainder below the minimum can never fill, so it expires at the open that left
-  it. A sell remainder is a quantity whose value can rise with the price, so it
+  remainder is the order’s notional less the notional already executed, and it
+  is compared with the minimum under the same small rounding tolerance as each
+  fill, so a remainder worth exactly the minimum carries. A buy remainder below
+  the minimum can never fill, so it expires at the open that left it. A sell remainder is a quantity whose value can rise with the price, so it
   keeps carrying. Blocked fills are not counted as below-minimum buys. Order checks
   still apply: a buy that the daily allowance reduces below the minimum records
   `below_min_notional` under either scope.
@@ -295,8 +297,14 @@ qbt run --strategy @examples/close-above-open.json --input bars.csv --capital 10
 With hourly bars at 99→100, 100 and 200 and a volume of 0.1, the 100 buy
 meets the minimum as an order. The default scope records partial fills worth 10
 and 20, while `"fill"` records none because neither open offers 25. Saved
-manifests record `"min_notional_scope":"fill"` and omit the default, so manifests
-saved before this field existed replay with the order scope.
+manifests record `"min_notional_scope":"fill"` and omit the default, so the
+manifest schema stays compatible: a manifest without the field, including one
+saved before it existed, still parses with the order scope. That is schema
+compatibility, not cross-build replay. A manifest stays pinned to the executable
+fingerprint of the binary that saved it, and replay with any other build stops
+with a build mismatch before running, so an old manifest replays only with its
+original binary. The end-to-end replay test for this field captures and replays
+with the same binary.
 
 ### Performance ratios
 

@@ -111,8 +111,17 @@ impl NextOpenExecution {
     /// below it (100/9 - 10 units at 9 is 9.999999999999996, not 10) and would otherwise
     /// be blocked at every open until it expires, stranding the position.
     fn blocks_fill(&self, notional: f64, minimum: f64) -> bool {
-        const TOLERANCE: f64 = 1e-9;
-        self.min_notional_scope == MinNotionalScope::Fill && notional < minimum * (1.0 - TOLERANCE)
+        self.min_notional_scope == MinNotionalScope::Fill && below_fill_minimum(notional, minimum)
+    }
+
+    /// Whether a buy order's notional is below the minimum. The legacy order scope keeps
+    /// its exact comparison; the fill scope uses the same tolerance as `blocks_fill`, so a
+    /// carried remainder the carry guard keeps is not then rejected when it is quoted.
+    fn below_order_minimum(&self, amount: f64, minimum: f64) -> bool {
+        match self.min_notional_scope {
+            MinNotionalScope::Order => amount < minimum,
+            MinNotionalScope::Fill => below_fill_minimum(amount, minimum),
+        }
     }
 
     /// Whether a carried remainder can never produce a fill that meets the per-fill minimum.
@@ -189,7 +198,7 @@ impl NextOpenExecution {
             BuyDecision::EmptyReserve(quote)
         } else if amount <= 0.0 {
             BuyDecision::DailyLimit(quote)
-        } else if amount < minimum {
+        } else if self.below_order_minimum(amount, minimum) {
             BuyDecision::BelowMinimum(quote)
         } else if cash < total_cost {
             BuyDecision::InsufficientCash(quote)
@@ -263,6 +272,13 @@ impl NextOpenExecution {
             }
         }
     }
+}
+
+/// The per-fill minimum comparison. A relative rounding tolerance lets a notional that is
+/// the minimum up to float error clear it.
+fn below_fill_minimum(notional: f64, minimum: f64) -> bool {
+    const TOLERANCE: f64 = 1e-9;
+    notional < minimum * (1.0 - TOLERANCE)
 }
 
 #[derive(Clone, Copy)]
@@ -490,7 +506,14 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             quote.fee * fraction,
         )?;
         Ok(if partial {
-            Attempt::Remaining(Order::Buy(quote.amount * (1.0 - fraction)))
+            let remaining = match model.min_notional_scope {
+                MinNotionalScope::Order => quote.amount * (1.0 - fraction),
+                // What is left of the notional after this fill. Scaling by the unfilled
+                // fraction can round an exactly-minimum remainder below the minimum
+                // (51 * (1 - 1/(51/26)) is 24.999999999999996, not 25).
+                MinNotionalScope::Fill => (quote.amount - qty * quote.price).max(0.0),
+            };
+            Attempt::Remaining(Order::Buy(remaining))
         } else {
             Attempt::Complete
         })

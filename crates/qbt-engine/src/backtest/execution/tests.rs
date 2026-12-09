@@ -619,6 +619,54 @@ fn per_fill_minimum_expires_a_buy_remainder_below_it_at_once() {
 }
 
 #[test]
+fn per_fill_minimum_carries_a_buy_remainder_worth_exactly_the_minimum() {
+    // A 51 buy at 26 into one unit of liquidity fills 26 and leaves exactly 25. Scaling the
+    // order by its unfilled fraction gives 24.999999999999996, which must not be expired
+    // or rejected against a minimum of 25.
+    let signals = vec![Signal::Buy { amount: 51.0 }];
+    let (amount, price) = (
+        std::hint::black_box(51.0_f64),
+        std::hint::black_box(26.0_f64),
+    );
+    assert!(amount * (1.0 - 1.0 / (amount / price)) < 25.0);
+    let series = tape(&[(26.0, 1.0), (26.0, 100.0), (26.0, 100.0), (26.0, 100.0)]);
+    let (ledger, result) = Scoped::new(FILL, 25.0).run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 26.0, 1.0, 9974.0),
+            (0, 2, "buy", "filled", 26.0, 25.0 / 26.0, 9949.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(2));
+    assert_eq!(result.below_minimum_buys, 0);
+    // Under cancel the eligible remainder still expires where it was left.
+    let mut cancel = Scoped::new(FILL, 25.0);
+    cancel.remainder = Remainder::Cancel;
+    let (ledger, _) = cancel.run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 26.0, 1.0, 9974.0),
+            (0, 1, "buy", "expired", 26.0, 0.0, 9974.0),
+        ],
+    );
+    // The legacy order scope keeps its arithmetic: the remainder prices a hair below 25
+    // and is re-checked as an order at each open.
+    let (ledger, result) = Scoped::new(ORDER, 25.0).run(&series, signals);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 26.0, 1.0, 9974.0),
+            (0, 2, "buy", "below_min_notional", 26.0, 0.0, 9974.0),
+            (0, 3, "buy", "below_min_notional", 26.0, 0.0, 9974.0),
+            (0, 3, "buy", "expired", 26.0, 0.0, 9974.0),
+        ],
+    );
+    assert_eq!(result.below_minimum_buys, 2);
+}
+
+#[test]
 fn per_fill_minimum_applies_to_carried_sells_at_their_execution_price() {
     // Buy 10 units, then sell them into 1, 2 and 10 units of liquidity; the price rises
     // to 15 at 03:00, so the carried sell's 2-unit fill is worth 30 there.
