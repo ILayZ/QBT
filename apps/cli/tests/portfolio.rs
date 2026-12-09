@@ -549,6 +549,8 @@ fn portfolio_help_states_the_per_leg_daily_limit_scope() -> Result<()> {
         .output()?;
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{help}");
-    assert!(help.contains("per-leg scope, not account-wide"), "{help}");
+    // argh wraps long descriptions, so compare with whitespace collapsed.
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("(per-leg scope, not account-wide)"), "{help}");
     Ok(())
 }
