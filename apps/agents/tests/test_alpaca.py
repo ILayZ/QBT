@@ -4,6 +4,7 @@ import json
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from threading import BoundedSemaphore, Event
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +25,83 @@ CRYPTO = {"symbol": "BTC/USD", "class": "crypto", "status": "active", "tradable"
 def raw_order(**fields):
     return {"id": "alpaca-1", "client_order_id": "paper-1", "symbol": "AAPL", "side": "buy", "qty": "2",
             "limit_price": "125", "filled_qty": "0", "filled_avg_price": None, "status": "accepted", **fields}
+
+
+class TransportDeadlineTests(unittest.TestCase):
+    def test_transport_preserves_safe_diagnostics_without_raw_exception_details(self):
+        from socket import gaierror
+        from ssl import SSLError
+        from urllib.error import URLError
+
+        for error, safe in (
+            (URLError(gaierror("secret host")), "DNS resolution failed"),
+            (URLError(SSLError("secret TLS detail")), "TLS failed"),
+            (TimeoutError("secret request"), "socket timed out"),
+            (VenueUnavailable("secret reason"), "failed unexpectedly"),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch("apps.agents.alpaca.build_opener") as opener,
+                self.assertRaisesRegex(VenueUnavailable, safe) as caught,
+            ):
+                opener.return_value.open.side_effect = error
+                AlpacaMarketData().latest_quote("AAPL")
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
+
+    def test_custom_transport_uses_fixed_categories(self):
+        from socket import gaierror
+
+        for error, diagnostic in (
+            (gaierror("sensitive host"), "DNS resolution failed"),
+            (VenueUnavailable("sensitive trace"), "custom transport unavailable"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                source = AlpacaMarketData(transport=lambda *_: None)
+                with self.assertRaisesRegex(VenueUnavailable, diagnostic) as caught:
+                    with patch.object(source, "_transport", side_effect=error):
+                        source.latest_quote("AAPL")
+                self.assertNotIn("sensitive", str(caught.exception))
+
+    def test_response_size_diagnostic_crosses_transport_boundary(self):
+        from io import BytesIO
+
+        with (
+            patch("apps.agents.alpaca._MAX_RESPONSE", 4),
+            patch("apps.agents.alpaca.build_opener") as opener,
+            self.assertRaisesRegex(VenueUnavailable, "response exceeds size limit"),
+        ):
+            response = BytesIO(b"12345")
+            response.status = 200
+            opener.return_value.open.return_value = response
+            AlpacaMarketData().latest_quote("AAPL")
+
+    def test_total_deadline_returns_ambiguous_without_overlapping_request(self):
+        started, release = Event(), Event()
+        slot = BoundedSemaphore(1)
+
+        def stalled(*_args):
+            started.set()
+            release.wait(5)
+            return 200, b"{}"
+
+        with (
+            patch("apps.agents.alpaca._socket_transport", side_effect=stalled) as socket_transport,
+            patch("apps.agents.alpaca._IN_FLIGHT", slot),
+            patch("apps.agents.alpaca._TIMEOUT", 0.1),
+        ):
+            try:
+                with self.assertRaisesRegex(VenueUnavailable, "deadline"):
+                    _transport("POST", "https://paper-api.alpaca.markets/v2/orders", {}, b"{}")
+                self.assertTrue(started.is_set())
+                with self.assertRaisesRegex(VenueUnavailable, "Previous"):
+                    _transport("POST", "https://paper-api.alpaca.markets/v2/orders", {}, b"{}")
+                self.assertEqual(socket_transport.call_count, 1)
+            finally:
+                release.set()
+                if slot.acquire(timeout=2):
+                    slot.release()
 
 
 class Fake:

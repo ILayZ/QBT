@@ -52,3 +52,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS agents_dedicated_paper_account
 CREATE INDEX IF NOT EXISTS agents_journal_paper_order
     ON agents_journal(session_id, (payload->>'client_order_id'), seq DESC)
     WHERE kind IN ('queued', 'dispatch_marked', 'cancel_marked', 'ttl_cancel', 'ttl_cancel_skipped', 'venue_update');
+CREATE INDEX IF NOT EXISTS agents_journal_cancel_evidence
+    ON agents_journal(session_id, (payload->>'client_order_id'), seq DESC)
+    WHERE kind IN ('unsent_canceled','dispatch_unmarked')
+        OR (kind='venue_update' AND payload->>'state'='canceled');

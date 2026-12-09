@@ -7,6 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException
+from queue import Empty, Queue
+from socket import gaierror
+from ssl import SSLError
+from threading import BoundedSemaphore, Thread
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -18,6 +22,7 @@ _PAPER = "https://paper-api.alpaca.markets"
 _DATA = "https://data.alpaca.markets"
 _MAX_RESPONSE = 1_048_576
 _TIMEOUT = 8
+_IN_FLIGHT = BoundedSemaphore(1)
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.]{0,14}")
 _SPOT = re.compile(r"[A-Z][A-Z0-9]{0,11}/USD")
 _ORDER_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
@@ -39,8 +44,61 @@ class Transport(Protocol):
                  body: bytes | None) -> tuple[int, bytes]: ...
 
 
+class _TransportFailure(VenueUnavailable):
+    """Only fixed, credential-free messages may cross the worker boundary."""
+
+
+def _safe_transport_error(error: Exception) -> _TransportFailure:
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return _TransportFailure("Alpaca socket timed out")
+    if isinstance(cause, gaierror):
+        return _TransportFailure("Alpaca DNS resolution failed")
+    if isinstance(cause, SSLError):
+        return _TransportFailure("Alpaca TLS failed")
+    if isinstance(error, URLError) or isinstance(cause, (OSError, HTTPException, ValueError)):
+        return _TransportFailure("Alpaca connection or HTTP protocol failed")
+    return _TransportFailure("Alpaca transport failed unexpectedly")
+
+
 def _transport(method: str, url: str, headers: Mapping[str, str],
                body: bytes | None) -> tuple[int, bytes]:
+    """Bound caller wait across DNS, TLS and reads, with no overlapping retries."""
+    if not _IN_FLIGHT.acquire(blocking=False):
+        raise _TransportFailure("Previous Alpaca request has not finished")
+    result: Queue[tuple[int, bytes] | _TransportFailure] = Queue(maxsize=1)
+
+    def exchange():
+        value: tuple[int, bytes] | _TransportFailure = _TransportFailure("Alpaca transport failed unexpectedly")
+        try:
+            value = _socket_transport(method, url, headers, body)
+        except _TransportFailure as error:
+            # Drop the worker traceback and any captured vendor exception chain.
+            value = _TransportFailure(str(error))
+        except Exception as error:
+            value = _safe_transport_error(error)
+        finally:
+            _IN_FLIGHT.release()
+            result.put_nowait(value)
+
+    try:
+        # Keep socket-level timeouts as well. If the total deadline expires,
+        # the caller must treat any write as ambiguous, not as known unsent.
+        Thread(target=exchange, name="qbt-alpaca", daemon=True).start()
+    except RuntimeError:
+        _IN_FLIGHT.release()
+        raise _TransportFailure("Unable to start Alpaca transport") from None
+    try:
+        value = result.get(timeout=_TIMEOUT)
+    except Empty:
+        raise _TransportFailure("Alpaca request exceeded its deadline") from None
+    if isinstance(value, _TransportFailure):
+        raise value from None
+    return value
+
+
+def _socket_transport(method: str, url: str, headers: Mapping[str, str],
+                      body: bytes | None) -> tuple[int, bytes]:
     """Use TLS verification and never honor environmental proxies or redirects."""
     req = Request(url, data=body, headers=dict(headers), method=method)
     opener = build_opener(ProxyHandler({}), _NoRedirect())
@@ -52,9 +110,12 @@ def _transport(method: str, url: str, headers: Mapping[str, str],
                 # The adapter never exposes error bodies, even when they echo credentials.
                 return exc.code, b""
         with response:
-            return response.status, response.read(_MAX_RESPONSE + 1)
-    except (URLError, OSError, HTTPException, ValueError):
-        raise VenueUnavailable("Alpaca transport unavailable") from None
+            data = response.read(_MAX_RESPONSE + 1)
+            if len(data) > _MAX_RESPONSE:
+                raise _TransportFailure("Alpaca response exceeds size limit")
+            return response.status, data
+    except (URLError, OSError, HTTPException, ValueError) as error:
+        raise _safe_transport_error(error) from None
 
 
 def _json_object(pairs):
@@ -82,8 +143,12 @@ def _request(transport, origin, credentials, method, path, *, query=None, data=N
         headers["Content-Type"] = "application/json"
     try:
         status, content = transport(method, url, headers, body)
-    except (VenueUnavailable, OSError, HTTPException, ValueError):
-        raise VenueUnavailable("Alpaca transport unavailable") from None
+    except _TransportFailure:
+        raise
+    except VenueUnavailable:
+        raise _TransportFailure("Alpaca custom transport unavailable") from None
+    except (OSError, HTTPException, ValueError) as error:
+        raise _safe_transport_error(error) from None
     if status not in allowed:
         # Duplicate-ID and generic validation errors may follow an accepted order.
         # All non-acknowledged writes therefore remain ambiguous.

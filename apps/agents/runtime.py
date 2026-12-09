@@ -23,6 +23,8 @@ TERMINAL = ("filled", "canceled", "rejected")
 # explicit operator resume is required. The count is durable in Postgres so
 # a process supervisor that restarts the worker cannot reset it.
 MAX_RESTART_FAILURES = 5
+_OPERATOR_LOCK_TIMEOUT = "10s"
+_OPERATOR_STATEMENT_TIMEOUT = "15s"
 SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
@@ -343,8 +345,14 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._session(db, _identifier(session_id))
             orders = db.execute(
-                "SELECT client_id,state,side,quantity,limit_price,filled,venue_id,reconcile_needed "
-                "FROM agents_order WHERE session_id=%s ORDER BY client_id",
+                "SELECT o.client_id,o.state,o.side,o.quantity,o.limit_price,o.filled,o.venue_id,o.reconcile_needed,"
+                "c.recorded_at AS canceled_at,c.reason AS cancel_reason FROM agents_order o "
+                "LEFT JOIN LATERAL (SELECT j.recorded_at,coalesce(j.payload->>'reason','venue_reported') AS reason "
+                "FROM agents_journal j WHERE j.session_id=o.session_id AND j.payload->>'client_order_id'=o.client_id "
+                "AND (j.kind IN ('unsent_canceled','dispatch_unmarked') "
+                "OR (j.kind='venue_update' AND j.payload->>'state'='canceled')) "
+                "ORDER BY j.seq DESC LIMIT 1) c ON o.state='canceled' "
+                "WHERE o.session_id=%s ORDER BY o.client_id",
                 (session_id,),
             ).fetchall()
             active = db.execute(
@@ -394,10 +402,13 @@ class PaperRuntime:
         with self._transaction() as db:
             self._set_paused(db, self._session(db, sid), sid, paused)
 
-    def operator_set_paused(self, lease: Lease, paused: bool, *, operator: str) -> None:
-        sid, actor = lease.session_id, _identifier(operator)
+    def operator_set_paused(self, session_id: str, paused: bool, *, operator: str) -> None:
+        """Serialize emergency controls with dispatch without requiring the worker lease."""
+        sid, actor = _identifier(session_id), _identifier(operator)
         with self._transaction() as db:
-            session = self._fence(db, lease)
+            db.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                       (_OPERATOR_LOCK_TIMEOUT, _OPERATOR_STATEMENT_TIMEOUT))
+            session = self._session(db, sid)
             self._set_paused(db, session, sid, paused)
             self._audit(db, sid, "operator_action", action="pause" if paused else "resume", operator=actor)
 
@@ -550,6 +561,11 @@ class PaperRuntime:
                 raise GuardError("observation identifier already has a non-executable decision")
             if session["paused"] or self._uncertain(db, sid):
                 raise GuardError("session paused or reconciliation required")
+            if db.execute(
+                "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
+                (sid, list(OPEN)),
+            ).fetchone():
+                raise GuardError("an active order already exists")
             if not self._fresh(session, observation.observed_at):
                 raise GuardError("observation is stale or future-dated")
             if qty * limit > Decimal(session["config"]["max_order_notional"]):
@@ -582,16 +598,22 @@ class PaperRuntime:
         ).fetchone()
         return row["buy"], row["sell"]
 
-    def dispatch_one(self, lease: Lease, venue: PaperVenue) -> str | None:
-        """Send at most one queued order. Never automatically retry a dispatch."""
+    def dispatch_one(self, lease: Lease, venue: PaperVenue, *, only_client_id: str | None = None) -> str | None:
+        """Attempt one queued order and return its ID, or None if no request was sent.
+
+        An ID is not a success acknowledgment. The associated order may need
+        reconciliation. Never automatically retry a dispatch.
+        """
         sid = lease.session_id
+        target = _identifier(only_client_id) if only_client_id is not None else None
         with self._transaction() as db:
             session = self._fence(db, lease)
             if session["paused"] or self._uncertain(db, sid):
                 return None
             row = db.execute(
                 "SELECT * FROM agents_order WHERE session_id=%s AND state='queued' "
-                "ORDER BY observed_at,client_id LIMIT 1", (sid,)
+                "AND (%s::text IS NULL OR client_id=%s) ORDER BY observed_at,client_id LIMIT 1",
+                (sid, target, target),
             ).fetchone()
             if row is None:
                 return None

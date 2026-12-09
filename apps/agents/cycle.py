@@ -237,5 +237,24 @@ def run_cycle(
             raise
         except GuardError:
             return halt("reject", "runtime_guard")
-    runtime.dispatch_one(lease, venue)
-    return CycleResult("queued", "approved", cid)
+    dispatched = runtime.dispatch_one(lease, venue, only_client_id=cid)
+    if dispatched is not None and dispatched != cid:
+        raise GuardError("dispatch returned a different client order ID")
+    after = runtime.status(session_id)
+    order = next((order for order in after["orders"] if order["client_id"] == cid), None)
+    if order is None:
+        raise GuardError("order missing after queue")
+    state = order["state"]
+    if state == "canceled":
+        return CycleResult("skipped", order.get("cancel_reason") or "order_canceled", cid)
+    if state == "rejected":
+        return CycleResult("reject", "venue_rejected", cid)
+    if state == "uncertain" or order.get("reconcile_needed"):
+        return CycleResult("skipped", "reconciliation_required", cid)
+    if state in {"open", "filled"}:
+        if dispatched == cid:
+            return CycleResult("queued", "approved", cid)
+        return CycleResult("skipped", f"already_{state}", cid)
+    if state != "queued" or dispatched is not None:
+        raise GuardError("unexpected order state after dispatch")
+    return CycleResult("waiting", "paused" if after["paused"] else "not_submitted", cid)

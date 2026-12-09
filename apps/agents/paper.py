@@ -48,6 +48,11 @@ def hash_bytes(value: bytes) -> str:
     return sha256(value).hexdigest()
 
 
+def verify_digest(data: bytes, expected: str | None) -> None:
+    if expected is not None and (not re.fullmatch(r"[a-f0-9]{64}", expected) or hash_bytes(data) != expected):
+        raise InvalidInput("journal does not match the externally supplied SHA-256")
+
+
 def json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
 
@@ -272,7 +277,10 @@ def _simulate(
 
 
 def replay_paper(bars: list[Bar], data_sha: str, journal: bytes) -> bytes:
-    events = [load_json(line) for line in journal.decode("utf-8").splitlines()]
+    try:
+        events = [load_json(line) for line in journal.decode("utf-8").splitlines()]
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise InvalidInput("invalid journal JSONL encoding or syntax") from error
     if not events or not all(isinstance(event, dict) for event in events):
         raise InvalidInput("expected a JSONL event journal")
     header = events[0]

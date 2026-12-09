@@ -65,3 +65,11 @@ strings, at most eight fraction digits, not JSON numbers or exponent notation.
   recalculated, not accepted from the original output.
 - Invalid input produces exit code 2 and no JSONL on standard output. The example is intentionally bounded to 10,000
   bars; redirection, file retention and authentication are left to the caller.
+
+For provenance, store the complete journal's SHA-256 output separately at capture
+time and pass it to replay as `--expected-journal-sha256 DIGEST`. Without that
+external anchor, a fully regenerated but internally consistent file can still
+replay. Bars and proposals are capped at 2 MiB each; replay journals at 32 MiB.
+For an incremental, checkpointed offline simulation use the Rust `qbt paper`
+command; the Python scripted fixture intentionally runs from immutable inputs
+and can be rerun from the start without provider or venue calls.

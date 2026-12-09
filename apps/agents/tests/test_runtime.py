@@ -378,6 +378,12 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual((status["cash"], status["position"]), (D(60), D(2)))
         self.assertEqual(status["orders"][0]["state"], "canceled")
         self.assertEqual(self.venue.cancellations, [cid])
+        events = self.runtime.journal(self.sid)
+        attempt = next(x for x in events if x["kind"] == "ttl_cancel")
+        terminal = next(x for x in events if x["kind"] == "venue_update" and x["payload"]["state"] == "canceled")
+        self.assertGreater(terminal["seq"], attempt["seq"])
+        self.assertEqual(status["orders"][0]["canceled_at"], terminal["recorded_at"])
+        self.assertEqual(status["orders"][0]["cancel_reason"], "venue_reported")
         self.assertEqual([x["kind"] for x in self.runtime.journal(self.sid)].count("ttl_cancel"), 1)
         self.assertIsNotNone(self.queue("3", observation=self.obs("after-cancel")))
 
@@ -532,6 +538,96 @@ class RuntimePostgresTests(unittest.TestCase):
         self.runtime.reconcile(self.lease, self.venue)
         self.assertEqual(self.venue.cancellations, [])
 
+    def test_operator_pause_and_dry_run_work_while_worker_owns_lease(self):
+        cid = self.queue("4")
+        argv = ["--session", self.sid, "--confirm-paper-only"]
+        initial = self.runtime.journal(self.sid)
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), patch.object(operator, "AlpacaPaper") as venue:
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(operator.main([*argv, "cancel", cid, "--operator", "ops", "--dry-run"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["action"], "local_cancel")
+            self.assertEqual(self.runtime.journal(self.sid), initial)
+            self.assertEqual(operator.main([*argv, "cancel", cid, "--operator", "ops", "--confirm-cancel", "other"]), 2)
+            self.assertEqual(self.runtime.journal(self.sid), initial)
+            with redirect_stdout(StringIO()):
+                self.assertEqual(operator.main([*argv, "pause", "--operator", "ops"]), 0)
+                self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
+                self.assertEqual(operator.main([*argv, "resume", "--operator", "ops"]), 0)
+            venue.assert_not_called()
+        self.assertEqual([x["payload"]["action"] for x in self.runtime.journal(self.sid)
+                          if x["kind"] == "operator_action"], ["pause", "resume"])
+
+    def test_anchored_journal_prefix_survives_append_but_detects_mutation(self):
+        self.queue("1")
+        argv = ["--session", self.sid, "--confirm-paper-only", "journal"]
+
+        def journal(*args):
+            with redirect_stdout(StringIO()) as out, patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}):
+                code = operator.main([*argv, *args])
+            return code, json.loads(out.getvalue()) if out.getvalue() else None
+
+        code, checkpoint = journal()
+        self.assertEqual(code, 0)
+        anchor = ["--through-seq", str(checkpoint["through_seq"]), "--expected-sha256", checkpoint["sha256"]]
+        self.runtime.set_paused(self.sid, True)
+        self.assertEqual(journal(*anchor), (0, checkpoint))
+        with self.runtime._transaction() as db:
+            db.execute("UPDATE agents_journal SET payload=payload || jsonb_build_object('altered',true) "
+                       "WHERE session_id=%s AND kind='queued'", (self.sid,))
+        self.assertEqual(journal(*anchor), (2, None))
+
+    def test_journal_rejects_sequence_owned_by_another_session(self):
+        self.queue("1")
+        other = self.sid + "-gap"
+        self.runtime.create_session(other, SessionConfig("BTC/USD", D("100"), D("100")))
+        gap = self.runtime.journal(other)[0]["seq"]
+        self.runtime.set_paused(self.sid, True)
+        seqs = [row["seq"] for row in self.runtime.journal(self.sid)]
+        self.assertLess(seqs[0], gap)
+        self.assertGreater(seqs[-1], gap)
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), redirect_stdout(StringIO()) as output:
+            self.assertEqual(operator.main([
+                "--session", self.sid, "--confirm-paper-only", "journal", "--through-seq", str(gap),
+            ]), 2)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_uncertain_order_blocks_second_order_even_with_available_assets(self):
+        first = self.queue("1")
+        self.venue.failure = VenueUnavailable("unknown outcome")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        status = self.runtime.status(self.sid)
+        self.assertEqual(status["orders"][0]["state"], "uncertain")
+        with self.assertRaisesRegex(GuardError, "reconciliation"):
+            self.queue("1", observation=self.obs("second"))
+        self.assertEqual(self.venue.submissions, [first])
+
+    def test_operator_pause_lock_timeout_leaves_no_audit_or_pause(self):
+        from psycopg.errors import LockNotAvailable
+
+        with self.runtime._transaction() as blocker:
+            self.runtime._session(blocker, self.sid)
+            with (
+                patch("apps.agents.runtime._OPERATOR_LOCK_TIMEOUT", "30ms"),
+                self.assertRaises(LockNotAvailable),
+            ):
+                self.runtime.operator_set_paused(self.sid, True, operator="ops")
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+        self.assertNotIn("operator_action", [event["kind"] for event in self.runtime.journal(self.sid)])
+
+    def test_queue_rejects_second_active_order_even_when_assets_are_available(self):
+        first = self.queue("1")
+        for state in ("queued", "open"):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(GuardError, "active order"):
+                    self.queue("1", observation=self.obs("second"))
+                if state == "queued":
+                    self.runtime.dispatch_one(self.lease, self.venue)
+        self.assertTrue(self.runtime.cancel_order(self.lease, first, self.venue))
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual(order["cancel_reason"], "venue_reported")
+        self.assertIsNotNone(order["canceled_at"])
+        self.assertNotEqual(self.queue("1", observation=self.obs("second")), first)
+
     def test_operator_cli_cancel_queued_and_status_then_pause_resume(self):
         cid = self.queue("4")
         self.runtime.release(self.lease)
@@ -544,7 +640,7 @@ class RuntimePostgresTests(unittest.TestCase):
 
         self.assertEqual(run("status")["oldest_active_order"]["client_id"], cid)
         self.assertTrue(run("pause", "--operator", "incident-owner")["paused"])
-        self.assertTrue(run("cancel", cid, "--operator", "incident-owner")["canceled"])
+        self.assertTrue(run("cancel", cid, "--operator", "incident-owner", "--confirm-cancel", cid)["canceled"])
         self.assertFalse(run("resume", "--operator", "incident-owner")["paused"])
         self.assertIsNone(run("status")["oldest_active_order"])
         kinds = [(x["kind"], x["payload"].get("operator")) for x in self.runtime.journal(self.sid)]
@@ -563,7 +659,7 @@ class RuntimePostgresTests(unittest.TestCase):
             for state, cid in ids.items():
                 with self.subTest(state=state), redirect_stdout(StringIO()) as output:
                     rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                        "--operator", "incident-owner"])
+                                        "--operator", "incident-owner", "--confirm-cancel", cid])
                     self.assertEqual(rc, 0)
                     self.assertEqual(json.loads(output.getvalue()), {
                         "client_order_id": cid, "state": state, "canceled": state == "canceled",
@@ -574,6 +670,23 @@ class RuntimePostgresTests(unittest.TestCase):
         noop_entries = [x["payload"] for x in self.runtime.journal(self.sid) if x["kind"] == "operator_action"]
         self.assertEqual({x["client_order_id"] for x in noop_entries}, set(ids.values()))
         self.assertTrue(all(x["result"] == "already_terminal" for x in noop_entries))
+
+    def test_terminal_cancel_dry_run_is_noop_even_with_old_reconcile_flag(self):
+        cid = self.queue("1")
+        self.assertTrue(self.runtime.cancel_order(self.lease, cid))
+        with self.runtime._transaction() as db:
+            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+        journal = self.runtime.journal(self.sid)
+        with (
+            patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
+            patch.object(operator, "AlpacaPaper") as venue,
+            redirect_stdout(StringIO()) as output,
+        ):
+            self.assertEqual(operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
+                                            "--operator", "incident-owner", "--dry-run"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["action"], "noop")
+            venue.assert_not_called()
+        self.assertEqual(self.runtime.journal(self.sid), journal)
 
     def test_operator_terminal_fill_during_cancel_is_confirmed(self):
         cid = self.queue("1")
@@ -599,12 +712,66 @@ class RuntimePostgresTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue):
             with redirect_stdout(StringIO()) as output:
                 rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                    "--operator", "incident-owner"])
+                                    "--operator", "incident-owner", "--confirm-cancel", cid])
         self.assertEqual(rc, 3)
         self.assertEqual(json.loads(output.getvalue()), {
             "client_order_id": cid, "state": "open", "canceled": False, "outcome": "unconfirmed",
         })
         self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "cancel_uncertain")
+
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertIsNone(order["canceled_at"])
+        self.assertIsNone(order["cancel_reason"])
+        self.assertIn("cancel_marked", [event["kind"] for event in self.runtime.journal(self.sid)])
+
+    def test_cycle_reports_real_runtime_uncertain_dispatch_not_approved(self):
+        from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
+        from apps.agents.paper import Bar
+
+        class Target:
+            def propose(self, _snapshot):
+                return {"action": "target_weight", "weight": "0.5"}
+
+        sid, account = uuid4().hex, uuid4().hex
+        self.runtime.create_session(sid, SessionConfig("BTC/USD", D(100), D(100), paper_account_id=account))
+        lease = self.runtime.claim(sid, "worker")
+        now = datetime.now(timezone.utc)
+        market = DecisionInput("BTC/USD", Bar(now - timedelta(seconds=2), D(20), D(20)),
+                               1, D(20), D(20), now - timedelta(seconds=1), True)
+        self.venue.failure = VenueUnavailable("unknown submission outcome")
+        result = run_cycle(self.runtime, lease, self.venue, Target(), market, PaperBalances(account, D(100), D(0)),
+                           RiskLimits(D("0.5"), D("0.01"), D("0.01")), now=now)
+        self.assertEqual((result.state, result.reason), ("skipped", "reconciliation_required"))
+        status = self.runtime.status(sid)
+        self.assertEqual(status["orders"][0]["state"], "uncertain")
+        self.assertTrue(status["paused"])
+        self.assertEqual(self.venue.submissions, [result.client_order_id])
+
+    def test_venue_cancel_before_local_crash_requires_terminal_reconciliation(self):
+        cid = self.queue("1")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        cancel = self.venue.cancel
+
+        def cancel_then_crash(*args):
+            cancel(*args)
+            raise RuntimeError("simulate worker death after broker accepted the cancel")
+
+        with patch.object(self.venue, "cancel", side_effect=cancel_then_crash), self.assertRaises(RuntimeError):
+            self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="ops")
+        self.assertEqual(self.venue.orders[cid].status, "canceled")
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", True))
+        self.assertEqual((order["canceled_at"], order["cancel_reason"]), (None, None))
+        with self.assertRaisesRegex(GuardError, "reconcile uncertainty"):
+            self.runtime.set_paused(self.sid, False)
+        self.expire()
+        successor = self.runtime.claim(self.sid, "cancel-recovery")
+        self.runtime.reconcile(successor, self.venue)
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual(order["state"], "canceled")
+        self.assertIsNotNone(order["canceled_at"])
+        self.assertEqual(order["cancel_reason"], "venue_reported")
+        self.assertEqual(self.venue.cancellations, [cid])
 
     def test_operator_open_cancel_uses_pinned_paper_account(self):
         self.sid = uuid4().hex
@@ -618,7 +785,7 @@ class RuntimePostgresTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(operator, "AlpacaPaper", return_value=self.venue) as adapter:
             with redirect_stdout(StringIO()) as output:
                 rc = operator.main(["--session", self.sid, "--confirm-paper-only", "cancel", cid,
-                                    "--operator", "incident-owner"])
+                                    "--operator", "incident-owner", "--confirm-cancel", cid])
         self.assertEqual(rc, 0)
         result = json.loads(output.getvalue())
         self.assertTrue(result["canceled"])
@@ -627,6 +794,11 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(self.venue.cancellations, [cid])
         entry = next(i for i in self.runtime.journal(self.sid) if i["kind"] == "cancel_marked")
         self.assertEqual((entry["payload"]["operator"], entry["payload"]["client_order_id"]), ("incident-owner", cid))
+        terminal = next(i for i in self.runtime.journal(self.sid)
+                        if i["kind"] == "venue_update" and i["payload"]["state"] == "canceled")
+        status = self.runtime.status(self.sid)["orders"][0]
+        self.assertGreater(terminal["seq"], entry["seq"])
+        self.assertEqual((status["canceled_at"], status["cancel_reason"]), (terminal["recorded_at"], "venue_reported"))
 
     def test_stale_data_at_queue_and_dispatch_never_reaches_venue(self):
         with self.assertRaises(GuardError):
