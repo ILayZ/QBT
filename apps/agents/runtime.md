@@ -201,6 +201,27 @@ After resolution, an explicit reconcile of that same ID checks the pinned
 paper account. Any report about this provably unsent order quarantines the
 session without booking a fill; an unavailable lookup is not confirmation.
 The normal polling loop does not monitor these canceled IDs.
+
+**Quarantine runbook.** An unexpected report on a resolved ID trips
+`venue_mismatch`. Missing or contradictory local preparation evidence
+instead returns `dispatch_evidence_mismatch` (exit 3) without contacting
+the venue or releasing the reservation. Neither quarantine can be cleared
+with `resume`, a subsequent missing lookup, or a passing balance check.
+
+1. Keep the session paused and stop its worker. Save the session status,
+   affected IDs, journal fingerprint (with its sequence number), and a
+   database backup as incident evidence. Do not edit rows or the journal.
+2. For a venue mismatch, verify the pinned paper account and compare the
+   broker's order and fill history, balances, and positions with that
+   evidence. For an evidence mismatch, investigate the row and journal
+   against a trusted backup and externally saved fingerprint. Do not treat
+   an absent broker report as proof that the order was never authorized.
+3. There is no supported in-place recovery from either quarantine. Retain
+   the old session and its evidence. Only after resolving the discrepancy
+   and accounting for outstanding orders and fills should an operator
+   provision a fresh session with a verified clean dedicated paper account
+   and confirm starting balances and zero position before enabling its worker.
+
 A 404, a missing open order and a waiting period do not prove a timed-out
 submission will never appear. The order and its reservation stay unresolved
 on that evidence. Do not edit the journal, release the reservation, or

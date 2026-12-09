@@ -361,6 +361,10 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
     def test_operator_resolves_prepared_order_after_process_death_without_retry(self):
         cid = self.queue("5")
         self._kill_dispatch_after_commit(1)
+        journal = self.runtime.journal(self.sid)
+        self.assertEqual([e["kind"] for e in journal], ["session_created", "queued", "dispatch_prepared"])
+        self.assertEqual(journal[-1]["payload"],
+                         {"version": 1, "client_order_id": cid, "lease_epoch": self.lease.epoch})
         self.expire()
         lease = self.runtime.claim(self.sid, "successor")
         with self.runtime._transaction() as db:
@@ -408,6 +412,32 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
         self.assertEqual(after["pause_reason"], "venue_mismatch")
         self.assertEqual((after["cash"], after["position"]), (before["cash"], before["position"]))
         self.assertEqual(self.venue.submissions, [fresh])
+        self.venue.orders.pop(cid)
+        self.assertEqual(self.runtime.operator_reconcile_order(now, cid, self.venue, operator="ops")["outcome"],
+                         "resolved_unsent_no_report")
+        with self.assertRaises(GuardError):
+            self.runtime.operator_set_paused(self.sid, False, operator="ops")
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
+
+    def test_prepared_order_with_missing_evidence_quarantines_without_broker_io(self):
+        cid = self.queue("5")
+        self._kill_dispatch_after_commit(1)
+        self.expire()
+        lease = self.runtime.claim(self.sid, "successor")
+        with self.runtime._transaction() as db:
+            db.execute("DELETE FROM agents_journal WHERE session_id=%s AND kind='dispatch_prepared'", (self.sid,))
+        with patch.object(self.venue, "lookup", side_effect=AssertionError("no lookup for corrupt preparation")):
+            result = self.runtime.operator_reconcile_order(lease, cid, self.venue, operator="ops")
+        self.assertEqual((result["confirmed"], result["outcome"]), (False, "dispatch_evidence_mismatch"))
+        self.assertFalse(self.runtime.reconcile_balances(lease, D(0), D(0)))
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "dispatch_evidence_mismatch")
+        with self.assertRaisesRegex(GuardError, "not provably unsent"):
+            self.runtime.operator_resolve_unsent(lease, cid, operator="ops")
+        with self.assertRaises(GuardError):
+            self.runtime.operator_set_paused(self.sid, False, operator="ops")
+        with self.runtime._transaction() as db:
+            self.assertEqual(self.runtime._reservations(db, self.sid), (D(100), D(0)))
+        self.assertEqual(self.venue.submissions, [])
 
     def test_operator_refuses_authorized_order_after_process_death_and_missing_lookup(self):
         cid = self.queue("5")

@@ -29,6 +29,7 @@ SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
+_HARD_QUARANTINES = {"venue_mismatch", "dispatch_evidence_mismatch"}
 
 # Use the same durable journal point for displayed ages and TTL enforcement.
 # Missing evidence leaves the age unknown; a market bar timestamp is not an
@@ -388,7 +389,7 @@ class PaperRuntime:
             if not session["paused"]:
                 self._pause(db, sid, "operator")
             return
-        if self._uncertain(db, sid) or session["pause_reason"] in {"venue_mismatch", "balance_mismatch"}:
+        if self._uncertain(db, sid) or session["pause_reason"] in _HARD_QUARANTINES | {"balance_mismatch"}:
             raise GuardError("reconcile uncertainty before unpausing")
         db.execute(
             "UPDATE agents_session SET paused=false,pause_reason=NULL,"
@@ -705,12 +706,12 @@ class PaperRuntime:
                 raise GuardError("pause the paper session before resolving an unsent order")
             seq = self._preparation_seq(db, row)
             if seq is None:
-                raise GuardError("order is not provably unsent; reconcile with the venue")
+                raise GuardError("order is not provably unsent; check status and reconciliation outcome")
             db.execute("UPDATE agents_order SET state='canceled',reconcile_needed=false "
                        "WHERE session_id=%s AND client_id=%s", (sid, cid))
             self._audit(db, sid, "dispatch_unmarked", client_order_id=cid, reason="never_authorized",
                         state="canceled", operator=actor, preparation_seq=seq)
-            return {"client_order_id": cid, "state": "canceled", "paused": True, "preparation_seq": seq}
+            return {"client_order_id": cid, "state": "canceled", "paused": session["paused"], "preparation_seq": seq}
 
     def reconcile(self, lease: Lease, venue: PaperVenue) -> int:
         """Resolve ambiguous and active orders using their stable client IDs."""
@@ -799,9 +800,13 @@ class PaperRuntime:
         sid, cid = row["session_id"], row["client_id"]
         if row["dispatch_stage"] == "prepared":
             known = self._preparation_seq(db, row) is not None
+            if not known:
+                if session["pause_reason"] not in _HARD_QUARANTINES:
+                    self._pause(db, sid, "dispatch_evidence_mismatch")
+                return False, "dispatch_evidence_mismatch"
             if not session["paused"]:
-                self._pause(db, sid, "dispatch_not_authorized" if known else "venue_mismatch")
-            return False, "known_unsent" if known else "venue_report_unconfirmed"
+                self._pause(db, sid, "dispatch_not_authorized")
+            return False, "known_unsent"
         failure = "lookup_missing"
         try:
             reply = venue.lookup(cid, session["config"]["symbol"])
@@ -813,7 +818,7 @@ class PaperRuntime:
             # Even a successful 404 does not prove a timed-out POST will never arrive.
             db.execute("UPDATE agents_order SET reconcile_needed=true WHERE session_id=%s AND client_id=%s",
                        (sid, cid))
-            if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch", "cancel_uncertain"}:
+            if session["pause_reason"] not in _HARD_QUARANTINES | {"balance_mismatch", "cancel_uncertain"}:
                 reason = "cancel_uncertain" if self._cancel_is_pending(db, row) else "dispatch_uncertain"
                 self._pause(db, sid, reason)
             return False, failure
@@ -939,7 +944,7 @@ class PaperRuntime:
             return CancelResult(reply.status, "canceled" if reply.status == "canceled" else "terminal_during_cancel")
 
     def _pause_cancel_pending(self, db, sid) -> None:
-        if self._session(db, sid)["pause_reason"] not in {"venue_mismatch", "balance_mismatch"}:
+        if self._session(db, sid)["pause_reason"] not in _HARD_QUARANTINES | {"balance_mismatch"}:
             self._pause(db, sid, "cancel_uncertain")
 
     def reconcile_balances(self, lease: Lease, cash: Decimal, position: Decimal) -> bool:
@@ -951,7 +956,7 @@ class PaperRuntime:
             matched = (cash, position) == (current["cash"], current["position"])
             self._audit(db, sid, "balance_check", matched=matched, cash=str(cash), position=str(position))
             if not matched:
-                if current["pause_reason"] != "venue_mismatch":
+                if current["pause_reason"] not in _HARD_QUARANTINES:
                     self._pause(db, sid, "balance_mismatch")
             elif current["pause_reason"] == "balance_mismatch":
                 db.execute(
