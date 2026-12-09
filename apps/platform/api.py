@@ -504,9 +504,11 @@ def _live_worker_grace_seconds():
         lease = 30.0
     return 3 * lease
 
+
 @app.get("/capacity", include_in_schema=False)
 def capacity(request: Request, account_id: AccountID):
-    
+    # Private execution-capacity signal: unlike /metrics it also answers in shared mode,    
+    # so a dead worker fleet cannot hide behind a healthy API probe. In shared mode it
     # is operator-only: only the Local project owner (Basic auth with the owner token)
     # may read it, so it stays private behind a reverse proxy. In local mode the API
     # is single-user on loopback by construction. It carries no project or run
