@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from apps.agents.alpaca import AlpacaMarketData, AlpacaPaper
+from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
+from apps.agents.paper import Bar
 from apps.agents.paper_poll import poll_once
 from apps.agents.runtime import PaperRuntime, SessionConfig
 
@@ -34,6 +36,76 @@ class PaperStackTests(TestCase):
         self.assertTrue(rt.reserve_model_call(two, "bar-2", *max_policy))
         self.assertFalse(rt.reserve_model_call(two, "bar-3", *max_policy))
         self.assertEqual(len([v for v in rt.journal(sid) if v["kind"] == "model_reserved"]), 2)
+
+    def test_preflight_expiry_cancels_but_attempted_post_stays_uncertain(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        for case in ("quote_deadline", "observation_deadline", "post_timeout"):
+            with self.subTest(case=case):
+                self.assert_dispatch_deadline(rt, case)
+
+    def assert_dispatch_deadline(self, rt, case):
+        sid, account = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300), max_observation_age_seconds=20,
+                                             paper_account_id=account))
+        now = datetime.now(timezone.utc)
+        adapter_time = now
+        observed_at = now - timedelta(seconds=10)
+        quote_time = now - timedelta(seconds=1)
+        quote_age = 8 if case == "quote_deadline" else 30
+        deadline = min(observed_at + timedelta(seconds=20), quote_time + timedelta(seconds=quote_age))
+        market = DecisionInput("AAPL", Bar(observed_at, D(100), D(100)), 1, D(100), D(99), quote_time, True)
+        calls = []
+
+        class Buy:
+            def propose(self, _snapshot):
+                return {"action": "target_weight", "weight": "0.2"}
+
+        def broker(method, url, _headers, _body):
+            nonlocal adapter_time
+            path = urlsplit(url).path
+            calls.append((method, path))
+            if (method, path) == ("GET", "/v2/account"):
+                return 200, json.dumps({"id": account, "currency": "USD", "status": "ACTIVE",
+                                        "account_blocked": False, "trading_blocked": False,
+                                        "cash": "1000"}).encode()
+            if (method, path) == ("GET", "/v2/assets/AAPL"):
+                return 200, b'{"symbol":"AAPL","class":"us_equity","status":"active","tradable":true}'
+            if (method, path) == ("GET", "/v2/clock"):
+                if case != "post_timeout":
+                    adapter_time = deadline + timedelta(microseconds=1)
+                return 200, json.dumps({"timestamp": adapter_time.isoformat(), "is_open": True,
+                                        "next_close": (now + timedelta(hours=1)).isoformat()}).encode()
+            self.assertEqual((method, path), ("POST", "/v2/orders"))
+            adapter_time = deadline + timedelta(microseconds=1)
+            raise TimeoutError("ambiguous response")
+
+        venue = AlpacaPaper("paper-key", "paper-secret", transport=broker,
+                            now=lambda: adapter_time, expected_account_id=account)
+        lease = rt.claim(sid, "worker")
+        result = run_cycle(rt, lease, venue, Buy(), market, PaperBalances(account, D(1000), D(0)),
+                           RiskLimits(D("0.5"), D(1), D("0.01"), quote_age), now=now)
+        snapshot = rt.status(sid)
+        row, = snapshot["orders"]
+        events = rt.journal(sid)
+        self.assertEqual(next(e["payload"]["submission_deadline"] for e in events if e["kind"] == "queued"),
+                         deadline.isoformat())
+        self.assertEqual((snapshot["cash"], snapshot["position"]), (D(1000), D(0)))
+        with rt._transaction() as db:
+            reserved = rt._reservations(db, sid)
+        if case == "post_timeout":
+            self.assertEqual(calls.count(("POST", "/v2/orders")), 1)
+            self.assertEqual((result.reason, row["state"], snapshot["pause_reason"], reserved),
+                             ("reconciliation_required", "uncertain", "dispatch_uncertain", (D(200), D(0))))
+            self.assertNotIn("unsent_canceled", [e["kind"] for e in events])
+        else:
+            self.assertNotIn(("POST", "/v2/orders"), calls)
+            self.assertEqual((result.reason, row["state"], row["cancel_reason"], reserved),
+                             ("submission_deadline_expired", "canceled", "submission_deadline_expired",
+                              (D(0), D(0))))
+            self.assertIn("dispatch_marked", [e["kind"] for e in events])
+            self.assertEqual(events[-1]["kind"], "unsent_canceled")
+            self.assertEqual(events[-1]["payload"]["reason"], "submission_deadline_expired")
 
     def test_gateway_to_venue_and_restart_does_not_duplicate_order(self):
         rt = PaperRuntime(DSN)

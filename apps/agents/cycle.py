@@ -5,7 +5,7 @@ This module is not a continuous market-data scheduler and creates no credentials
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, localcontext
 from hashlib import sha256
 from typing import Literal
@@ -163,11 +163,14 @@ def run_cycle(
 
     if not market.market_open:
         return CycleResult("waiting", "market_closed")
-    bar_age = (now - market.bar.timestamp).total_seconds()
-    quote_age = (now - market.quote_time).total_seconds()
+    now_utc = now.astimezone(timezone.utc)
+    bar_time = market.bar.timestamp.astimezone(timezone.utc)
+    quote_time = market.quote_time.astimezone(timezone.utc)
+    bar_age = (now_utc - bar_time).total_seconds()
+    quote_age = (now_utc - quote_time).total_seconds()
     if not 0 <= bar_age <= cfg["max_observation_age_seconds"] or not 0 <= quote_age <= limits.quote_age_seconds:
         return CycleResult("waiting", "stale_or_future_data")
-    if market.quote_time < market.bar.timestamp or market.sell_limit > market.buy_limit:
+    if quote_time < bar_time or market.sell_limit > market.buy_limit:
         return CycleResult("waiting", "inconsistent_quote")
 
     states = {x["state"] for x in sess["orders"]}
@@ -179,7 +182,7 @@ def run_cycle(
     if not runtime.reconcile_balances(lease, balances.cash, balances.quantity):
         return CycleResult("waiting", "balance_mismatch")
 
-    time = market.bar.timestamp.astimezone(timezone.utc).isoformat()
+    time = bar_time.isoformat()
     obs_id = sha256(f"{market.symbol}|{time}".encode()).hexdigest()
     if runtime.observation_seen(session_id, obs_id):
         return CycleResult("skipped", "already_decided")
@@ -198,7 +201,7 @@ def run_cycle(
             "equity": decimal_text(equity),
             "buy_limit": decimal_text(market.buy_limit),
             "sell_limit": decimal_text(market.sell_limit),
-            "quote_time": market.quote_time.astimezone(timezone.utc).isoformat(),
+            "quote_time": quote_time.isoformat(),
             "policy_cap": decimal_text(limits.max_weight),
         })
         proposal, meta = _receipt(provider, snap, runtime=runtime, lease=lease, obs_id=obs_id)
@@ -212,7 +215,7 @@ def run_cycle(
             return halt("hold", "model_usage_exceeded")
         if meta.get("provider_failed"):
             return halt("hold", "provider_failure")
-        quote_age_after_model = (datetime.now(timezone.utc) - market.quote_time).total_seconds()
+        quote_age_after_model = (datetime.now(timezone.utc) - quote_time).total_seconds()
         if use_wall_clock and quote_age_after_model > limits.quote_age_seconds:
             return halt("hold", "quote_expired_during_decision")
         if proposal.target_weight is None:
@@ -232,7 +235,8 @@ def run_cycle(
         if side == "buy" and (quantity + size) * price > (cash + quantity * price) * limits.max_weight:
             return halt("reject", "estimated_fill_weight_cap")
         try:
-            cid = runtime.queue(lease, obs, side, size, price, intent)
+            cid = runtime.queue(lease, obs, side, size, price, intent,
+                                quote_deadline=quote_time + timedelta(seconds=limits.quote_age_seconds))
         except LeaseLost:
             raise
         except GuardError:
