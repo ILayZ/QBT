@@ -50,6 +50,20 @@ class TransportDeadlineTests(unittest.TestCase):
             self.assertIsNone(caught.exception.__cause__)
             self.assertIsNone(caught.exception.__context__)
 
+    def test_custom_transport_uses_fixed_categories(self):
+        from socket import gaierror
+
+        for error, diagnostic in (
+            (gaierror("sensitive host"), "DNS resolution failed"),
+            (VenueUnavailable("sensitive trace"), "custom transport unavailable"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                source = AlpacaMarketData(transport=lambda *_: None)
+                with self.assertRaisesRegex(VenueUnavailable, diagnostic) as caught:
+                    with patch.object(source, "_transport", side_effect=error):
+                        source.latest_quote("AAPL")
+                self.assertNotIn("sensitive", str(caught.exception))
+
     def test_response_size_diagnostic_crosses_transport_boundary(self):
         from io import BytesIO
 

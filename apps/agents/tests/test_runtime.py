@@ -724,6 +724,55 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertIsNone(order["cancel_reason"])
         self.assertIn("cancel_marked", [event["kind"] for event in self.runtime.journal(self.sid)])
 
+    def test_cycle_reports_real_runtime_uncertain_dispatch_not_approved(self):
+        from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
+        from apps.agents.paper import Bar
+
+        class Target:
+            def propose(self, _snapshot):
+                return {"action": "target_weight", "weight": "0.5"}
+
+        sid, account = uuid4().hex, uuid4().hex
+        self.runtime.create_session(sid, SessionConfig("BTC/USD", D(100), D(100), paper_account_id=account))
+        lease = self.runtime.claim(sid, "worker")
+        now = datetime.now(timezone.utc)
+        market = DecisionInput("BTC/USD", Bar(now - timedelta(seconds=2), D(20), D(20)),
+                               1, D(20), D(20), now - timedelta(seconds=1), True)
+        self.venue.failure = VenueUnavailable("unknown submission outcome")
+        result = run_cycle(self.runtime, lease, self.venue, Target(), market, PaperBalances(account, D(100), D(0)),
+                           RiskLimits(D("0.5"), D("0.01"), D("0.01")), now=now)
+        self.assertEqual((result.state, result.reason), ("skipped", "reconciliation_required"))
+        status = self.runtime.status(sid)
+        self.assertEqual(status["orders"][0]["state"], "uncertain")
+        self.assertTrue(status["paused"])
+        self.assertEqual(self.venue.submissions, [result.client_order_id])
+
+    def test_venue_cancel_before_local_crash_requires_terminal_reconciliation(self):
+        cid = self.queue("1")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        cancel = self.venue.cancel
+
+        def cancel_then_crash(*args):
+            cancel(*args)
+            raise RuntimeError("simulate worker death after broker accepted the cancel")
+
+        with patch.object(self.venue, "cancel", side_effect=cancel_then_crash), self.assertRaises(RuntimeError):
+            self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="ops")
+        self.assertEqual(self.venue.orders[cid].status, "canceled")
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", True))
+        self.assertEqual((order["canceled_at"], order["cancel_reason"]), (None, None))
+        with self.assertRaisesRegex(GuardError, "reconcile uncertainty"):
+            self.runtime.set_paused(self.sid, False)
+        self.expire()
+        successor = self.runtime.claim(self.sid, "cancel-recovery")
+        self.runtime.reconcile(successor, self.venue)
+        order = self.runtime.status(self.sid)["orders"][0]
+        self.assertEqual(order["state"], "canceled")
+        self.assertIsNotNone(order["canceled_at"])
+        self.assertEqual(order["cancel_reason"], "venue_reported")
+        self.assertEqual(self.venue.cancellations, [cid])
+
     def test_operator_open_cancel_uses_pinned_paper_account(self):
         self.sid = uuid4().hex
         account = str(uuid4())

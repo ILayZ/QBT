@@ -118,6 +118,11 @@ operator merely because a cancel was attempted. `cancel_marked` and
 order to canceled. Only confirmed terminal evidence supplies the timestamp,
 so a failed or unresolved request leaves both cancellation fields unset.
 Known-unsent canceled orders are terminal locally and are not looked up later.
+If the broker accepted a cancel but the worker died before committing the
+confirmation, status deliberately keeps the order unresolved and the
+cancellation fields unset. Reconciliation can verify the terminal result
+and record the database observation time; it does not invent the broker's
+cancellation time or send another cancel.
 
 ```sh
 op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }

@@ -145,8 +145,10 @@ def _request(transport, origin, credentials, method, path, *, query=None, data=N
         status, content = transport(method, url, headers, body)
     except _TransportFailure:
         raise
-    except (VenueUnavailable, OSError, HTTPException, ValueError):
-        raise VenueUnavailable("Alpaca transport unavailable") from None
+    except VenueUnavailable:
+        raise _TransportFailure("Alpaca custom transport unavailable") from None
+    except (OSError, HTTPException, ValueError) as error:
+        raise _safe_transport_error(error) from None
     if status not in allowed:
         # Duplicate-ID and generic validation errors may follow an accepted order.
         # All non-acknowledged writes therefore remain ambiguous.

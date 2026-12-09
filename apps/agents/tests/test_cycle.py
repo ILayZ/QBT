@@ -47,6 +47,7 @@ class FakeRuntime:
     def dispatch_one(self, lease, venue, *, only_client_id):
         assert only_client_id == self.pending.client_order_id
         self.sent.append(self.pending)
+        self.snapshot["orders"] = [{"client_id": self.pending.client_order_id, "state": "filled"}]
         return self.pending.client_order_id
 
 
@@ -100,6 +101,7 @@ class CycleTests(TestCase):
             ("open", False, ("skipped", "already_open")),
             ("filled", False, ("skipped", "already_filled")),
             ("uncertain", True, ("skipped", "reconciliation_required")),
+            ("uncertain", False, ("skipped", "reconciliation_required")),
             ("rejected", False, ("reject", "venue_rejected")),
         ):
             with self.subTest(state=state, paused=paused):
@@ -110,6 +112,27 @@ class CycleTests(TestCase):
                     self.runtime.snapshot.update(orders=[{"client_id": "fixture", "state": state}], paused=paused)
 
                 self.runtime.dispatch_one = no_dispatch
+                result = self.run_with(Policy({"action": "target_weight", "weight": "0.4"}))
+                self.assertEqual((result.state, result.reason), expected)
+
+    def test_dispatch_id_is_not_confirmation_of_success(self):
+        for state, paused, needs_reconcile, expected in (
+            ("uncertain", True, False, ("skipped", "reconciliation_required")),
+            ("uncertain", False, False, ("skipped", "reconciliation_required")),
+            ("open", True, True, ("skipped", "reconciliation_required")),
+            ("rejected", False, False, ("reject", "venue_rejected")),
+        ):
+            with self.subTest(state=state, paused=paused):
+                self.runtime = FakeRuntime()
+
+                def attempt(_lease, _venue, *, only_client_id, state=state,
+                            paused=paused, needs_reconcile=needs_reconcile):
+                    self.runtime.snapshot.update(orders=[{
+                        "client_id": only_client_id, "state": state, "reconcile_needed": needs_reconcile,
+                    }], paused=paused)
+                    return only_client_id
+
+                self.runtime.dispatch_one = attempt
                 result = self.run_with(Policy({"action": "target_weight", "weight": "0.4"}))
                 self.assertEqual((result.state, result.reason), expected)
 
