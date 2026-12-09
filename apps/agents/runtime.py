@@ -679,26 +679,61 @@ class PaperRuntime:
                 row = self._find(db, sid, cid)
                 if row["state"] not in ("uncertain", "open"):
                     continue
-                try:
-                    reply = venue.lookup(cid, session["config"]["symbol"])
-                except VenueError:
-                    reply = None
-                self._fence(db, lease)
-                if reply is None:
-                    # Even a successful 404 does not prove a timed-out POST will never arrive.
-                    db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
-                    if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch", "cancel_uncertain"}:
-                        reason = "cancel_uncertain" if self._cancel_is_pending(db, row) else "dispatch_uncertain"
-                        self._pause(db, sid, reason)
-                else:
-                    canceled_pending = self._cancel_is_pending(db, row)
-                    applied = self._apply(db, session, row, reply)
-                    if canceled_pending and applied and reply.status not in TERMINAL:
-                        self._pause_cancel_pending(db, sid)
-                    accepted += applied
+                applied, _ = self._reconcile_order(db, session, row, lease, venue)
+                accepted += applied
         if max_age is not None:
             self._cancel_expired_order(lease, venue, max_age)
         return accepted
+
+    def operator_reconcile_order(
+        self, lease: Lease, client_id: str, venue: PaperVenue | None, *, operator: str,
+    ) -> dict:
+        """Check exactly one order without canceling, submitting or resuming."""
+        sid, cid, actor = lease.session_id, _identifier(client_id), _identifier(operator)
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            row = self._find(db, sid, cid)
+            state = row["state"]
+            if state in TERMINAL:
+                outcome = "already_terminal"
+            else:
+                if state not in ("uncertain", "open") or venue is None:
+                    raise GuardError("reconciliation requires a dispatched order and a paper venue")
+                _, outcome = self._reconcile_order(db, session, row, lease, venue)
+                row = self._find(db, sid, cid)
+            self._audit(db, sid, "operator_action", action="reconcile", operator=actor, client_order_id=cid,
+                        result=outcome)
+            return {"client_order_id": cid, "state": row["state"], "outcome": outcome,
+                    "confirmed": outcome in {"already_terminal", "venue_terminal", "venue_open"}}
+
+    def _reconcile_order(self, db, session, row, lease, venue):
+        sid, cid = row["session_id"], row["client_id"]
+        failure = "lookup_missing"
+        try:
+            reply = venue.lookup(cid, session["config"]["symbol"])
+        except VenueError:
+            reply = None
+            failure = "lookup_unavailable"
+        self._fence(db, lease)
+        if reply is None:
+            # Even a successful 404 does not prove a timed-out POST will never arrive.
+            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+            if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch", "cancel_uncertain"}:
+                reason = "cancel_uncertain" if self._cancel_is_pending(db, row) else "dispatch_uncertain"
+                self._pause(db, sid, reason)
+            return False, failure
+
+        canceled_pending = self._cancel_is_pending(db, row)
+        applied = self._apply(db, session, row, reply)
+        if not applied:
+            return False, "venue_report_unconfirmed"
+        if reply.status in TERMINAL:
+            return True, "venue_terminal"
+        if canceled_pending:
+            self._pause_cancel_pending(db, sid)
+        if canceled_pending or session["pause_reason"] == "cancel_uncertain":
+            return True, "cancel_unconfirmed"
+        return True, "venue_open"
 
     @staticmethod
     def _cancel_is_pending(db, row) -> bool:

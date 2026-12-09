@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     journal = commands.add_parser("journal", help="fingerprint the durable journal through a sequence number")
     journal.add_argument("--through-seq", type=int)
     journal.add_argument("--expected-sha256")
-    for action in ("cancel", "pause", "resume"):
+    for action in ("cancel", "reconcile", "pause", "resume"):
         command = commands.add_parser(action)
         command.add_argument("--operator", required=True, help="non-secret operator identifier for the journal")
         if action == "cancel":
@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--dry-run", action="store_true", help="inspect only; no lease, write or venue call")
             mode.add_argument("--confirm-cancel", metavar="CLIENT_ORDER_ID", help="repeat this exact order ID")
+        elif action == "reconcile":
+            command.add_argument("client_order_id")
     args = parser.parse_args(argv)
     try:
         import psycopg
@@ -71,21 +73,22 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"session": args.session, "paused": args.action == "pause"}))
             return 0
         cid = _identifier(args.client_order_id)
-        if args.dry_run:
+        if args.action == "cancel" and args.dry_run:
             order = _find_order(runtime.status(args.session), cid)
             state = order["state"]
             action = ("noop" if state in TERMINAL else "blocked" if state == "uncertain" or order["reconcile_needed"]
                       else "local_cancel" if state == "queued" else "venue_cancel")
             print(json.dumps({"client_order_id": cid, "state": state, "dry_run": True, "action": action}))
             return 0
-        if args.confirm_cancel != cid:
+        if args.action == "cancel" and args.confirm_cancel != cid:
             raise GuardError("confirmation must match the order identifier")
         owner = "operator-" + uuid4().hex
         lease = runtime.claim(args.session, owner, ttl_seconds=180)
         try:
             session = runtime.status(args.session)
             order = _find_order(session, cid)
-            if order["state"] not in TERMINAL and (order["state"] == "uncertain" or order["reconcile_needed"]):
+            if (args.action == "cancel" and order["state"] not in TERMINAL
+                    and (order["state"] == "uncertain" or order["reconcile_needed"])):
                 raise GuardError("reconcile dispatch before canceling")
             venue = None
             if order["state"] not in ("queued", *TERMINAL):
@@ -94,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise GuardError("operator must pin the paper account to the session")
                 venue = AlpacaPaper(os.environ["QBT_ALPACA_PAPER_KEY"], os.environ["QBT_ALPACA_PAPER_SECRET"],
                                     expected_account_id=account)
+            if args.action == "reconcile":
+                summary = runtime.operator_reconcile_order(lease, cid, venue, operator=actor)
+                print(json.dumps(summary))
+                return 0 if summary["confirmed"] else 3
             result = runtime.operator_cancel_order(lease, cid, venue, operator=actor)
             print(json.dumps({"client_order_id": cid, "state": result.state, "canceled": result.canceled,
                               "outcome": result.outcome}))

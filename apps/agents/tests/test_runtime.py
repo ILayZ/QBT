@@ -773,6 +773,74 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(order["cancel_reason"], "venue_reported")
         self.assertEqual(self.venue.cancellations, [cid])
 
+    def test_operator_reconcile_missing_order_then_books_a_late_fill_once(self):
+        sid = uuid4().hex
+        account = str(uuid4())
+        self.runtime.create_session(sid, SessionConfig("BTC/USD", D("100"), D("100"), paper_account_id=account,
+                                                       max_open_order_age_seconds=1))
+        lease = self.runtime.claim(sid, "worker")
+        cid = self.runtime.queue(lease, self.obs(), "buy", D(4), D(20))
+        self.venue.failure = VenueUnavailable("fixture accepted but acknowledgement was lost")
+        self.assertEqual(self.runtime.dispatch_one(lease, self.venue), cid)
+        delayed = self.venue.orders.pop(cid)
+        self.runtime.release(lease)
+        env = {"QBT_AGENTS_DSN": DSN, "QBT_ALPACA_PAPER_KEY": "fixture-key", "QBT_ALPACA_PAPER_SECRET": "fixture"}
+        cmd = ["--session", sid, "--confirm-paper-only", "reconcile", cid, "--operator", "incident-owner"]
+
+        def run():
+            with redirect_stdout(StringIO()) as output:
+                rc = operator.main(cmd)
+            return rc, json.loads(output.getvalue())
+
+        with (patch.dict(os.environ, env),
+              patch.object(operator, "AlpacaPaper", return_value=self.venue) as adapter,
+              patch.object(PaperRuntime, "_cancel_expired_order", side_effect=AssertionError("not a poll tick"))):
+            rc, missing = run()
+            self.assertEqual((rc, missing["outcome"], missing["state"]), (3, "lookup_missing", "uncertain"))
+            state = self.runtime.status(sid)
+            self.assertTrue(state["paused"])
+            self.assertTrue(state["orders"][0]["reconcile_needed"])
+            self.assertEqual((state["cash"], state["position"]), (D(100), D(0)))
+            with self.assertRaises(GuardError):
+                self.runtime.operator_set_paused(sid, False, operator="ops")
+            with patch.object(self.venue, "lookup", side_effect=VenueUnavailable("fixture unavailable")):
+                self.assertEqual((result := run())[0], 3)
+                self.assertEqual(result[1]["outcome"], "lookup_unavailable")
+            self.venue.orders[cid] = delayed
+            self.venue.fill(cid, "filled", 4, 19)
+            rc, filled = run()
+            self.assertEqual((rc, filled["outcome"], filled["state"]), (0, "venue_terminal", "filled"))
+            self.assertEqual(run()[1]["outcome"], "already_terminal")
+        self.assertEqual(adapter.call_count, 3)
+        adapter.assert_called_with("fixture-key", "fixture", expected_account_id=account)
+        self.assertEqual((self.venue.submissions, self.venue.cancellations), ([cid], []))
+        state = self.runtime.status(sid)
+        self.assertEqual((state["cash"], state["position"], state["paused"]), (D(24), D(4), True))
+        events = self.runtime.journal(sid)
+        self.assertEqual(sum(event["kind"] == "venue_update" for event in events), 1)
+        self.assertEqual(
+            [(event["payload"]["operator"], event["payload"]["client_order_id"], event["payload"]["result"])
+             for event in events if event["kind"] == "operator_action"],
+            [("incident-owner", cid, result) for result in
+             ("lookup_missing", "lookup_unavailable", "venue_terminal", "already_terminal")],
+        )
+
+    def test_operator_reconcile_does_not_query_queued_or_accept_wrong_venue_report(self):
+        cid = self.queue("4")
+        with patch.object(self.venue, "lookup") as lookup:
+            with self.assertRaises(GuardError):
+                self.runtime.operator_reconcile_order(self.lease, cid, self.venue, operator="ops")
+            lookup.assert_not_called()
+        self.venue.failure = VenueUnavailable("ambiguous")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.venue.orders[cid] = replace(self.venue.orders[cid], symbol="ETH/USD")
+        result = self.runtime.operator_reconcile_order(self.lease, cid, self.venue, operator="ops")
+        self.assertFalse(result["confirmed"])
+        self.assertEqual(result["outcome"], "venue_report_unconfirmed")
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
+        self.assertEqual(self.venue.submissions, [cid])
+        self.assertEqual(self.venue.cancellations, [])
+
     def test_operator_open_cancel_uses_pinned_paper_account(self):
         self.sid = uuid4().hex
         account = str(uuid4())
