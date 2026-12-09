@@ -1,0 +1,162 @@
+"""Private execution-capacity signal and the synthetic run marker."""
+
+import hashlib
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+
+import api
+from shared import LOCAL_PROJECT_ID, connect, initialize
+from test_migrations import scratch_database
+
+pytestmark = pytest.mark.db
+
+DATASET = hashlib.sha256(b"capacity-test").hexdigest()
+TOLERANCE_SECONDS = 5
+
+
+def capacity_client(monkeypatch):
+    monkeypatch.setenv("QBT_ALLOWED_HOSTS", "testserver")
+    return TestClient(api.app)
+
+
+def seed_dataset():
+    with connect() as db:
+        db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)",
+                   (LOCAL_PROJECT_ID, DATASET, b"x\n1\n"))
+
+
+def register_worker(build, age_seconds):
+    worker_id = uuid4()
+    with connect() as db:
+        db.execute("INSERT INTO qbt_workers (id, build, last_seen) "
+                   "VALUES (%s, %s, clock_timestamp() - %s * interval '1 second')",
+                   (worker_id, build, age_seconds))
+    return worker_id
+
+
+def enqueue(build, state="queued", age_seconds=0, origin_kind=None, finished_age_seconds=None):
+    run_id = uuid4()
+    with connect() as db:
+        db.execute("""
+            INSERT INTO qbt_runs (id, project_id, dataset, build, options, created_at, state,
+                                  origin_kind, finished_at)
+            VALUES (%s, %s, %s, %s, %s, clock_timestamp() - %s * interval '1 second', %s, %s,
+                    CASE WHEN %s IS NOT NULL THEN clock_timestamp() - %s * interval '1 second' END)
+        """, (run_id, LOCAL_PROJECT_ID, DATASET, build, Jsonb({}), age_seconds, state, origin_kind,
+              finished_age_seconds, finished_age_seconds))
+    return run_id
+
+
+def assert_age(actual, expected):
+    assert actual is not None
+    assert abs(actual - expected) < TOLERANCE_SECONDS, (actual, expected)
+
+
+def test_empty_capacity(monkeypatch):
+    with scratch_database():
+        with capacity_client(monkeypatch) as http:
+            response = http.get("/capacity")
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "private, no-store"
+            body = response.json()
+            assert body["workers"] == {
+                "compatible": 0, "newest_seen_seconds": None, "oldest_seen_seconds": None}
+            assert body["queue"] == {"queued": 0, "running": 0, "oldest_queued_seconds": None}
+            assert body["synthetic"] == {"last_completed_seconds": None}
+            assert len(body["build"]) == 64
+            assert "/capacity" not in http.get("/openapi.json").json()["paths"]
+
+
+def test_workers_and_queue(monkeypatch):
+    with scratch_database():
+        seed_dataset()
+        register_worker(api.BUILD, 5)
+        register_worker(api.BUILD, 400)
+        register_worker("other-build", 1)
+        enqueue(api.BUILD, "queued", 120)
+        enqueue(api.BUILD, "queued", 30)
+        enqueue(api.BUILD, "running", 60)
+        with capacity_client(monkeypatch) as http:
+            body = http.get("/capacity").json()
+            assert body["workers"]["compatible"] == 2
+            assert_age(body["workers"]["newest_seen_seconds"], 5)
+            assert_age(body["workers"]["oldest_seen_seconds"], 400)
+            assert body["queue"]["queued"] == 2
+            assert body["queue"]["running"] == 1
+            assert_age(body["queue"]["oldest_queued_seconds"], 120)
+
+
+def test_synthetic_completion_ignores_other_runs(monkeypatch):
+    with scratch_database():
+        seed_dataset()
+        enqueue(api.BUILD, "succeeded", 120, origin_kind="synthetic", finished_age_seconds=90)
+        enqueue(api.BUILD, "succeeded", 30, origin_kind=None, finished_age_seconds=10)
+        enqueue(api.BUILD, "failed", 60, origin_kind="synthetic", finished_age_seconds=20)
+        with capacity_client(monkeypatch) as http:
+            body = http.get("/capacity").json()
+            assert_age(body["synthetic"]["last_completed_seconds"], 90)
+
+
+def test_submit_synthetic_run(monkeypatch):
+    monkeypatch.setattr(api, "freeze_run", lambda dataset, options: Jsonb({"version": 1}))
+    with scratch_database():
+        seed_dataset()
+        with capacity_client(monkeypatch) as http:
+            response = http.post("/v1/runs", json={"dataset": DATASET, "synthetic": True},
+                                 headers={"X-QBT-Request": "1"})
+            assert response.status_code == 202, response.text
+            run_id = response.json()["id"]
+            with connect() as db:
+                row = db.execute("SELECT origin_kind, state FROM qbt_runs WHERE id = %s",
+                                 (run_id,)).fetchone()
+            assert row["origin_kind"] == "synthetic"
+            assert row["state"] == "queued"
+
+
+def test_synthetic_copy_rejected(monkeypatch):
+    with scratch_database():
+        seed_dataset()
+        with capacity_client(monkeypatch) as http:
+            response = http.post("/v1/runs",
+                                 json={"dataset": DATASET, "synthetic": True,
+                                       "origin_run_id": str(uuid4())},
+                                 headers={"X-QBT-Request": "1"})
+            assert response.status_code == 422
+
+
+def test_idempotency_key_distinguishes_synthetic(monkeypatch):
+    monkeypatch.setattr(api, "freeze_run", lambda dataset, options: Jsonb({"version": 1}))
+    key = uuid4().hex
+    with scratch_database():
+        seed_dataset()
+        with capacity_client(monkeypatch) as http:
+            headers = {"X-QBT-Request": "1", "Idempotency-Key": key}
+            first = http.post("/v1/runs", json={"dataset": DATASET, "synthetic": True}, headers=headers)
+            assert first.status_code == 202, first.text
+            changed = http.post("/v1/runs", json={"dataset": DATASET}, headers=headers)
+            assert changed.status_code == 409
+            replay = http.post("/v1/runs", json={"dataset": DATASET, "synthetic": True}, headers=headers)
+            assert replay.status_code == 202
+            assert replay.json()["id"] == first.json()["id"]
+
+
+def test_migration_accepts_synthetic_origin():
+    with scratch_database():
+        initialize()
+        with connect() as db:
+            db.execute("INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)",
+                       (LOCAL_PROJECT_ID, DATASET, b"x\n1\n"))
+            db.execute("""
+                INSERT INTO qbt_runs (id, project_id, dataset, options, build, state, origin_kind)
+                VALUES (gen_random_uuid(), %s, %s, '{}', 'test', 'queued', 'synthetic')
+            """, (LOCAL_PROJECT_ID, DATASET))
+            with pytest.raises(psycopg.errors.CheckViolation) as excinfo:
+                db.execute("""
+                    INSERT INTO qbt_runs (id, project_id, dataset, options, build, state, origin_kind)
+                    VALUES (gen_random_uuid(), %s, %s, '{}', 'test', 'queued', 'bogus')
+                """, (LOCAL_PROJECT_ID, DATASET))
+            assert excinfo.value.diag.constraint_name == "qbt_runs_origin_kind_check"
