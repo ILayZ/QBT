@@ -98,7 +98,10 @@ def _validate_plan(raw: object) -> dict:
         _ = end + step
     except OverflowError as error:
         raise InvalidInput("final receipt window is outside the UTC timestamp range") from error
-    gate = _object(plan["gate"], {"version", "lab_spec", "train", "holdouts", "thresholds"}, "plan gate template")
+    gate_keys = {"version", "lab_spec", "train", "holdouts", "thresholds"}
+    if isinstance(plan["gate"], dict) and plan["gate"].get("version") == 2:
+        gate_keys.add("evidence")
+    gate = _object(plan["gate"], gate_keys, "plan gate template")
     lab = _object(gate["lab_spec"], SPEC_FIELDS - {"agent_actions"}, "plan comparator template")
     validated = validate_gate_plan({**gate, "lab_spec": {**lab, "agent_actions": ["defer"] * length}}, length)
     schedule = contribution_schedule(length, validated.lab_spec, 0)

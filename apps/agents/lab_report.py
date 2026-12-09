@@ -15,11 +15,12 @@ from . import lab_bootstrap
 from .lab import COMPARISON_KIND, MAX_ARTIFACT_BYTES, MAX_EVENTS_PER_POLICY, SCHEMA_VERSION, read_input
 from .lab_gate import (
     BOOTSTRAP_SCHEMA_VERSION,
+    EVIDENCE_SCHEMA_VERSION,
     GATE_KIND,
     LEGACY_GATE_KIND,
     MAX_HOLDOUTS,
     SUPPORTED_GATE_VERSIONS,
-    classify_holdout,
+    classify_with_sensitivity,
     select_challenger,
     uncovered_ranges,
     validate_gate_plan,
@@ -297,9 +298,15 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
     rendered = []
     bootstrap_rows = []
     bootstrap = plan = None
-    if version == BOOTSTRAP_SCHEMA_VERSION:
+    if version in (BOOTSTRAP_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION):
         bootstrap = lab_bootstrap.validate_config(doc.get("bootstrap"))
         plan = validate_gate_plan(gate_spec, bar_count)
+        if (version == EVIDENCE_SCHEMA_VERSION) != (plan.evidence is not None):
+            raise ValueError("gate report schema does not match the gate plan")
+        if plan.evidence is not None and bootstrap["seed"] != plan.evidence.seed:
+            raise ValueError("bootstrap seed disagrees with gate plan")
+    elif gate_spec.get("version") == 2:
+        raise ValueError("gate report schema does not match the gate plan")
     passes = []
     train = _object(doc.get("train"), "training result")
     train_window = train.get("window")
@@ -367,7 +374,7 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
                 if (gain != _decimal(h.get("return_advantage"), "return advantage")
                         or reduction_score != _decimal(h.get("drawdown_reduction"), "drawdown reduction")):
                     raise ValueError("holdout deltas disagree with its policy scores")
-                if (passed, reason) != classify_holdout(gain, reduction_score, plan):
+                if (passed, reason) != classify_with_sensitivity(gain, reduction_score, plan, h.get("bootstrap")):
                     raise ValueError("holdout decision disagrees with its deltas and gate thresholds")
         result = '<strong class="good">Passed</strong>' if passed else '<strong class="bad">Failed</strong>'
         rendered.append(
@@ -395,12 +402,20 @@ def _gate_html(document: object, comparison_sha: str, comparison_spec: dict, bar
     )
     sensitivity = ""
     if bootstrap is not None:
+        interpretation = 'They do not change the verdict or correct for candidate selection or the two pass criteria. '
+        if plan is not None and plan.evidence is not None:
+            interpretation = (
+                f'This plan requires at least {plan.evidence.min_holdouts} holdouts and '
+                f'{plan.evidence.min_total_holdout_bars} holdout bars in total. Both estimates and lower '
+                'percentiles must satisfy the same pass criterion in each holdout. An unavailable range '
+                'fails the check. This rule does not correct for candidate selection or multiple comparisons. '
+            )
         sensitivity = (
             '<h3>Paired holdout sensitivity</h3>'
             f'<p class="note">5th to 95th resampling percentiles, {lab_bootstrap.RESAMPLES} draws, '
             f'seed {bootstrap["seed"]}. Endpoints are percentage points. Both realized TWR paths are '
             'resampled together in blocks. These are descriptive ranges, not confidence intervals. '
-            'They do not change the verdict or correct for candidate selection or the two pass criteria. '
+            f'{interpretation}'
             'Use offline gate verification to confirm the numerical results against the original bars.</p>'
             '<div class="scroll" tabindex="0" role="region" aria-label="Holdout sensitivity"><table>'
             '<thead><tr><th scope="col">Bars</th><th scope="col">Block bars</th>'

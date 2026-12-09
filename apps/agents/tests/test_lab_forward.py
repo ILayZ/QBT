@@ -83,6 +83,26 @@ class ForwardLabTests(unittest.TestCase):
             self.initialize()
         self.assertEqual(status(self.path)["registration_sha256"], original["registration_sha256"])
 
+    def test_evidence_plan_is_sealed_and_exported_without_overrides(self):
+        count = 168
+        source = plan()
+        source["end"] = stamp(START + STEP * count)
+        gate = source["gate"]
+        evidence = {"seed": 42, "min_holdouts": 2, "min_total_holdout_bars": 128}
+        gate.update(version=2, evidence=evidence, train=[0, 40], holdouts=[[40, 104], [104, 168]])
+        register(self.path, source, clock=lambda: START - STEP)
+        for slot in range(count):
+            record(self.path, proposal(slot), clock=receipt(slot))
+        with zipfile.ZipFile(io.BytesIO(export(self.path))) as archive:
+            spec = json.loads(archive.read("shadow-spec.json"))
+            self.assertEqual(spec["evidence"], evidence)
+            self.assertEqual(json.loads(archive.read("evidence.json"))["plan"]["gate"], gate)
+            path = self.root / "bars.csv"
+            path.write_bytes(archive.read("bars.csv"))
+        bars, sha = read_bars(path)
+        artifact = evaluate(bars, sha, spec)
+        self.assertEqual((artifact["schema_version"], artifact["bootstrap"]["seed"]), (4, 42))
+
     def test_rejects_bad_plan_before_creating_journal(self):
         source = plan()
         bad = [
