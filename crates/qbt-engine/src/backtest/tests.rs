@@ -742,6 +742,84 @@ fn return_with_deposit_and_growth() -> Result<()> {
 }
 
 #[test]
+fn open_linked_twr_marks_holdings_before_a_withdrawal() -> Result<()> {
+    let series = make_series(vec![100.0, 100.0, 200.0]);
+    let mut bt = flow_backtester(vec![flow(&series, 2, -600.0)]);
+    let strategy = Strategy::DCA {
+        interval_hours: 10_000,
+        amount: 400.0,
+    };
+    let legacy = bt.run(&series, &strategy)?;
+    bt.config.twr_method = TwrMethod::OpenLinkedV2;
+    let linked = bt.run(&series, &strategy)?;
+    assert_eq!(linked.equity_curve, [1000.0, 1000.0, 800.0]);
+    assert_eq!(linked.equity_curve, legacy.equity_curve);
+    assert_eq!(legacy.cash_flow_metrics.unwrap().twr, 1.0);
+    // 600 cash + 800 of holdings at the open before the withdrawal;
+    // all subsequent equity is unchanged relative to the post-flow mark.
+    assert!((linked.cash_flow_metrics.unwrap().twr - 0.4).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn open_linked_twr_handles_an_empty_account_then_refunding() -> Result<()> {
+    let series = make_series(vec![100.0, 110.0, 150.0, 150.0]);
+    let mut bt = flow_backtester(vec![flow(&series, 1, -1000.0), flow(&series, 3, 300.0)]);
+    bt.config.twr_method = TwrMethod::OpenLinkedV2;
+    let result = bt.run(
+        &series,
+        &Strategy::DCA {
+            interval_hours: 10_000,
+            amount: 50.0,
+        },
+    )?;
+    assert_eq!(result.equity_curve, [1000.0, 0.0, 0.0, 300.0]);
+    assert_eq!(result.cash_flow_metrics.unwrap().twr, 0.0);
+    assert_eq!(result.max_drawdown, 0.0);
+    Ok(())
+}
+
+#[test]
+fn open_linked_twr_keeps_opening_fill_fees_in_performance() -> Result<()> {
+    let series = make_series(vec![100.0, 100.0, 200.0]);
+    let mut bt = flow_backtester(vec![flow(&series, 2, 101.0)]);
+    bt.config.initial_capital = 101.0;
+    bt.config.trading_fee = 0.01;
+    bt.config.twr_method = TwrMethod::OpenLinkedV2;
+    let result = bt.run(
+        &series,
+        &Strategy::DCA {
+            interval_hours: 1,
+            amount: 100.0,
+        },
+    )?;
+    assert_eq!(result.equity_curve, [101.0, 100.0, 300.0]);
+    let expected = (100.0 / 101.0) * (200.0 / 100.0) * (300.0 / 301.0) - 1.0;
+    assert!((result.cash_flow_metrics.unwrap().twr - expected).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn open_linked_twr_agrees_with_legacy_on_a_gapless_flow() -> Result<()> {
+    let mut series = make_series(vec![100.0, 100.0, 120.0]);
+    series.bars[2].open = 100.0;
+    series.bars[2].low = 100.0;
+    let mut bt = flow_backtester(vec![flow(&series, 2, 100.0)]);
+    let strategy = Strategy::DCA {
+        interval_hours: 10_000,
+        amount: 1000.0,
+    };
+    let legacy = bt.run(&series, &strategy)?;
+    bt.config.twr_method = TwrMethod::OpenLinkedV2;
+    let linked = bt.run(&series, &strategy)?;
+    assert_eq!(linked.equity_curve, legacy.equity_curve);
+    let linked = linked.cash_flow_metrics.unwrap();
+    assert!((linked.twr - (1300.0 / 1100.0 - 1.0)).abs() < 1e-12);
+    assert_eq!(linked.twr, legacy.cash_flow_metrics.unwrap().twr);
+    Ok(())
+}
+
+#[test]
 fn flows_reconcile_cash_with_trades_and_execute_before_fill() -> Result<()> {
     let mut series = make_series(vec![100.0, 120.0, 125.0, 80.0, 90.0]);
     series.bars[2].open = 100.0;

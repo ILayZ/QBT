@@ -113,3 +113,108 @@ fn cash_flow_manifest_replays_without_source_csv() -> Result<()> {
     assert_eq!(ledger, fs::read_to_string(dir.0.join("replay.csv"))?);
     Ok(())
 }
+
+#[test]
+fn cash_flow_opening_gap_links_returns_and_pins_method_in_replay() -> Result<()> {
+    let dir = TestDir::new()?;
+    fs::write(
+        dir.0.join("prices.csv"),
+        concat!(
+            "timestamp,open,high,low,close,volume\n",
+            "2024-01-01T00:00:00Z,99,100,99,100,1000\n",
+            "2024-01-01T01:00:00Z,100,100,100,100,1000\n",
+            "2024-01-01T02:00:00Z,200,200,200,200,1000\n",
+        ),
+    )?;
+    fs::write(
+        dir.0.join("flows.csv"),
+        "timestamp,amount\n2024-01-01T02:00:00Z,100\n",
+    )?;
+    fs::write(
+        dir.0.join("rule.json"),
+        include_str!("../../../examples/close-above-open.json"),
+    )?;
+    let read = |file: &str| fs::read(dir.0.join(file));
+    let shared = [
+        "run",
+        "--input",
+        "prices.csv",
+        "--cash-flows",
+        "flows.csv",
+        "--capital",
+        "100",
+        "--strategy",
+        "@rule.json",
+        "--fee",
+        "0",
+        "--slippage",
+        "0",
+    ];
+    for (name, flags, expected) in [
+        ("v1", &[][..], 0.5),
+        ("v2", &["--twr-method", "open-linked-v2"][..], 1.0),
+    ] {
+        let manifest = format!("{name}-manifest.json");
+        let summary = format!("{name}-run.json");
+        let ledger = format!("{name}-run.csv");
+        let html = format!("{name}-run.html");
+        let equity = format!("{name}-equity.json");
+        let mut args = shared.to_vec();
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&[
+            "--save-manifest",
+            &manifest,
+            "--summary",
+            &summary,
+            "--ledger",
+            &ledger,
+            "--output",
+            &html,
+            "--equity",
+            &equity,
+        ]);
+        dir.run(&args)?;
+        let saved: Value = serde_json::from_slice(&read(&manifest)?)?;
+        let report: Value = serde_json::from_slice(&read(&summary)?)?;
+        let portfolio = &report["portfolios"][0];
+        assert_eq!(portfolio["final_equity"], 300.0);
+        let cash_flows = &portfolio["cash_flows"];
+        assert_eq!(cash_flows["twr"], expected);
+        if name == "v1" {
+            assert!(saved["spec"]["config"].get("twr_method").is_none());
+            assert!(cash_flows.get("twr_method").is_none());
+            assert!(fs::read_to_string(dir.0.join(&html))?.contains("legacy-v1"));
+        } else {
+            assert_eq!(saved["spec"]["config"]["twr_method"], "open-linked-v2");
+            assert_eq!(cash_flows["twr_method"], "open-linked-v2");
+            assert!(fs::read_to_string(dir.0.join(&html))?.contains("open-linked-v2"));
+        }
+    }
+    assert_eq!(read("v1-run.csv")?, read("v2-run.csv")?);
+    assert_eq!(read("v1-equity.json")?, read("v2-equity.json")?);
+
+    fs::remove_file(dir.0.join("flows.csv"))?;
+    fs::remove_file(dir.0.join("rule.json"))?;
+    for name in ["v1", "v2"] {
+        let replay_summary = format!("{name}-replay.json");
+        let replay_ledger = format!("{name}-replay.csv");
+        let replay_html = format!("{name}-replay.html");
+        dir.run(&[
+            "replay",
+            "--input",
+            "prices.csv",
+            "--manifest",
+            &format!("{name}-manifest.json"),
+            "--summary",
+            &replay_summary,
+            "--ledger",
+            &replay_ledger,
+            "--output",
+            &replay_html,
+        ])?;
+        assert_eq!(read(&replay_summary)?, read(&format!("{name}-run.json"))?);
+        assert_eq!(read(&replay_ledger)?, read(&format!("{name}-run.csv"))?);
+        assert_eq!(read(&replay_html)?, read(&format!("{name}-run.html"))?);
+    }
+    Ok(())
+}

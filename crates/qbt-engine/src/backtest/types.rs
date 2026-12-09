@@ -92,12 +92,49 @@ impl CashFlow {
     }
 }
 
+/// Version of the cash-flow-adjusted return methodology.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TwrMethod {
+    /// Historical close-to-close approximation, preserved for replay.
+    #[default]
+    LegacyV1,
+    /// Link the return before and after the opening cash flow.
+    OpenLinkedV2,
+}
+
+impl TwrMethod {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::LegacyV1
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => "legacy-v1",
+            Self::OpenLinkedV2 => "open-linked-v2",
+        }
+    }
+}
+
+impl std::str::FromStr for TwrMethod {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "legacy-v1" => Ok(Self::LegacyV1),
+            "open-linked-v2" => Ok(Self::OpenLinkedV2),
+            _ => anyhow::bail!("TWR method must be legacy-v1 or open-linked-v2"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CashFlowMetrics {
     pub deposits: f64,
     pub withdrawals: f64,
     pub net_flow: f64,
     pub twr: f64,
+    #[serde(default, skip_serializing_if = "TwrMethod::is_legacy")]
+    pub twr_method: TwrMethod,
     pub xirr: Option<f64>,
 }
 
@@ -114,6 +151,8 @@ pub struct BacktestConfig {
     pub timeframe: Timeframe,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cash_flows: Vec<CashFlow>,
+    #[serde(default, skip_serializing_if = "TwrMethod::is_legacy")]
+    pub twr_method: TwrMethod,
 }
 
 impl Default for BacktestConfig {
@@ -126,6 +165,7 @@ impl Default for BacktestConfig {
             execution: ExecutionPolicy::default(),
             timeframe: Timeframe::default(),
             cash_flows: Vec::new(),
+            twr_method: TwrMethod::LegacyV1,
         }
     }
 }
