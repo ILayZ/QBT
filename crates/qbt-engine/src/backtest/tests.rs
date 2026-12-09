@@ -780,6 +780,24 @@ fn open_linked_twr_handles_an_empty_account_then_refunding() -> Result<()> {
 }
 
 #[test]
+fn open_linked_twr_tracks_holdings_when_cash_is_redeposited_at_a_gap() -> Result<()> {
+    let series = make_series(vec![100.0, 100.0, 100.0, 200.0]);
+    let mut bt = flow_backtester(vec![flow(&series, 2, -600.0), flow(&series, 3, 400.0)]);
+    bt.config.twr_method = TwrMethod::OpenLinkedV2;
+    let result = bt.run(
+        &series,
+        &Strategy::DCA {
+            interval_hours: 10_000,
+            amount: 400.0,
+        },
+    )?;
+    assert_eq!(result.equity_curve, [1000.0, 1000.0, 400.0, 1200.0]);
+    // Four units stay invested as cash falls to zero. They double before the refund.
+    assert_eq!(result.cash_flow_metrics.unwrap().twr, 1.0);
+    Ok(())
+}
+
+#[test]
 fn open_linked_twr_keeps_opening_fill_fees_in_performance() -> Result<()> {
     let series = make_series(vec![100.0, 100.0, 200.0]);
     let mut bt = flow_backtester(vec![flow(&series, 2, 101.0)]);

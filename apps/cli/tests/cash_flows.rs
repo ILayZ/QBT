@@ -218,3 +218,113 @@ fn cash_flow_opening_gap_links_returns_and_pins_method_in_replay() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn open_linked_walk_forward_replays_without_source_cash_flows() -> Result<()> {
+    let dir = TestDir::new()?;
+    let mut prices = String::from("timestamp,open,high,low,close,volume\n");
+    for day in 0..60 {
+        let (month, day_of_month) = if day < 31 {
+            (1, day + 1)
+        } else {
+            (2, day - 30)
+        };
+        let price = if day < 32 { 100 } else { 200 };
+        writeln!(
+            prices,
+            "2024-{month:02}-{day_of_month:02}T00:00:00Z,{price},{price},{price},{price},1000"
+        )?;
+    }
+    fs::write(dir.0.join("prices.csv"), prices)?;
+    fs::write(
+        dir.0.join("flows.csv"),
+        "timestamp,amount\n2024-02-02T00:00:00Z,100\n",
+    )?;
+    dir.run(&[
+        "walk-forward",
+        "--input",
+        "prices.csv",
+        "--timeframe",
+        "1d",
+        "--train",
+        "1",
+        "--test",
+        "1",
+        "--step",
+        "1",
+        "--strategy",
+        "DCA",
+        "--dca-amount",
+        "100",
+        "--dca-interval",
+        "240",
+        "--capital",
+        "100",
+        "--fee",
+        "0",
+        "--slippage",
+        "0",
+        "--cash-flows",
+        "flows.csv",
+        "--twr-method",
+        "open-linked-v2",
+        "--save-manifest",
+        "manifest.json",
+        "--summary",
+        "summary.json",
+        "--output",
+        "run.html",
+    ])?;
+    let read = |file| fs::read(dir.0.join(file));
+    let manifest: Value = serde_json::from_slice(&read("manifest.json")?)?;
+    assert_eq!(manifest["spec"]["config"]["twr_method"], "open-linked-v2");
+    let summary: Value = serde_json::from_slice(&read("summary.json")?)?;
+    let metrics = &summary["windows"][0]["cash_flows"];
+    assert_eq!(metrics["twr_method"], "open-linked-v2");
+    assert_eq!(metrics["twr"], 1.0);
+    fs::remove_file(dir.0.join("flows.csv"))?;
+    dir.run(&[
+        "replay",
+        "--input",
+        "prices.csv",
+        "--manifest",
+        "manifest.json",
+        "--summary",
+        "replay.json",
+        "--output",
+        "replay.html",
+    ])?;
+    assert_eq!(read("summary.json")?, read("replay.json")?);
+    assert_eq!(read("run.html")?, read("replay.html")?);
+    Ok(())
+}
+
+#[test]
+fn open_linked_twr_requires_nonempty_cash_flows() -> Result<()> {
+    let dir = TestDir::new()?;
+    fs::write(dir.0.join("empty.csv"), "timestamp,amount\n")?;
+    for subcommand in ["run", "walk-forward"] {
+        for flows in [&[][..], &["--cash-flows", "empty.csv"][..]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_qbt"))
+                .args([
+                    subcommand,
+                    "--input",
+                    "unused.csv",
+                    "--strategy",
+                    "DCA",
+                    "--twr-method",
+                    "open-linked-v2",
+                ])
+                .args(flows)
+                .current_dir(&dir.0)
+                .output()?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("requires a non-empty --cash-flows file"),
+                "{stderr}"
+            );
+        }
+    }
+    Ok(())
+}

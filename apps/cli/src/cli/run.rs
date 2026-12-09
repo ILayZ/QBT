@@ -145,6 +145,10 @@ impl RunArgs {
             },
         }
         .resolve(names, include_benchmarks)?;
+        anyhow::ensure!(
+            self.twr_method.is_legacy() || !spec.config.cash_flows.is_empty(),
+            "--twr-method open-linked-v2 requires a non-empty --cash-flows file"
+        );
         let dataset_metadata = DatasetMetadata {
             symbol: self.symbol.clone(),
             quote_currency: self.quote_currency.clone(),

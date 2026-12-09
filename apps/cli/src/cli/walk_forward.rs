@@ -171,6 +171,10 @@ impl WalkForwardArgs {
             },
         }
         .resolve(&[&self.strategy], false)?;
+        anyhow::ensure!(
+            self.twr_method.is_legacy() || !spec.config.cash_flows.is_empty(),
+            "--twr-method open-linked-v2 requires a non-empty --cash-flows file"
+        );
         let series =
             PriceSeries::from_path_with(&self.input, "DATA".to_owned(), spec.config.timeframe)?;
 
