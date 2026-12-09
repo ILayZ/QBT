@@ -116,12 +116,17 @@ pub fn portfolio_summary(
         "legs": result.legs,
     });
     if let Some(calendar) = &result.calendar_metrics {
+        summary["metrics_version"] = json!(PortfolioSpec::CALENDAR_METRICS_VERSION);
         summary["portfolio"]["cagr"] = json!(calendar.cagr);
         summary["valuation_calendar"] = json!({
             "elapsed_seconds": calendar.elapsed_seconds,
+            "interval_seconds": calendar.interval_seconds,
             "complete_regular_grid": calendar.complete_regular_grid,
-            "annualization_days": 365,
+            "annualization_days": calendar.annualization_days,
         });
+        if let Some(reason) = calendar.cagr_unavailable_reason {
+            summary["valuation_calendar"]["cagr_unavailable_reason"] = json!(reason);
+        }
     }
     write_json(path, &summary)
 }

@@ -67,6 +67,8 @@ pub struct LegSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortfolioResult {
+    /// For spec v2, read CAGR from `calendar_metrics`: this legacy-shaped result
+    /// uses zero as a placeholder when calendar CAGR is unavailable.
     pub result: BacktestResult,
     pub timestamps: Vec<DateTime<Utc>>,
     pub legs: Vec<LegSummary>,
@@ -78,8 +80,18 @@ pub struct PortfolioResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct PortfolioCalendarMetrics {
     pub elapsed_seconds: f64,
+    pub interval_seconds: i64,
+    pub annualization_days: u16,
     pub complete_regular_grid: bool,
     pub cagr: Option<f64>,
+    pub cagr_unavailable_reason: Option<CagrUnavailableReason>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CagrUnavailableReason {
+    ZeroElapsedTime,
+    NonFinite,
 }
 
 impl PortfolioSpec {
@@ -284,13 +296,16 @@ pub fn run_portfolio(
         let elapsed_seconds = (clock[clock.len() - 1] - clock[0]).as_seconds_f64();
         // Equality of lengths suffices: every leg's strictly increasing timestamps are
         // a subset of the union. Check the union cadence separately.
-        let complete_regular_grid = series.iter().all(|leg| leg.bars.len() == clock.len())
+        let interval_seconds = timeframe.seconds();
+        let annualization_days = 365;
+        let complete_regular_grid = clock.len() >= 2
+            && series.iter().all(|leg| leg.bars.len() == clock.len())
             && clock
                 .windows(2)
-                .all(|pair| pair[1] - pair[0] == TimeDelta::seconds(timeframe.seconds()));
+                .all(|pair| pair[1] - pair[0] == TimeDelta::seconds(interval_seconds));
         let cagr = (elapsed_seconds > 0.0)
             .then(|| {
-                let seconds_per_year = timeframe.bars_per_year() * timeframe.seconds() as f64;
+                let seconds_per_year = f64::from(annualization_days) * 86_400.0;
                 (metrics.final_value / metrics.initial_capital)
                     .powf(seconds_per_year / elapsed_seconds)
                     - 1.0
@@ -307,8 +322,15 @@ pub fn run_portfolio(
         }
         PortfolioCalendarMetrics {
             elapsed_seconds,
+            interval_seconds,
+            annualization_days,
             complete_regular_grid,
             cagr,
+            cagr_unavailable_reason: cagr.is_none().then_some(if elapsed_seconds == 0.0 {
+                CagrUnavailableReason::ZeroElapsedTime
+            } else {
+                CagrUnavailableReason::NonFinite
+            }),
         }
     });
     metrics.dip_reserve = states.iter().any(|s| s.has_allocation).then(|| {

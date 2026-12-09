@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::SecondsFormat;
 use qbt_engine::backtest::{BacktestResult, WalkForwardResult};
 use qbt_engine::metrics::ProfitFactor;
-use qbt_engine::portfolio::{LegSummary, PortfolioResult};
+use qbt_engine::portfolio::{CagrUnavailableReason, LegSummary, PortfolioResult};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub struct ReportData {
     quote_currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     single_equity: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    equity_x_is_mark_index: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_summary: Option<WindowSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -168,6 +170,7 @@ impl ReportData {
             comparison_baseline,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity,
+            equity_x_is_mark_index: false,
             window_summary: None,
             legs: Vec::new(),
         })
@@ -181,16 +184,36 @@ impl ReportData {
         let mut report =
             Self::with_currency(std::slice::from_ref(&result.result), false, quote_currency)?;
         if let Some(calendar) = &result.calendar_metrics {
+            report.equity_x_is_mark_index = true;
             let rows = &mut report.portfolios[0].rows;
+            if let Some((label, value)) = rows
+                .iter_mut()
+                .find(|(label, _)| label == "Longest funded wait")
+            {
+                *label = "Longest funded wait (observed bars)".into();
+                *value = format!("{} bar-hours", result.result.max_reserve_wait_hours);
+            }
             if let Some((label, value)) = rows.iter_mut().find(|(label, _)| label == "CAGR") {
                 *label = "CAGR (elapsed time)".into();
-                *value = calendar
-                    .cagr
-                    .map_or_else(|| "N/A".into(), |cagr| format!("{:.2}%", cagr * 100.0));
+                *value = match (calendar.cagr, calendar.cagr_unavailable_reason) {
+                    (Some(cagr), _) if (cagr * 100.0).is_finite() => {
+                        format!("{:.2}%", cagr * 100.0)
+                    }
+                    (Some(cagr), _) => format!("{cagr:.4e} (fraction)"),
+                    (_, Some(CagrUnavailableReason::ZeroElapsedTime)) => {
+                        "N/A (fewer than two valuation marks)".into()
+                    }
+                    (_, Some(CagrUnavailableReason::NonFinite)) => {
+                        "N/A (annualized result is not finite)".into()
+                    }
+                    _ => "N/A".into(),
+                };
             }
             rows.push((
                 "Valuation calendar".into(),
-                if calendar.complete_regular_grid {
+                if calendar.elapsed_seconds == 0.0 {
+                    "Fewer than two valuation marks; Sharpe and Sortino are not reported".into()
+                } else if calendar.complete_regular_grid {
                     "Complete common grid".into()
                 } else {
                     "Incomplete or irregular common grid; Sharpe and Sortino are not reported"
@@ -254,6 +277,7 @@ impl ReportData {
             comparison_baseline: None,
             quote_currency: quote_currency.map(str::to_owned),
             single_equity: None,
+            equity_x_is_mark_index: false,
             legs: Vec::new(),
             window_summary: Some(WindowSummary {
                 mean_return: result.total_oos_return,
@@ -328,7 +352,12 @@ impl ReportData {
             .single_equity
             .as_deref()
             .map(|curve| {
-                let svg = equity_chart(&[(&self.portfolios[0].name, curve)], unit)?;
+                let x_label = if self.equity_x_is_mark_index {
+                    "Valuation mark"
+                } else {
+                    "Hours from start"
+                };
+                let svg = equity_chart(&[(&self.portfolios[0].name, curve)], unit, x_label)?;
                 Ok::<_, anyhow::Error>(format!(
                     "<section class=\"report-section\"><h2>Equity curve</h2>{svg}</section>"
                 ))
@@ -547,7 +576,7 @@ fn comparison_section(
         .iter()
         .map(|r| (r.name.as_str(), r.equity.as_slice()))
         .collect();
-    let svg = equity_chart(&curves, unit)?;
+    let svg = equity_chart(&curves, unit, "Hours from start")?;
     let unit = escape_html(unit);
     let mut rows = String::new();
     for r in results {
@@ -581,7 +610,7 @@ fn comparison_section(
     ))
 }
 
-fn equity_chart(curves: &[(&str, &[f64])], unit: &str) -> Result<String> {
+fn equity_chart(curves: &[(&str, &[f64])], unit: &str, x_label: &str) -> Result<String> {
     use plotters::prelude::*;
 
     let bars = curves.first().map_or(0, |(_, equity)| equity.len());
@@ -607,7 +636,7 @@ fn equity_chart(curves: &[(&str, &[f64])], unit: &str) -> Result<String> {
             .build_cartesian_2d(0..bars.max(2) - 1, low - pad..high + pad)?;
         chart
             .configure_mesh()
-            .x_desc("Hours from start")
+            .x_desc(x_label)
             .y_desc(format!("Equity ({unit})"))
             .draw()?;
         for (i, (name, equity)) in curves.iter().enumerate() {

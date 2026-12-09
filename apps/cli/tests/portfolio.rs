@@ -571,7 +571,7 @@ fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
         format!(
             "timestamp,open,high,low,close,volume\n\
              2024-01-01T00:00:00Z,100,100,100,100,1000\n\
-             2024-01-01T01:00:00Z,100,100,100,100,1000\n\
+             2024-01-01T01:00:00Z,100,100,99.99,99.99,1000\n\
              2024-01-01T{last_hour}:00:00Z,100.01,100.01,100.01,100.01,1000\n"
         )
     };
@@ -608,6 +608,10 @@ fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
     let sparse = dir.json("v2-sparse.json")?;
     assert_eq!(old_regular, old_sparse);
     assert!(old_sparse.get("valuation_calendar").is_none());
+    assert!(old_sparse.get("metrics_version").is_none());
+    assert_eq!(sparse["metrics_version"], 2);
+    assert_eq!(sparse["valuation_calendar"]["interval_seconds"], 3600);
+    assert_eq!(sparse["valuation_calendar"]["annualization_days"], 365);
     assert!(old_sparse["portfolio"].get("cagr").is_none());
     assert_eq!(
         regular["portfolio"]["sharpe_ratio"],
@@ -625,6 +629,15 @@ fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
             old_sparse["portfolio"]["final_equity"]
         );
     }
+    let max_drawdown = sparse["portfolio"]["max_drawdown"].as_f64().unwrap();
+    assert!(max_drawdown > 0.0);
+    let elapsed_cagr = sparse["portfolio"]["cagr"].as_f64().unwrap();
+    let calmar = sparse["portfolio"]["calmar_ratio"].as_f64().unwrap();
+    assert!((calmar - elapsed_cagr / max_drawdown).abs() < 1e-10);
+    assert_ne!(
+        sparse["portfolio"]["calmar_ratio"],
+        old_sparse["portfolio"]["calmar_ratio"]
+    );
     assert!(sparse["portfolio"]["sharpe_ratio"].is_null());
     assert!(sparse["portfolio"]["sortino_ratio"].is_null());
     assert!(
@@ -632,6 +645,9 @@ fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
             .contains("Incomplete or irregular common grid")
     );
     assert!(dir.read("v2-sparse.html")?.contains("11.57%"));
+    assert!(dir.read("v2-sparse.html")?.contains("Valuation mark"));
+    assert!(!dir.read("v2-sparse.html")?.contains("Hours from start"));
+    assert!(dir.read("v1-sparse.html")?.contains("Hours from start"));
     assert_eq!(dir.read("v2-sparse.csv")?, dir.read("v1-sparse.csv")?);
     assert_eq!(
         dir.read("v2-sparse-equity.json")?,
@@ -652,11 +668,68 @@ fn portfolio_v2_uses_elapsed_time_and_replays_sparse_artifacts() -> Result<()> {
             "replay.json",
             "--ledger",
             "replay.csv",
+            "--equity",
+            "replay-equity.json",
         ])?;
+        assert_eq!(
+            dir.read(&format!("{name}-equity.json"))?,
+            dir.read("replay-equity.json")?
+        );
         for extension in ["html", "json", "csv"] {
             assert_eq!(
                 dir.read(&format!("{name}.{extension}"))?,
                 dir.read(&format!("replay.{extension}"))?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn portfolio_v2_explains_unavailable_calendar_cagr() -> Result<()> {
+    let dir = Fixture::new()?;
+    let spec = json!({
+        "version": 2,
+        "legs": [{"symbol": "BTC", "strategy": {"DCA": {"interval_hours": 1, "amount": 100}}}],
+        "config": {"initial_capital": 100, "trading_fee": 0, "slippage": 0, "risk_free_rate": 0}
+    });
+    dir.write("spec.json", &spec.to_string())?;
+    let first = "timestamp,open,high,low,close,volume
+2024-01-01T00:00:00Z,100,100,100,100,1000
+";
+    for (tail, reason, label) in [
+        ("", "zero_elapsed_time", "Fewer than two valuation marks"),
+        (
+            "2024-01-01T01:00:00Z,100,110,100,110,1000
+",
+            "non_finite",
+            "annualized result is not finite",
+        ),
+    ] {
+        dir.write("btc.csv", &format!("{first}{tail}"))?;
+        dir.success(&[
+            "portfolio",
+            "--spec",
+            "spec.json",
+            "--input",
+            "BTC=btc.csv",
+            "--output",
+            "calendar.html",
+            "--summary",
+            "calendar.json",
+        ])?;
+        let summary = dir.json("calendar.json")?;
+        assert!(summary["portfolio"]["cagr"].is_null());
+        assert!(summary["portfolio"]["calmar_ratio"].is_null());
+        assert_eq!(
+            summary["valuation_calendar"]["cagr_unavailable_reason"],
+            reason
+        );
+        assert!(dir.read("calendar.html")?.contains(label));
+        if tail.is_empty() {
+            assert_eq!(
+                summary["valuation_calendar"]["complete_regular_grid"],
+                false
             );
         }
     }

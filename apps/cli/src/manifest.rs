@@ -260,3 +260,25 @@ pub fn distinct_paths(paths: &[Option<&Path>]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_portfolio_manifest_loads_without_relaxing_executable_check() -> Result<()> {
+        // Historical schema fixture with placeholder fingerprints: parsing is
+        // supported independently of replay's executable and dataset identity checks.
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portfolio-manifest-v1.json");
+        let mut manifest = PortfolioManifest::load(&path)?;
+        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.spec.version, 1);
+        manifest.spec.validate_version()?;
+        manifest.spec.version = 3;
+        let error = manifest.spec.validate_version().unwrap_err().to_string();
+        assert!(error.contains("version 3"));
+        assert!(error.contains("reads versions 1 and 2"));
+        Ok(())
+    }
+}
