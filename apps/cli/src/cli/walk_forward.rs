@@ -4,7 +4,7 @@ use crate::progress::ProgressFile;
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::{
-    BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, WalkForwardConfig,
+    BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, TwrMethod, WalkForwardConfig,
 };
 use qbt_engine::data::{PriceSeries, Timeframe};
 use qbt_engine::run::RunSpec;
@@ -28,6 +28,9 @@ pub struct WalkForwardArgs {
     /// external deposits and withdrawals CSV (timestamp,amount)
     #[argh(option)]
     pub cash_flows: Option<PathBuf>,
+    /// cash-flow return method: legacy-v1 (default) or open-linked-v2
+    #[argh(option, default = "TwrMethod::default()")]
+    pub twr_method: TwrMethod,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -152,6 +155,7 @@ impl WalkForwardArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                twr_method: self.twr_method,
                 cash_flows: self
                     .cash_flows
                     .as_deref()
@@ -167,6 +171,10 @@ impl WalkForwardArgs {
             },
         }
         .resolve(&[&self.strategy], false)?;
+        anyhow::ensure!(
+            self.twr_method.is_legacy() || !spec.config.cash_flows.is_empty(),
+            "--twr-method open-linked-v2 requires a non-empty --cash-flows file"
+        );
         let series =
             PriceSeries::from_path_with(&self.input, "DATA".to_owned(), spec.config.timeframe)?;
 

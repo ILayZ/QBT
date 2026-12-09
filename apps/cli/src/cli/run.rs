@@ -3,7 +3,7 @@ use super::report::{ReportPaths, render, series_symbol};
 use crate::manifest::{RunManifest, distinct_paths};
 use anyhow::Result;
 use argh::FromArgs;
-use qbt_engine::backtest::{BacktestConfig, BuyBudget, CashFlow, ExecutionPolicy};
+use qbt_engine::backtest::{BacktestConfig, BuyBudget, CashFlow, ExecutionPolicy, TwrMethod};
 use qbt_engine::data::{PriceSeries, Timeframe};
 use qbt_engine::run::BUILTINS;
 use qbt_engine::strategy::catalog::{
@@ -23,6 +23,9 @@ pub struct RunArgs {
     /// external deposits and withdrawals CSV (timestamp,amount)
     #[argh(option)]
     pub cash_flows: Option<PathBuf>,
+    /// cash-flow return method: legacy-v1 (default) or open-linked-v2
+    #[argh(option, default = "TwrMethod::default()")]
+    pub twr_method: TwrMethod,
     /// bar timeframe (1m, 5m, 15m, 30m, 1h, 4h or 1d), defaults to 1h
     #[argh(option, default = "Timeframe::default()")]
     pub timeframe: Timeframe,
@@ -126,6 +129,7 @@ impl RunArgs {
                 risk_free_rate: self.risk_free,
                 execution: self.execution.clone(),
                 timeframe: self.timeframe,
+                twr_method: self.twr_method,
                 cash_flows: self
                     .cash_flows
                     .as_deref()
@@ -141,6 +145,10 @@ impl RunArgs {
             },
         }
         .resolve(names, include_benchmarks)?;
+        anyhow::ensure!(
+            self.twr_method.is_legacy() || !spec.config.cash_flows.is_empty(),
+            "--twr-method open-linked-v2 requires a non-empty --cash-flows file"
+        );
         let dataset_metadata = DatasetMetadata {
             symbol: self.symbol.clone(),
             quote_currency: self.quote_currency.clone(),

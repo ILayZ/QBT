@@ -438,6 +438,7 @@ impl PortfolioReport {
         .collect::<Vec<_>>();
         if let Some(metrics) = &r.cash_flow_metrics {
             rows.push(("TWR".into(), format!("{:.2}%", metrics.twr * 100.0)));
+            rows.push(("TWR method".into(), metrics.twr_method.id().into()));
             rows.push((
                 "XIRR".into(),
                 metrics

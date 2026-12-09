@@ -134,6 +134,7 @@ impl PaperArgs {
                 execution: self.execution.clone().unwrap_or(defaults.execution),
                 timeframe: self.timeframe.unwrap_or(defaults.timeframe),
                 cash_flows: Vec::new(),
+                ..BacktestConfig::default()
             },
             budget: BuyBudget {
                 daily_limit: self.daily_limit,
