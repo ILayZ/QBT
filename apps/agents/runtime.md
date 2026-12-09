@@ -149,10 +149,16 @@ Use `reconcile` to look up exactly one dispatched order by its original
 client ID while the worker is stopped or has released its lease. It uses
 the same pinned paper account and credentials as cancellation. It applies
 only validated cumulative venue evidence, journals the operator and result,
-and never submits, cancels (including TTL), or resumes. A known terminal
-order is a local no-op. A matching open or terminal report returns 0 unless
-cancellation remains uncertain. Missing, unavailable or unconfirmed evidence
-returns 3; invalid use or lease contention returns 2.
+and never submits, cancels (including TTL), or resumes. A confirmed terminal
+order is a local no-op; an inconsistent terminal row still flagged for
+reconciliation returns 3 without clearing the flag. Rechecking an open order
+does perform another lookup, but the same cumulative fill is not booked twice.
+A matching open or terminal report returns 0 unless cancellation remains
+uncertain. A missing order or unavailable venue can pause the session and
+returns 3 (`lookup_missing` or `lookup_unavailable`); unconfirmed evidence
+also returns 3. Invalid use or lease contention returns 2. The bounded
+lookup holds the session lock, so another worker or operator may have to
+wait for it to finish.
 
 A 404, a missing open order and a waiting period do not prove a timed-out
 submission will never appear. The order and its reservation stay unresolved

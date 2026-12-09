@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -60,6 +60,15 @@ class FakeVenue:
 
 
 class RuntimePolicyTests(unittest.TestCase):
+    def test_operator_reconcile_rejects_cancel_only_cli_flags(self):
+        for flag in (["--dry-run"], ["--confirm-cancel", "client"]):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as error:
+                with self.assertRaises(SystemExit) as exc:
+                    operator.main(["--session", "session", "--confirm-paper-only", "reconcile", "client",
+                                   "--operator", "ops", *flag])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("unrecognized arguments", error.getvalue())
+
     def test_fixed_precision_and_account_ownership(self):
         conf = SessionConfig("BTC/USD", D("100.01"), D("20.012"), paper_account_id="sandbox-A")
         self.assertEqual(conf.snapshot()["paper_account_id"], "sandbox-A")
@@ -840,6 +849,35 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
         self.assertEqual(self.venue.submissions, [cid])
         self.assertEqual(self.venue.cancellations, [])
+
+    def test_operator_reconcile_unknown_and_inconsistent_terminal_stay_local(self):
+        with patch.object(self.venue, "lookup") as lookup:
+            with self.assertRaisesRegex(GuardError, "unknown order"):
+                self.runtime.operator_reconcile_order(self.lease, "missing", self.venue, operator="ops")
+            cid = self.queue("4")
+            self.runtime.operator_cancel_order(self.lease, cid, operator="ops")
+            with self.runtime._transaction() as db:
+                db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+            result = self.runtime.operator_reconcile_order(self.lease, cid, self.venue, operator="ops")
+            self.assertEqual((result["confirmed"], result["outcome"]), (False, "terminal_reconciliation_required"))
+            self.assertTrue(self.runtime.status(self.sid)["orders"][0]["reconcile_needed"])
+            lookup.assert_not_called()
+
+    def test_operator_reconcile_rechecks_open_order_without_booking_fill_twice(self):
+        cid = self.queue("4")
+        self.runtime.dispatch_one(self.lease, self.venue)
+        self.venue.fill(cid, "partially_filled", 2, 19)
+        with patch.object(self.venue, "lookup", wraps=self.venue.lookup) as lookup:
+            for _ in range(2):
+                result = self.runtime.operator_reconcile_order(self.lease, cid, self.venue, operator="ops")
+                self.assertEqual((result["confirmed"], result["outcome"]), (True, "venue_open"))
+        self.assertEqual(lookup.call_count, 2)
+        events = self.runtime.journal(self.sid)
+        self.assertEqual(sum(event["kind"] == "venue_update" and event["payload"]["filled_quantity"] == "2"
+                             for event in events), 1)
+        state = self.runtime.status(self.sid)
+        self.assertEqual((state["cash"], state["position"]), (D(62), D(2)))
+        self.assertEqual((self.venue.submissions, self.venue.cancellations), ([cid], []))
 
     def test_operator_open_cancel_uses_pinned_paper_account(self):
         self.sid = uuid4().hex

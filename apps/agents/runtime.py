@@ -693,9 +693,11 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._fence(db, lease)
             row = self._find(db, sid, cid)
+            if row is None:
+                raise GuardError("unknown order")
             state = row["state"]
             if state in TERMINAL:
-                outcome = "already_terminal"
+                outcome = "terminal_reconciliation_required" if row["reconcile_needed"] else "already_terminal"
             else:
                 if state not in ("uncertain", "open") or venue is None:
                     raise GuardError("reconciliation requires a dispatched order and a paper venue")
@@ -717,7 +719,8 @@ class PaperRuntime:
         self._fence(db, lease)
         if reply is None:
             # Even a successful 404 does not prove a timed-out POST will never arrive.
-            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
+            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE session_id=%s AND client_id=%s",
+                       (sid, cid))
             if session["pause_reason"] not in {"venue_mismatch", "balance_mismatch", "cancel_uncertain"}:
                 reason = "cancel_uncertain" if self._cancel_is_pending(db, row) else "dispatch_uncertain"
                 self._pause(db, sid, reason)
