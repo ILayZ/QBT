@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 import api
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from test_migrations import scratch_database
+from worker import claim
 
 pytestmark = pytest.mark.db
 
@@ -144,6 +145,19 @@ def test_idempotency_key_distinguishes_synthetic(monkeypatch):
             assert replay.json()["id"] == first.json()["id"]
 
 
+def test_worker_claims_synthetic_run():
+    with scratch_database():
+        initialize()
+        seed_dataset()
+        run_id = enqueue(api.BUILD, "queued", 0, origin_kind="synthetic")
+        claimed = claim(api.BUILD, 20)
+        assert claimed is not None
+        assert claimed["id"] == run_id
+        with connect() as db:
+            state = db.execute("SELECT state FROM qbt_runs WHERE id = %s", (run_id,)).fetchone()["state"]
+        assert state == "running"
+
+
 def test_migration_accepts_synthetic_origin():
     with scratch_database():
         initialize()
@@ -154,9 +168,16 @@ def test_migration_accepts_synthetic_origin():
                 INSERT INTO qbt_runs (id, project_id, dataset, options, build, state, origin_kind)
                 VALUES (gen_random_uuid(), %s, %s, '{}', 'test', 'queued', 'synthetic')
             """, (LOCAL_PROJECT_ID, DATASET))
-            with pytest.raises(psycopg.errors.CheckViolation) as excinfo:
-                db.execute("""
-                    INSERT INTO qbt_runs (id, project_id, dataset, options, build, state, origin_kind)
-                    VALUES (gen_random_uuid(), %s, %s, '{}', 'test', 'queued', 'bogus')
-                """, (LOCAL_PROJECT_ID, DATASET))
-            assert excinfo.value.diag.constraint_name == "qbt_runs_origin_kind_check"
+            # The rejected insert must run in its own savepoint: a bare check
+            # violation aborts the whole transaction, and the commit on leaving
+            # the connection would then fail with InFailedSqlTransaction.
+            try:
+                with db.transaction():
+                    db.execute("""
+                        INSERT INTO qbt_runs (id, project_id, dataset, options, build, state, origin_kind)
+                        VALUES (gen_random_uuid(), %s, %s, '{}', 'test', 'queued', 'bogus')
+                    """, (LOCAL_PROJECT_ID, DATASET))
+            except psycopg.errors.CheckViolation as exc:
+                assert exc.diag.constraint_name == "qbt_runs_origin_kind_check"
+            else:
+                raise AssertionError("Unknown origin_kind accepted")
