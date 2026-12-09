@@ -16,7 +16,8 @@ from .paper import Bar, InvalidInput, decimal_text, hash_bytes, json_bytes, load
 
 GATE_SCHEMA_VERSION = 2
 BOOTSTRAP_SCHEMA_VERSION = 3
-SUPPORTED_GATE_VERSIONS = (1, GATE_SCHEMA_VERSION, BOOTSTRAP_SCHEMA_VERSION)
+EVIDENCE_SCHEMA_VERSION = 4
+SUPPORTED_GATE_VERSIONS = (1, GATE_SCHEMA_VERSION, BOOTSTRAP_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION)
 GATE_KIND = "qbt.agent_lab.shadow_gate"
 LEGACY_GATE_KIND = "agent_lab_shadow_gate"
 MAX_HOLDOUTS = 16
@@ -104,9 +105,20 @@ def evaluate(
     bootstrap_seed: int | None = None,
 ) -> dict:
     """Select one challenger on training data and assess it on every holdout."""
+    if isinstance(spec, dict) and spec.get("version") == 2:
+        if bootstrap_seed is not None:
+            raise InvalidInput("gate spec v2 pins the bootstrap seed; omit --bootstrap-seed")
+        return _evaluate(bars, data_sha, spec, comparator, EVIDENCE_SCHEMA_VERSION)
     config = lab_bootstrap.config(bootstrap_seed) if bootstrap_seed is not None else None
     version = BOOTSTRAP_SCHEMA_VERSION if config is not None else GATE_SCHEMA_VERSION
     return _evaluate(bars, data_sha, spec, comparator, version, config)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    seed: int
+    min_holdouts: int
+    min_total_holdout_bars: int
 
 
 @dataclass(frozen=True)
@@ -117,13 +129,16 @@ class GatePlan:
     advantage: Decimal
     improvement: Decimal
     shortfall: Decimal
+    evidence: Evidence | None
 
 
 def validate_gate_plan(spec: object, length: int, *, aligned: bool = True) -> GatePlan:
     """Validate frozen windows and thresholds without evaluating any market data."""
-    raw = _mapping(spec, {"version", "lab_spec", "train", "holdouts", "thresholds"}, "gate spec")
-    if type(raw["version"]) is not int or raw["version"] != 1:
+    if not isinstance(spec, dict) or type(spec.get("version")) is not int or spec["version"] not in (1, 2):
         raise InvalidInput("unsupported gate spec version")
+    version = spec["version"]
+    keys = {"version", "lab_spec", "train", "holdouts", "thresholds"}
+    raw = _mapping(spec, keys | ({"evidence"} if version == 2 else set()), "gate spec")
     lab_spec = validate_spec(raw["lab_spec"], length)
     limits = _mapping(raw["thresholds"], _THRESHOLD_KEYS, "thresholds")
     minimum = limits["min_bars"]
@@ -148,7 +163,21 @@ def validate_gate_plan(spec: object, length: int, *, aligned: bool = True) -> Ga
         for start, end in [train, *holdouts]:
             if not contribution_schedule(end - start, lab_spec, start):
                 raise InvalidInput(f"window [{start}, {end}) has no aligned contribution with a complete cycle")
-    return GatePlan(lab_spec, train, holdouts, advantage, improvement, shortfall)
+    evidence = None
+    if version == 2:
+        policy = _mapping(raw["evidence"], {"seed", "min_holdouts", "min_total_holdout_bars"}, "evidence")
+        seed = lab_bootstrap.config(policy["seed"])["seed"]
+        count, total = policy["min_holdouts"], policy["min_total_holdout_bars"]
+        if type(count) is not int or not 2 <= count <= MAX_HOLDOUTS:
+            raise InvalidInput("evidence min_holdouts is outside the supported range")
+        if type(total) is not int or not 2 * lab_bootstrap.MIN_BARS <= total <= length:
+            raise InvalidInput("evidence min_total_holdout_bars is outside the supported range")
+        if len(holdouts) < count or sum(end - start for start, end in holdouts) < total:
+            raise InvalidInput("holdouts do not meet the declared evidence coverage")
+        if any(end - start < lab_bootstrap.MIN_BARS for start, end in holdouts):
+            raise InvalidInput("evidence requires at least 64 bars in every holdout")
+        evidence = Evidence(seed, count, total)
+    return GatePlan(lab_spec, train, holdouts, advantage, improvement, shortfall, evidence)
 
 
 def select_challenger(scores: dict) -> str:
@@ -168,12 +197,35 @@ def classify_holdout(gain: Decimal, reduction: Decimal, plan: GatePlan) -> tuple
     return False, "neither_threshold_met"
 
 
+def classify_with_sensitivity(gain: Decimal, reduction: Decimal, plan: GatePlan,
+                              sensitivity: dict | None = None) -> tuple[bool, str]:
+    """Screen using validated bootstrap data; upper endpoints do not affect the verdict."""
+    passed, reason = classify_holdout(gain, reduction, plan)
+    if not passed or plan.evidence is None:
+        return passed, reason
+    if sensitivity is None or sensitivity["status"] != "available":
+        return False, "sensitivity_unavailable"
+    # Both the point estimate and the lower percentiles must pass the same
+    # route. These descriptive ranges are not calibrated confidence bounds.
+    gain_low = min(gain, Decimal(sensitivity["return_advantage"][0]))
+    reduction_low = min(reduction, Decimal(sensitivity["drawdown_reduction"][0]))
+    if gain_low >= plan.advantage:
+        return True, "return_advantage"
+    if reduction_low >= plan.improvement and gain_low >= -plan.shortfall:
+        return True, "drawdown_reduction_with_bounded_shortfall"
+    return False, "sensitivity_threshold_not_met"
+
+
 def _evaluate(
     bars: list[Bar], data_sha: str, spec: object, comparator: Callable | None, schema_version: int,
     bootstrap: dict | None = None,
 ) -> dict:
     validate_bars(bars, data_sha)
     plan = validate_gate_plan(spec, len(bars), aligned=schema_version >= 2)
+    if (schema_version == EVIDENCE_SCHEMA_VERSION) != (plan.evidence is not None):
+        raise InvalidInput("gate report schema does not match the gate plan")
+    if plan.evidence is not None:
+        bootstrap = lab_bootstrap.config(plan.evidence.seed)
     lab_spec, train, holdouts = plan.lab_spec, plan.train, plan.holdouts
     if comparator is None:
         comparator = compare
@@ -190,7 +242,6 @@ def _evaluate(
             baseline, challenger = win_scores["dca"], win_scores[selected]
             gain = Decimal(challenger["twr"]) - Decimal(baseline["twr"])
             reduction = Decimal(baseline["max_drawdown"]) - Decimal(challenger["max_drawdown"])
-            passed, reason = classify_holdout(gain, reduction, plan)
             row = {
                 "window": list(bounds),
                 "dataset_sha256": win_sha,
@@ -198,8 +249,6 @@ def _evaluate(
                 "challenger": challenger,
                 "return_advantage": decimal_text(gain),
                 "drawdown_reduction": decimal_text(reduction),
-                "passed": passed,
-                "reason": reason,
             }
             if bootstrap is not None:
                 start, end = bounds
@@ -207,6 +256,7 @@ def _evaluate(
                 regular = all(bars[i].timestamp - bars[i - 1].timestamp == span for i in range(start + 2, end))
                 row["bootstrap"] = lab_bootstrap.sample(participants, selected, end - start,
                                                         bootstrap["seed"], win_sha, regular=regular)
+            row["passed"], row["reason"] = classify_with_sensitivity(gain, reduction, plan, row.get("bootstrap"))
             results.append(row)
     return {
         "schema_version": schema_version,
