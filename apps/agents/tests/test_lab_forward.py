@@ -91,12 +91,28 @@ class ForwardLabTests(unittest.TestCase):
         evidence = {"seed": 42, "min_holdouts": 2, "min_total_holdout_bars": 128}
         gate.update(version=2, evidence=evidence, train=[0, 40], holdouts=[[40, 104], [104, 168]])
         register(self.path, source, clock=lambda: START - STEP)
+        original = status(self.path, clock=lambda: START - STEP)["registration_sha256"]
+        for field in ("seed", "min_holdouts", "min_total_holdout_bars"):
+            with self.subTest(field=field):
+                # Use a common valid baseline for each pair so only evidence changes.
+                larger = copy.deepcopy(source)
+                larger["end"] = stamp(START + STEP * 232)
+                larger["gate"]["holdouts"].append([168, 232])
+                base_path = self.root / f"{field}-base.sqlite3"
+                changed_path = self.root / f"{field}-changed.sqlite3"
+                register(base_path, larger, clock=lambda: START - STEP)
+                larger["gate"]["evidence"][field] += 1
+                register(changed_path, larger, clock=lambda: START - STEP)
+                self.assertNotEqual(status(base_path)["registration_sha256"],
+                                    status(changed_path)["registration_sha256"])
         for slot in range(count):
             record(self.path, proposal(slot), clock=receipt(slot))
         with zipfile.ZipFile(io.BytesIO(export(self.path))) as archive:
             spec = json.loads(archive.read("shadow-spec.json"))
             self.assertEqual(spec["evidence"], evidence)
-            self.assertEqual(json.loads(archive.read("evidence.json"))["plan"]["gate"], gate)
+            seal = json.loads(archive.read("evidence.json"))
+            self.assertEqual(seal["plan"]["gate"], gate)
+            self.assertEqual(seal["registration_sha256"], original)
             path = self.root / "bars.csv"
             path.write_bytes(archive.read("bars.csv"))
         bars, sha = read_bars(path)

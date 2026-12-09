@@ -91,9 +91,9 @@ plans. It cannot change a verdict or qualify a policy for promotion. A
 calibrated statistical gate would need separate preregistration of its
 hypotheses, data requirements and multiplicity policy.
 
-For a v1 spec, omitting the flag keeps output at schema v2. Both v1 and v2 still verify
-under their original rules, and v3 replays with the seed stored in the
-artifact. A seed in the artifact is not evidence of prior preregistration.
+For a gate spec v1, omitting the flag writes a schema v2 artifact; using
+it writes a schema v3 artifact. Artifact schemas v1 and v2 verify under
+their original rules. A schema v3 artifact replays with its saved seed. A seed in the artifact is not evidence of prior preregistration.
 
 ## Optional preregistered sensitivity guard (spec v2, artifact v4)
 

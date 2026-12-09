@@ -77,6 +77,13 @@ class LabEvidenceTests(unittest.TestCase):
                     [sys.executable, "-m", "apps.agents.lab_gate", args[0], "--bars", str(data), *args[1:]]
                 )
 
+            override = subprocess.run(
+                [sys.executable, "-m", "apps.agents.lab_gate", "run", "--bars", str(data),
+                 "--spec", str(plan), "--bootstrap-seed", "43"], capture_output=True, check=False,
+            )
+            self.assertEqual(override.returncode, 2)
+            self.assertEqual(override.stdout, b"")
+            self.assertIn(b"gate spec v2 pins the bootstrap seed", override.stderr)
             result = gate("run", "--spec", str(plan))
             verdict.write_bytes(result)
             self.assertEqual(gate("verify", "--report", str(verdict)), result)

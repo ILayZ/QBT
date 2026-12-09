@@ -199,6 +199,7 @@ def classify_holdout(gain: Decimal, reduction: Decimal, plan: GatePlan) -> tuple
 
 def classify_with_sensitivity(gain: Decimal, reduction: Decimal, plan: GatePlan,
                               sensitivity: dict | None = None) -> tuple[bool, str]:
+    """Screen using validated bootstrap data; upper endpoints do not affect the verdict."""
     passed, reason = classify_holdout(gain, reduction, plan)
     if not passed or plan.evidence is None:
         return passed, reason
