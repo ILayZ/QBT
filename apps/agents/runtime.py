@@ -7,14 +7,14 @@ means "may have been submitted", even if a crash happened before sending it.
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, Inexact, localcontext
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
-from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected
+from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected, VenueSubmissionExpired
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
@@ -424,8 +424,17 @@ class PaperRuntime:
 
     @staticmethod
     def _fresh(session, observed_at: datetime) -> bool:
-        age = (session["db_now"] - observed_at).total_seconds()
+        age = (session["db_now"].astimezone(timezone.utc) - observed_at.astimezone(timezone.utc)).total_seconds()
         return 0 <= age <= session["config"]["max_observation_age_seconds"]
+
+    @staticmethod
+    def _observation_deadline(session, observed_at: datetime) -> datetime:
+        try:
+            return observed_at.astimezone(timezone.utc) + timedelta(
+                seconds=session["config"]["max_observation_age_seconds"],
+            )
+        except OverflowError:
+            raise GuardError("invalid observation deadline") from None
 
     @staticmethod
     def _find(db, sid: str, client_id: str):
@@ -434,14 +443,14 @@ class PaperRuntime:
             (sid, client_id),
         ).fetchone()
 
-    @staticmethod
-    def _order(session, row) -> OrderIntent:
+    def _order(self, session, row) -> OrderIntent:
         return OrderIntent(
             client_order_id=row["client_id"],
             symbol=session["config"]["symbol"],
             side=row["side"],
             quantity=row["quantity"],
             limit_price=row["limit_price"],
+            submission_deadline=row["submission_deadline"] or self._observation_deadline(session, row["observed_at"]),
         )
 
     def record_decision(
@@ -528,6 +537,8 @@ class PaperRuntime:
         quantity: Decimal,
         limit_price: Decimal,
         intent: dict | None = None,
+        *,
+        quote_deadline: datetime | None = None,
     ) -> str:
         """Reserve assets and enqueue an already-sized limit order, atomically."""
         qty, limit = _amount(quantity, positive=True), _amount(limit_price, positive=True)
@@ -541,8 +552,16 @@ class PaperRuntime:
         ):
             raise GuardError("invalid order or observation")
         cid = "qbt" + sha256(f"{sid}\0{oid}".encode()).hexdigest()[:29]
+        if quote_deadline is not None:
+            if not isinstance(quote_deadline, datetime) or quote_deadline.utcoffset() is None:
+                raise GuardError("invalid quote deadline")
+            quote_deadline = quote_deadline.astimezone(timezone.utc)
+            if quote_deadline < observation.observed_at:
+                raise GuardError("invalid quote deadline")
         with self._transaction() as db:
             session = self._fence(db, lease)
+            deadline = (min(quote_deadline, self._observation_deadline(session, observation.observed_at))
+                        if quote_deadline is not None else None)
             existing = self._find(db, sid, cid)
             if existing is not None:
                 old = db.execute(
@@ -553,6 +572,7 @@ class PaperRuntime:
                 if (
                     (existing["side"], existing["quantity"], existing["limit_price"], existing["observed_at"])
                     != (side, qty, limit, observation.observed_at)
+                    or existing["submission_deadline"] != deadline
                     or old["observation"] != observation.data
                     or old["intent"] != intent
                 ):
@@ -569,6 +589,8 @@ class PaperRuntime:
                 raise GuardError("an active order already exists")
             if not self._fresh(session, observation.observed_at):
                 raise GuardError("observation is stale or future-dated")
+            if deadline is not None and session["db_now"] > deadline:
+                raise GuardError("submission deadline already expired")
             if qty * limit > Decimal(session["config"]["max_order_notional"]):
                 raise GuardError("order notional exceeds cap")
             buy, sell = self._reservations(db, sid)
@@ -578,14 +600,15 @@ class PaperRuntime:
                 raise GuardError("insufficient unreserved assets")
             db.execute(
                 "INSERT INTO agents_order "
-                "(client_id,session_id,observation_id,observed_at,side,quantity,limit_price,state) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued')",
-                (cid, sid, oid, observation.observed_at, side, qty, limit),
+                "(client_id,session_id,observation_id,observed_at,side,quantity,limit_price,state,submission_deadline) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s)",
+                (cid, sid, oid, observation.observed_at, side, qty, limit, deadline),
             )
+            timing = {"submission_deadline": deadline.astimezone(timezone.utc).isoformat()} if deadline else {}
             self._audit(
                 db, sid, "queued", client_order_id=cid, observation_id=oid,
                 observed_at=observation.observed_at.isoformat(), observation=observation.data,
-                intent=intent, side=side, quantity=str(qty), limit_price=str(limit), risk="allow",
+                intent=intent, side=side, quantity=str(qty), limit_price=str(limit), risk="allow", **timing,
             )
             return cid
 
@@ -619,9 +642,7 @@ class PaperRuntime:
             if row is None:
                 return None
             cid = row["client_id"]
-            if not self._fresh(session, row["observed_at"]):
-                db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
-                self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+            if self._cancel_before_send(db, session, row):
                 return None
             db.execute("UPDATE agents_order SET state='uncertain',dispatch_stage='prepared' WHERE client_id=%s",
                        (cid,))
@@ -653,6 +674,10 @@ class PaperRuntime:
             order = self._order(session, current)
             try:
                 reply = venue.submit(order)
+            except VenueSubmissionExpired:
+                self._fence(db, lease)
+                self._cancel_unsent(db, current, "submission_deadline_expired")
+                return None
             except VenueRejected:
                 reply = VenueOrder(cid, order.symbol, "rejected", ZERO)
             except VenueError:
@@ -671,10 +696,18 @@ class PaperRuntime:
                         state="canceled")
             return True
         if not self._fresh(session, row["observed_at"]):
-            db.execute("UPDATE agents_order SET state='canceled' WHERE client_id=%s", (cid,))
-            self._audit(db, sid, "unsent_canceled", client_order_id=cid, reason="stale_observation")
+            self._cancel_unsent(db, row, "stale_observation")
+            return True
+        deadline = row["submission_deadline"]
+        if deadline is not None and session["db_now"].astimezone(timezone.utc) > deadline.astimezone(timezone.utc):
+            self._cancel_unsent(db, row, "submission_deadline_expired")
             return True
         return False
+
+    def _cancel_unsent(self, db, row, reason: str) -> None:
+        cid = row["client_id"]
+        db.execute("UPDATE agents_order SET state='canceled',reconcile_needed=false WHERE client_id=%s", (cid,))
+        self._audit(db, row["session_id"], "unsent_canceled", client_order_id=cid, reason=reason)
 
     @staticmethod
     def _preparation_seq(db, row) -> int | None:

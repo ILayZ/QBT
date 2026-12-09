@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS agents_order (
 -- Old rows remain NULL: absence of a journal record is not proof of no send.
 ALTER TABLE agents_order
     ADD COLUMN IF NOT EXISTS dispatch_stage text CHECK (dispatch_stage IN ('prepared', 'authorized'));
+-- Legacy/fixture orders without a quote deadline still use the observation age limit.
+ALTER TABLE agents_order
+    ADD COLUMN IF NOT EXISTS submission_deadline timestamptz CHECK (submission_deadline >= observed_at);
 CREATE TABLE IF NOT EXISTS agents_journal (
     seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id text NOT NULL REFERENCES agents_session(session_id),

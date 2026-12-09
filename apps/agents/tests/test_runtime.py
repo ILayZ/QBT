@@ -12,6 +12,7 @@ from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from apps.agents import operator
 from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
@@ -60,6 +61,15 @@ class FakeVenue:
 
 
 class RuntimePolicyTests(unittest.TestCase):
+    def test_observation_deadline_uses_elapsed_time_across_clock_change(self):
+        local = ZoneInfo("Europe/Madrid")
+        observed = datetime(2026, 10, 25, 2, 59, tzinfo=local)
+        later = datetime(2026, 10, 25, 2, 0, tzinfo=local, fold=1)
+        session = {"db_now": later, "config": {"max_observation_age_seconds": 120}}
+        self.assertTrue(PaperRuntime._fresh(session, observed))
+        self.assertEqual(PaperRuntime._observation_deadline(session, observed),
+                         datetime(2026, 10, 25, 1, 1, tzinfo=timezone.utc))
+
     def test_operator_reconcile_rejects_cancel_only_cli_flags(self):
         for flag in (["--dry-run"], ["--confirm-cancel", "client"]):
             with self.subTest(flag=flag), redirect_stderr(StringIO()) as error:
