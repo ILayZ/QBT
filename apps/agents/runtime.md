@@ -235,6 +235,21 @@ dispatch transaction, it cancels that known-unsent order locally and records
 after explicit resume can produce a new one. Process death or loss of lease
 at that boundary is still ambiguous to the successor.
 
+For orders from the paper decision cycle, queueing persists and journals the
+earlier of the quote and closed-observation deadlines. Legacy orders without a
+quote deadline still use the observation limit. Postgres rechecks freshness
+at the dispatch fences; Alpaca rechecks at the POST boundary after account,
+asset, market-clock, and any position preflights, inside the network worker.
+Keep host and database clocks synchronized. If the adapter can confirm it
+stopped before opening the POST, the fenced invocation records
+`unsent_canceled` with `submission_deadline_expired`, releases the reserve, and
+does not reuse the observation or client ID. This is not a request timeout:
+once the HTTP transport opens the POST, any unconfirmed outcome (including a
+timeout past the deadline) stays uncertain. A crash or lost lease does not
+let a successor infer that the adapter blocked the POST. To roll back this
+version, stop the worker with the session paused, reconcile pending orders, and
+leave it paused until the older freshness behavior has been reviewed.
+
 To opt in to stale-order cancellation, set
 `SessionConfig(..., max_open_order_age_seconds=900)` when creating a session.
 The default leaves existing sessions and network behavior unchanged. An
