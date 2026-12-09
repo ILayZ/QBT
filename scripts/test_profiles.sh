@@ -41,7 +41,9 @@ case "${1:-}" in
     s3)
         [[ -n ${QBT_TEST_OBJECT_ENDPOINT:-} && -n ${QBT_TEST_OBJECT_BUCKET:-} ]] ||
             missing "set QBT_TEST_OBJECT_ENDPOINT and QBT_TEST_OBJECT_BUCKET for a disposable private S3 bucket"
-        pytest_profile 's3 and not compose'
+        [[ -n ${AWS_ACCESS_KEY_ID:-} && -n ${AWS_SECRET_ACCESS_KEY:-} && -n ${AWS_DEFAULT_REGION:-} ]] ||
+            missing "set test-only AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_DEFAULT_REGION"
+        "$python" -m pytest apps/platform/test_object_storage.py -rs -m 's3 and not db'
         ;;
     browser)
         require_db
@@ -50,7 +52,8 @@ case "${1:-}" in
         ;;
     compose)
         [[ -n ${COMPOSE_PROJECT_NAME:-} ]] || missing "set COMPOSE_PROJECT_NAME to your disposable Compose project"
-        docker compose version >/dev/null
+        docker compose version >/dev/null 2>&1 || missing "install Docker with the Compose plugin"
+        docker info >/dev/null 2>&1 || missing "start or connect to a Docker daemon"
         "$python" apps/platform/test_compose.py
         ;;
     *)

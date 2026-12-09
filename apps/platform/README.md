@@ -334,7 +334,7 @@ Fontconfig and a sans-serif font; on Debian/Ubuntu install
 | CLI smoke | `bash scripts/test_profiles.sh cli` | Host CLI, Python, checked-in sample data. Writes its own smoke artifacts under `.e2e/`. |
 | Platform unit | `bash scripts/test_profiles.sh unit` | Locked Python environment and host CLI (API catalog and adapter checks). No PostgreSQL, S3, or browser. |
 | Platform PostgreSQL | `bash scripts/test_profiles.sh db` | Locked Python environment, host CLI, `DATABASE_URL` for a disposable database; loopback port 8765 free. |
-| S3 | `bash scripts/test_profiles.sh s3` | Locked Python environment, private disposable bucket with conditional PutObject and signed URLs; S3 test variables and test credentials below. No PostgreSQL. |
+| S3 | `bash scripts/test_profiles.sh s3` | Locked Python environment, private disposable bucket with conditional PutObject and signed URLs; S3 test variables and test credentials below. No PostgreSQL or host CLI. |
 | Browser | `bash scripts/test_profiles.sh browser` | Platform PostgreSQL prerequisites plus Chromium and its system libraries. |
 | Compose smoke/restore | `bash scripts/test_profiles.sh compose` | A running disposable Compose project (see below) and Python. Builds and uses a CLI inside the stack. |
 
@@ -350,7 +350,7 @@ bash scripts/test_profiles.sh browser
 ```
 
 The HTTP and browser parity checks build their reference report and ledger using the host
-CLI in a temporary directory. It does not read `.e2e/` or require the CLI
+CLI in a temporary directory. The parity helper does not read `.e2e/` or require the CLI
 smoke profile to run first. The DB/browser profiles start the needed local
 API and worker themselves. Direct pytest callers can opt in to an independently
 started test API and worker with `QBT_TEST_REUSE_SERVICES=1`.

@@ -114,6 +114,10 @@ impl PortfolioSpec {
             self.config.cash_flows.is_empty(),
             "Cash flows are not supported for portfolio runs"
         );
+        ensure!(
+            self.config.twr_method.is_legacy(),
+            "Cash-flow return methods are not supported for portfolio runs"
+        );
         match self.missing_bars {
             MissingBars::Error => {
                 for price_series in series {
@@ -575,10 +579,16 @@ mod tests {
             timestamp: series.bars[1].timestamp,
             amount: 100.0,
         });
-        let error = spec.validate(&[series]).unwrap_err();
+        let error = spec.validate(std::slice::from_ref(&series)).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Cash flows are not supported for portfolio runs"
+        );
+        spec.config.cash_flows.clear();
+        spec.config.twr_method = crate::backtest::TwrMethod::OpenLinkedV2;
+        assert_eq!(
+            spec.validate(&[series]).unwrap_err().to_string(),
+            "Cash-flow return methods are not supported for portfolio runs"
         );
     }
 

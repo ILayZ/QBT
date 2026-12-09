@@ -13,6 +13,7 @@ use tracing::{info, instrument};
 pub(crate) use types::validate_cash_flows;
 pub use types::{
     BacktestConfig, BacktestResult, BuyBudget, CashFlow, CashFlowMetrics, OrderEvent, Trade,
+    TwrMethod,
 };
 pub use walk_forward::{
     CandidateScore, OptimizedWalkForward, SelectedTrial, WalkForwardConfig, WalkForwardResult,
