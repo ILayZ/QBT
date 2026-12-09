@@ -1,7 +1,9 @@
 mod carry_policy;
 mod volume_capped;
 
-use super::{ExecutionModel, ExecutionPolicy, OpenContext, OpenOutcome, Remainder};
+use super::{
+    ExecutionModel, ExecutionPolicy, MinNotionalScope, OpenContext, OpenOutcome, Remainder,
+};
 use crate::backtest::{BuyBudget, OrderEvent, Portfolio, Trade};
 use crate::strategy::{PositionPolicy, Signal};
 use anyhow::{Context, Result};
@@ -15,19 +17,23 @@ pub(super) fn build(
     initial_cash: f64,
     first_day: chrono::NaiveDate,
 ) -> Box<dyn ExecutionModel> {
-    let next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
+    let mut next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
     match *policy {
         ExecutionPolicy::NextOpen => Box::new(next_open),
         ExecutionPolicy::VolumeCapped {
             version,
             participation,
             remainder,
-        } => Box::new(volume_capped::VolumeCappedExecution::new(
-            next_open,
-            version,
-            participation,
-            remainder,
-        )),
+            min_notional_scope,
+        } => {
+            next_open.min_notional_scope = min_notional_scope;
+            Box::new(volume_capped::VolumeCappedExecution::new(
+                next_open,
+                version,
+                participation,
+                remainder,
+            ))
+        }
     }
 }
 
@@ -52,6 +58,8 @@ struct NextOpenExecution {
     allocation: Option<f64>,
     day: chrono::NaiveDate,
     opening: Option<Opening>,
+    /// Next-open fills are never split, so only volume-capped execution sets `Fill`.
+    min_notional_scope: MinNotionalScope,
 }
 
 struct BuyQuote {
@@ -92,7 +100,20 @@ impl NextOpenExecution {
             allocation,
             day: first_day,
             opening: None,
+            min_notional_scope: MinNotionalScope::Order,
         }
+    }
+
+    /// Whether the per-fill minimum stops a fill worth `notional` before fees.
+    fn blocks_fill(&self, notional: f64, minimum: f64) -> bool {
+        self.min_notional_scope == MinNotionalScope::Fill && notional < minimum
+    }
+
+    /// Whether a carried remainder can never produce a fill that meets the per-fill minimum.
+    /// A buy remainder is a fixed notional, so it cannot grow; a sell remainder is a
+    /// quantity whose value can rise with the price, so it keeps carrying.
+    fn unfillable(&self, order: Order, minimum: f64) -> bool {
+        matches!(order, Order::Buy(notional) if self.blocks_fill(notional, minimum))
     }
 
     fn begin_bar(&mut self, timestamp: chrono::DateTime<chrono::Utc>, cash: f64) {
@@ -363,6 +384,11 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             SellDecision::Filled { price, quantity } => {
                 let qty = quantity.min(self.capacity);
                 let partial = qty < quantity;
+                // A fresh notional sell already met the minimum as a whole order.
+                let checked = partial || matches!(order, Order::SellQuantity(_));
+                if quantity > 0.0 && checked && model.blocks_fill(qty * price, self.ctx.minimum) {
+                    return Ok(Attempt::Remaining(Order::SellQuantity(quantity)));
+                }
                 if qty > 0.0 || self.capacity.is_infinite() {
                     self.capacity -= qty;
                     let fee = self.portfolio.sell(
@@ -419,6 +445,10 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
         }
         let full_qty = quote.amount / quote.price;
         let qty = full_qty.min(self.capacity);
+        // A complete fill is the whole order, which already met the minimum above.
+        if qty < full_qty && model.blocks_fill(qty * quote.price, self.ctx.minimum) {
+            return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
+        }
         if qty == 0.0 && self.capacity.is_finite() {
             return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
         }

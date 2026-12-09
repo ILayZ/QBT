@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed, TestCaseResult};
-use qbt_engine::backtest::{ExecutionPolicy, Remainder};
+use qbt_engine::backtest::{ExecutionPolicy, MinNotionalScope, Remainder};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -161,6 +161,7 @@ proptest! {
                 } else {
                     Remainder::Cancel
                 },
+                min_notional_scope: MinNotionalScope::Order,
             },
         };
         check_replay(&bars, amount, fee_bps, slippage_bps, daily_limit, &execution)?;

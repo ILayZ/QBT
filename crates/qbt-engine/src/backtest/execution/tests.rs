@@ -1,6 +1,6 @@
 use super::super::{
-    BacktestConfig, BacktestResult, Backtester, BuyBudget, ExecutionPolicy, OrderEvent, Remainder,
-    StrategyRun,
+    BacktestConfig, BacktestResult, Backtester, BuyBudget, ExecutionPolicy, MinNotionalScope,
+    OrderEvent, Remainder, StrategyRun,
 };
 use crate::data::{Bar, PriceSeries};
 use crate::strategy::{BarContext, PositionPolicy, Signal, StrategyRuntime};
@@ -78,6 +78,7 @@ fn simulate_version(
             version,
             participation: 0.5,
             remainder,
+            min_notional_scope: MinNotionalScope::Order,
         },
         slippage: 0.0,
         trading_fee: fee,
@@ -351,6 +352,7 @@ fn invalid_volume_policies_fail_before_simulation() {
                 version,
                 participation,
                 remainder: Remainder::Carry { max_bars },
+                min_notional_scope: MinNotionalScope::Order,
             },
             ..Default::default()
         };
@@ -433,4 +435,309 @@ fn buy_signal_with_reserve_caps_notional_and_matches_cash_debit() {
         );
         assert_eq!(result.dip_reserve, Some(0.0));
     }
+}
+
+// Minimum notional scope (#265). Golden ledgers compare the legacy per-order check with the
+// per-fill contract on the same tape.
+
+const ORDER: MinNotionalScope = MinNotionalScope::Order;
+const FILL: MinNotionalScope = MinNotionalScope::Fill;
+
+/// Flat hourly bars from 2025-01-01 00:00 UTC, each `(price, volume)`.
+fn tape(bars: &[(f64, f64)]) -> PriceSeries {
+    PriceSeries {
+        symbol: "TEST".into(),
+        bars: bars
+            .iter()
+            .enumerate()
+            .map(|(hour, &(price, volume))| Bar {
+                timestamp: Utc
+                    .with_ymd_and_hms(2025, 1, 1, u32::try_from(hour).unwrap(), 0, 0)
+                    .unwrap(),
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume,
+            })
+            .collect(),
+    }
+}
+
+struct Scoped {
+    scope: MinNotionalScope,
+    remainder: Remainder,
+    participation: f64,
+    capital: f64,
+    fee: f64,
+    budget: BuyBudget,
+}
+
+impl Scoped {
+    fn new(scope: MinNotionalScope, minimum: f64) -> Self {
+        Self {
+            scope,
+            remainder: CARRY,
+            participation: 1.0,
+            capital: 10_000.0,
+            fee: 0.0,
+            budget: BuyBudget {
+                min_notional: Some(minimum),
+                ..BuyBudget::default()
+            },
+        }
+    }
+
+    fn run(&self, series: &PriceSeries, signals: Vec<Signal>) -> (Vec<OrderEvent>, BacktestResult) {
+        let config = BacktestConfig {
+            initial_capital: self.capital,
+            execution: ExecutionPolicy::VolumeCapped {
+                version: 1,
+                participation: self.participation,
+                remainder: self.remainder,
+                min_notional_scope: self.scope,
+            },
+            slippage: 0.0,
+            trading_fee: self.fee,
+            ..Default::default()
+        };
+        let run = StrategyRun::benchmark("Scripted", Box::new(Scripted(signals)));
+        let mut ledger = Vec::new();
+        let result = Backtester::new(config)
+            .run_with_runtime(
+                series,
+                run,
+                &self.budget,
+                0,
+                |event| {
+                    ledger.push(event);
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        reconcile(series, &result, &ledger);
+        if self.scope == FILL {
+            let minimum = self.budget.min_notional.unwrap_or_default();
+            for fill in ledger.iter().filter(|o| o.quantity > 0.0) {
+                assert!(fill.quantity * fill.price >= minimum - 1e-9, "{fill:?}");
+            }
+        }
+        (ledger, result)
+    }
+}
+
+#[test]
+fn issue_265_reproduction_under_both_scopes() {
+    // 00:00 (99,100,99,100), 01:00 at 100 and 02:00 at 200, volume 0.1 everywhere.
+    let mut series = tape(&[(100.0, 0.1), (100.0, 0.1), (200.0, 0.1)]);
+    series.bars[0].open = 99.0;
+    series.bars[0].low = 99.0;
+    let signals = vec![Signal::Buy { amount: 100.0 }];
+    let mut order = Scoped::new(ORDER, 25.0);
+    order.capital = 100.0;
+    let (ledger, result) = order.run(&series, signals.clone());
+    // Legacy contract: the 100 order meets the minimum, so fills worth 10 and 20 execute.
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 100.0, 0.1, 90.0),
+            (0, 2, "buy", "partial", 200.0, 0.1, 70.0),
+        ],
+    );
+    assert_eq!(result.executed_orders, Some(2));
+    let fill = Scoped {
+        scope: FILL,
+        ..order
+    };
+    let (ledger, result) = fill.run(&series, signals);
+    // Per-fill contract: neither open offers 25 of liquidity, so nothing executes.
+    assert_rows(&ledger, &[]);
+    assert_eq!(result.executed_orders, Some(0));
+    assert_eq!(result.below_minimum_buys, 0);
+}
+
+#[test]
+fn per_fill_minimum_defers_a_small_first_fill_to_the_carried_order() {
+    let series = tape(&[(10.0, 1.0), (10.0, 3.0), (10.0, 10.0), (10.0, 10.0)]);
+    let (ledger, _) = Scoped::new(ORDER, 25.0).run(&series, vec![BUY]);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 10.0, 1.0, 9990.0),
+            (0, 2, "buy", "partial", 10.0, 3.0, 9960.0),
+            (0, 3, "buy", "filled", 10.0, 6.0, 9900.0),
+        ],
+    );
+    let (ledger, _) = Scoped::new(FILL, 25.0).run(&series, vec![BUY]);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 2, "buy", "partial", 10.0, 3.0, 9970.0),
+            (0, 3, "buy", "filled", 10.0, 7.0, 9900.0),
+        ],
+    );
+    let mut cancel = Scoped::new(FILL, 25.0);
+    cancel.remainder = Remainder::Cancel;
+    let (ledger, _) = cancel.run(&series, vec![BUY]);
+    assert_rows(&ledger, &[(0, 1, "buy", "expired", 10.0, 0.0, 10_000.0)]);
+}
+
+#[test]
+fn per_fill_minimum_expires_a_carried_fill_that_never_reaches_it() {
+    let series = tape(&[(10.0, 1.0), (10.0, 1.0), (10.0, 1.0), (10.0, 1.0)]);
+    let (ledger, result) = Scoped::new(FILL, 25.0).run(&series, vec![BUY]);
+    assert_rows(&ledger, &[(0, 3, "buy", "expired", 10.0, 0.0, 10_000.0)]);
+    assert_eq!(result.executed_orders, Some(0));
+}
+
+#[test]
+fn per_fill_minimum_expires_a_buy_remainder_below_it_at_once() {
+    let series = tape(&[(10.0, 8.0), (10.0, 100.0), (10.0, 100.0), (10.0, 100.0)]);
+    let (ledger, result) = Scoped::new(ORDER, 25.0).run(&series, vec![BUY]);
+    // Legacy contract: the 20 remainder is re-checked as an order at each open.
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 10.0, 8.0, 9920.0),
+            (0, 2, "buy", "below_min_notional", 10.0, 0.0, 9920.0),
+            (0, 3, "buy", "below_min_notional", 10.0, 0.0, 9920.0),
+            (0, 3, "buy", "expired", 10.0, 0.0, 9920.0),
+        ],
+    );
+    assert_eq!(result.below_minimum_buys, 2);
+    let (ledger, result) = Scoped::new(FILL, 25.0).run(&series, vec![BUY]);
+    // A fixed 20 notional can never yield a 25 fill, so it expires where it was left.
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "partial", 10.0, 8.0, 9920.0),
+            (0, 1, "buy", "expired", 10.0, 0.0, 9920.0),
+        ],
+    );
+    assert_eq!(result.below_minimum_buys, 0);
+}
+
+#[test]
+fn per_fill_minimum_applies_to_carried_sells_at_their_execution_price() {
+    // Buy 10 units, then sell them into 1, 2 and 10 units of liquidity; the price rises
+    // to 15 at 03:00, so the carried sell's 2-unit fill is worth 30 there.
+    let series = tape(&[
+        (10.0, 100.0),
+        (10.0, 1.0),
+        (10.0, 2.0),
+        (15.0, 10.0),
+        (10.0, 10.0),
+    ]);
+    let signals = vec![BUY, SELL];
+    let (ledger, _) = Scoped::new(ORDER, 25.0).run(&series, signals.clone());
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 2, "sell", "partial", 10.0, 1.0, 9910.0),
+            (1, 3, "sell", "partial", 15.0, 2.0, 9940.0),
+            (1, 4, "sell", "filled", 10.0, 7.0, 10_010.0),
+        ],
+    );
+    let (ledger, _) = Scoped::new(FILL, 25.0).run(&series, signals);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 3, "sell", "partial", 15.0, 2.0, 9930.0),
+            (1, 4, "sell", "filled", 10.0, 8.0, 10_010.0),
+        ],
+    );
+    // At 10 the 2-unit fill is worth only 20, so it waits for the 10-unit open.
+    let mut flat = series.clone();
+    let bar = &mut flat.bars[3];
+    (bar.open, bar.high, bar.low, bar.close) = (10.0, 10.0, 10.0, 10.0);
+    let (ledger, _) = Scoped::new(FILL, 25.0).run(&flat, vec![BUY, SELL]);
+    assert_rows(
+        &ledger,
+        &[
+            (0, 1, "buy", "filled", 10.0, 10.0, 9900.0),
+            (1, 4, "sell", "filled", 10.0, 10.0, 10_000.0),
+        ],
+    );
+}
+
+#[test]
+fn blocked_fill_leaves_the_daily_allowance_for_the_carried_order() {
+    let series = tape(&[(10.0, 1.0), (10.0, 10.0), (10.0, 10.0), (10.0, 10.0)]);
+    for (scope, expected) in [
+        (
+            ORDER,
+            &[
+                (0, 1, "buy", "partial", 10.0, 1.0, 9990.0),
+                (0, 2, "buy", "filled", 10.0, 3.0, 9960.0),
+            ][..],
+        ),
+        (FILL, &[(0, 2, "buy", "filled", 10.0, 4.0, 9960.0)][..]),
+    ] {
+        let mut scoped = Scoped::new(scope, 25.0);
+        scoped.budget.daily_limit = Some(40.0);
+        // The later same-side signal is ignored while the carry is pending, and the day's
+        // allowance is spent by the time it could trade.
+        let (ledger, _) = scoped.run(&series, vec![BUY, BUY, BUY]);
+        let mut rows = expected.to_vec();
+        rows.push((2, 3, "buy", "daily_limit", 10.0, 0.0, 9960.0));
+        assert_rows(&ledger, &rows);
+    }
+}
+
+#[test]
+fn per_fill_minimum_is_measured_before_fees() {
+    // 2.48 units at 10 are worth 24.80 before and 25.048 after a 1% fee.
+    let series = tape(&[(10.0, 2.48), (10.0, 100.0), (10.0, 100.0)]);
+    for include_fees in [false, true] {
+        let mut order = Scoped::new(ORDER, 25.0);
+        order.fee = 0.01;
+        order.budget.include_fees = include_fees;
+        let (ledger, _) = order.run(&series, vec![BUY]);
+        assert_rows(
+            &ledger,
+            &[
+                (0, 1, "buy", "partial", 10.0, 2.48, 9974.952),
+                (0, 2, "buy", "filled", 10.0, 7.52, 9899.0),
+            ],
+        );
+        near(ledger[0].fee, 0.248);
+        near(ledger[1].fee, 0.752);
+        let fill = Scoped {
+            scope: FILL,
+            ..order
+        };
+        let (ledger, _) = fill.run(&series, vec![BUY]);
+        assert_rows(&ledger, &[(0, 2, "buy", "filled", 10.0, 10.0, 9899.0)]);
+        near(ledger[0].fee, 1.0);
+    }
+}
+
+#[test]
+fn min_notional_scope_defaults_to_order_and_round_trips() {
+    let legacy = r#"{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"cancel"}}"#;
+    let policy: ExecutionPolicy = serde_json::from_str(legacy).unwrap();
+    assert!(matches!(
+        policy,
+        ExecutionPolicy::VolumeCapped {
+            min_notional_scope: MinNotionalScope::Order,
+            ..
+        }
+    ));
+    // The legacy scope is not written, so manifests saved before it existed are unchanged.
+    assert_eq!(serde_json::to_string(&policy).unwrap(), legacy);
+    let fill = r#"{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"cancel"},"min_notional_scope":"fill"}"#;
+    let policy: ExecutionPolicy = serde_json::from_str(fill).unwrap();
+    assert!(matches!(
+        policy,
+        ExecutionPolicy::VolumeCapped {
+            min_notional_scope: MinNotionalScope::Fill,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&policy).unwrap(), fill);
+    let invalid = r#"{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"cancel"},"min_notional_scope":"leg"}"#;
+    assert!(serde_json::from_str::<ExecutionPolicy>(invalid).is_err());
 }

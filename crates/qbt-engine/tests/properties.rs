@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed, TestCaseResult};
-use qbt_engine::backtest::{BacktestConfig, Backtester, BuyBudget, ExecutionPolicy, Remainder};
+use qbt_engine::backtest::{
+    BacktestConfig, Backtester, BuyBudget, ExecutionPolicy, MinNotionalScope, Remainder,
+};
 use qbt_engine::data::{Bar, PriceSeries};
 use qbt_engine::strategy::{
     PositionPolicy, Strategy as EngineStrategy,
@@ -147,6 +149,18 @@ fn check_ledger(
             if matches!(event.status, "filled" | "partial") {
                 prop_assert!(event.quantity > 0.0 && event.fee >= 0.0);
                 let notional = event.quantity * event.price;
+                if let ExecutionPolicy::VolumeCapped {
+                    min_notional_scope: MinNotionalScope::Fill,
+                    ..
+                } = config.execution
+                {
+                    let minimum = budget.min_notional.unwrap_or_default();
+                    prop_assert!(
+                        notional >= minimum - tolerance(minimum),
+                        "fill below the per-fill minimum: {:?}",
+                        event
+                    );
+                }
                 let fee = notional * config.trading_fee;
                 prop_assert!((event.fee - fee).abs() <= tolerance(fee));
                 filled_quantity += event.quantity;
@@ -264,8 +278,23 @@ proptest! {
                     version,
                     participation: f64::from(participation_percent) / 100.0,
                     remainder,
+                    min_notional_scope: MinNotionalScope::Order,
                 };
                 check_ledger(&series, &config, &strategy, &budget)?;
+            }
+            // Derived from the generated inputs so the existing cases keep their seeds.
+            let minimum = BuyBudget {
+                min_notional: Some(f64::from(amount) / 2.0),
+                ..budget.clone()
+            };
+            for scope in [MinNotionalScope::Order, MinNotionalScope::Fill] {
+                config.execution = ExecutionPolicy::VolumeCapped {
+                    version,
+                    participation: f64::from(participation_percent) / 100.0,
+                    remainder: Remainder::Carry { max_bars: carry_bars },
+                    min_notional_scope: scope,
+                };
+                check_ledger(&series, &config, &strategy, &minimum)?;
             }
         }
     }

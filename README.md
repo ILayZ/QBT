@@ -222,9 +222,12 @@ this flag, existing sizing defaults apply. The optional CSV journal lists execut
 and skipped orders with their signal and execution-bar timestamps, status, price,
 filled quantity, fee and remaining cash.
 
-Add `--min-notional 1` to skip buys and sells below $1 after applying the buy
+Add `--min-notional 1` to skip buy and sell orders below $1 after applying the buy
 budget and before fees. Skips are recorded as `below_min_notional` and consume
-no cash or daily allowance. With `--strategy all`, the report plots per-bar closing
+no cash or daily allowance. This is an order minimum: with the default next-open
+execution every order fills whole, so each fill also meets it. Volume-capped
+execution can split an order into smaller fills; see
+[Minimum notional and partial fills](#minimum-notional-and-partial-fills). With `--strategy all`, the report plots per-bar closing
 equity and compares final value against DCA, drawdown, mean invested share across
 bar closes, and skipped buy counts. The cash benchmark earns zero interest.
 Buy and hold invests the initial balance at the first executable open, with the
@@ -258,6 +261,42 @@ Set `"version":2` to cancel the entire carried order before an opposite-side
 signal trades. The fresh order can use the full volume at that open. This also
 lets fresh sells fund other portfolio legs’ buys at the same open. Version 1
 retains the behavior shown above.
+
+#### Minimum notional and partial fills
+
+The optional `"min_notional_scope"` field of a volume-capped policy selects what
+`--min-notional` (or `budget.min_notional`) is compared with. Both scopes measure
+notional at the execution price before fees.
+
+- `"order"` (default, and the only behavior before this field existed) checks the
+  order before the volume cap allocates liquidity. A fresh buy is checked after the
+  daily allowance and any reserve reduce it; a fresh sell is checked at its full
+  notional. A carried buy’s remaining notional is checked again at each open; when
+  it is below the minimum the open records `below_min_notional`, and the remainder
+  keeps carrying until it expires. A carried sell is not checked again. Each fill
+  can therefore be smaller than the minimum.
+- `"fill"` also requires every fill, fresh or carried, buy or sell, to be worth at
+  least the minimum. When the open’s liquidity cannot provide such a fill, nothing
+  executes there and the order is left whole: no ledger row, cash, daily allowance
+  or reserve is used. `{"policy":"cancel"}` then records `expired`, and a carry
+  retries at the next open and records `expired` when it runs out of opens. A buy
+  remainder below the minimum can never fill, so it expires at the open that left
+  it. A sell remainder is a quantity whose value can rise with the price, so it
+  keeps carrying. Blocked fills are not counted as below-minimum buys. Order checks
+  still apply: a buy that the daily allowance reduces below the minimum records
+  `below_min_notional` under either scope.
+
+```bash
+qbt run --strategy @examples/close-above-open.json --input bars.csv --capital 100 \
+  --fee 0 --slippage 0 --min-notional 25 --ledger orders.csv \
+  --execution '{"model":"volume_capped","version":1,"participation":1,"remainder":{"policy":"carry","max_bars":2},"min_notional_scope":"fill"}'
+```
+
+With hourly bars at 99→100, 100 and 200 and a volume of 0.1, the 100 buy
+meets the minimum as an order. The default scope records partial fills worth 10
+and 20, while `"fill"` records none because neither open offers 25. Saved
+manifests record `"min_notional_scope":"fill"` and omit the default, so manifests
+saved before this field existed replay with the order scope.
 
 ### Performance ratios
 
