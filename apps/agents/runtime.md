@@ -130,6 +130,7 @@ op status
 op pause --operator incident-owner
 op cancel CLIENT_ORDER_ID --operator incident-owner --dry-run
 op cancel CLIENT_ORDER_ID --operator incident-owner --confirm-cancel CLIENT_ORDER_ID
+op reconcile CLIENT_ORDER_ID --operator incident-owner
 op resume --operator incident-owner
 ```
 
@@ -144,10 +145,27 @@ the JSON `outcome` distinguishes a confirmed `canceled` order, an
 `unconfirmed` result exits 3: a missing or nonterminal broker result
 is not proof of cancellation. Keep reconciling and
 inspect the broker order before considering another manual cancellation.
-An ambiguous submission cannot be cleared with this CLI. A 404, a missing
-open order and a waiting period do not prove a timed-out submission will
-never appear. Do not edit the journal, release its reservation or replace
-the order on that evidence alone.
+Use `reconcile` to look up exactly one dispatched order by its original
+client ID while the worker is stopped or has released its lease. It uses
+the same pinned paper account and credentials as cancellation. It applies
+only validated cumulative venue evidence, journals the operator and result,
+and never submits, cancels (including TTL), or resumes. A confirmed terminal
+order is a local no-op; an inconsistent terminal row still flagged for
+reconciliation returns 3 without clearing the flag. Rechecking an open order
+does perform another lookup, but the same cumulative fill is not booked twice.
+A matching open or terminal report returns 0 unless cancellation remains
+uncertain. A missing order or unavailable venue can pause the session and
+returns 3 (`lookup_missing` or `lookup_unavailable`); unconfirmed evidence
+also returns 3. Invalid use or lease contention returns 2. The bounded
+lookup holds the session lock, so another worker or operator may have to
+wait for it to finish.
+
+A 404, a missing open order and a waiting period do not prove a timed-out
+submission will never appear. The order and its reservation stay unresolved
+on that evidence. Do not edit the journal, release the reservation, or
+replace the order. Recheck the broker and reconcile a verified report. If a
+valid report resolves uncertainty, verify the dedicated account's balances
+before explicitly resuming; the command does not lift pause or quarantine.
 
 If the worker observes a pause **before** its own venue submit in the second
 dispatch transaction, it cancels that known-unsent order locally and records
