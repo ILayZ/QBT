@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException
 from queue import Empty, Queue
+from socket import gaierror
+from ssl import SSLError
 from threading import BoundedSemaphore, Thread
 from typing import Protocol
 from urllib.error import HTTPError, URLError
@@ -42,19 +44,39 @@ class Transport(Protocol):
                  body: bytes | None) -> tuple[int, bytes]: ...
 
 
+class _TransportFailure(VenueUnavailable):
+    """Only fixed, credential-free messages may cross the worker boundary."""
+
+
+def _safe_transport_error(error: Exception) -> _TransportFailure:
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return _TransportFailure("Alpaca socket timed out")
+    if isinstance(cause, gaierror):
+        return _TransportFailure("Alpaca DNS resolution failed")
+    if isinstance(cause, SSLError):
+        return _TransportFailure("Alpaca TLS failed")
+    if isinstance(error, URLError) or isinstance(cause, (OSError, HTTPException, ValueError)):
+        return _TransportFailure("Alpaca connection or HTTP protocol failed")
+    return _TransportFailure("Alpaca transport failed unexpectedly")
+
+
 def _transport(method: str, url: str, headers: Mapping[str, str],
                body: bytes | None) -> tuple[int, bytes]:
     """Bound caller wait across DNS, TLS and reads, with no overlapping retries."""
     if not _IN_FLIGHT.acquire(blocking=False):
-        raise VenueUnavailable("Previous Alpaca request has not finished")
-    result: Queue[tuple[int, bytes] | None] = Queue(maxsize=1)
+        raise _TransportFailure("Previous Alpaca request has not finished")
+    result: Queue[tuple[int, bytes] | _TransportFailure] = Queue(maxsize=1)
 
     def exchange():
-        value = None
+        value: tuple[int, bytes] | _TransportFailure = _TransportFailure("Alpaca transport failed unexpectedly")
         try:
             value = _socket_transport(method, url, headers, body)
-        except Exception:
-            pass  # The worker must not print vendor exceptions or request data.
+        except _TransportFailure as error:
+            # Drop the worker traceback and any captured vendor exception chain.
+            value = _TransportFailure(str(error))
+        except Exception as error:
+            value = _safe_transport_error(error)
         finally:
             _IN_FLIGHT.release()
             result.put_nowait(value)
@@ -65,13 +87,13 @@ def _transport(method: str, url: str, headers: Mapping[str, str],
         Thread(target=exchange, name="qbt-alpaca", daemon=True).start()
     except RuntimeError:
         _IN_FLIGHT.release()
-        raise VenueUnavailable("Unable to start Alpaca transport") from None
+        raise _TransportFailure("Unable to start Alpaca transport") from None
     try:
         value = result.get(timeout=_TIMEOUT)
     except Empty:
-        raise VenueUnavailable("Alpaca request exceeded its deadline") from None
-    if value is None:
-        raise VenueUnavailable("Alpaca transport unavailable")
+        raise _TransportFailure("Alpaca request exceeded its deadline") from None
+    if isinstance(value, _TransportFailure):
+        raise value from None
     return value
 
 
@@ -88,9 +110,12 @@ def _socket_transport(method: str, url: str, headers: Mapping[str, str],
                 # The adapter never exposes error bodies, even when they echo credentials.
                 return exc.code, b""
         with response:
-            return response.status, response.read(_MAX_RESPONSE + 1)
-    except (URLError, OSError, HTTPException, ValueError):
-        raise VenueUnavailable("Alpaca transport unavailable") from None
+            data = response.read(_MAX_RESPONSE + 1)
+            if len(data) > _MAX_RESPONSE:
+                raise _TransportFailure("Alpaca response exceeds size limit")
+            return response.status, data
+    except (URLError, OSError, HTTPException, ValueError) as error:
+        raise _safe_transport_error(error) from None
 
 
 def _json_object(pairs):
@@ -118,6 +143,8 @@ def _request(transport, origin, credentials, method, path, *, query=None, data=N
         headers["Content-Type"] = "application/json"
     try:
         status, content = transport(method, url, headers, body)
+    except _TransportFailure:
+        raise
     except (VenueUnavailable, OSError, HTTPException, ValueError):
         raise VenueUnavailable("Alpaca transport unavailable") from None
     if status not in allowed:

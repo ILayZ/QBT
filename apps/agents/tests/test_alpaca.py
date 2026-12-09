@@ -28,6 +28,41 @@ def raw_order(**fields):
 
 
 class TransportDeadlineTests(unittest.TestCase):
+    def test_transport_preserves_safe_diagnostics_without_raw_exception_details(self):
+        from socket import gaierror
+        from ssl import SSLError
+        from urllib.error import URLError
+
+        for error, safe in (
+            (URLError(gaierror("secret host")), "DNS resolution failed"),
+            (URLError(SSLError("secret TLS detail")), "TLS failed"),
+            (TimeoutError("secret request"), "socket timed out"),
+            (VenueUnavailable("secret reason"), "failed unexpectedly"),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch("apps.agents.alpaca.build_opener") as opener,
+                self.assertRaisesRegex(VenueUnavailable, safe) as caught,
+            ):
+                opener.return_value.open.side_effect = error
+                AlpacaMarketData().latest_quote("AAPL")
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
+
+    def test_response_size_diagnostic_crosses_transport_boundary(self):
+        from io import BytesIO
+
+        with (
+            patch("apps.agents.alpaca._MAX_RESPONSE", 4),
+            patch("apps.agents.alpaca.build_opener") as opener,
+            self.assertRaisesRegex(VenueUnavailable, "response exceeds size limit"),
+        ):
+            response = BytesIO(b"12345")
+            response.status = 200
+            opener.return_value.open.return_value = response
+            AlpacaMarketData().latest_quote("AAPL")
+
     def test_total_deadline_returns_ambiguous_without_overlapping_request(self):
         started, release = Event(), Event()
         slot = BoundedSemaphore(1)

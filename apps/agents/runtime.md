@@ -106,12 +106,18 @@ or the same dispatch marker as the TTL policy for dispatched orders.
 Without that journal timestamp the age is unknown. It does not require broker
 credentials. Pause and resume are audited and serialize with the session
 transaction without claiming the worker lease. They may wait for one in-flight
-venue request. Confirmed cancellation still requires the order-execution lease;
+venue request. The operator transaction has a 10-second lock timeout and
+15-second statement timeout; a timeout is not confirmation of a pause.
+Confirmed cancellation still requires the order-execution lease;
 wait for a bounded poll to release it, or stop a continuously leased staging
 worker. Dry run needs neither a lease nor broker credentials. Status derives
 `canceled_at` and `cancel_reason` from terminal evidence; missing evidence stays
 null. A broker observation is labeled `venue_reported`, not attributed to an
-operator merely because a cancel was attempted.
+operator merely because a cancel was attempted. `cancel_marked` and
+`ttl_cancel` durably record intent before network I/O; neither can transition an
+order to canceled. Only confirmed terminal evidence supplies the timestamp,
+so a failed or unresolved request leaves both cancellation fields unset.
+Known-unsent canceled orders are terminal locally and are not looked up later.
 
 ```sh
 op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }
@@ -168,3 +174,16 @@ infer deletion from them. Verification covers the versioned session ID,
 ordered sequence, UTC timestamp, event kinds and payloads up to the selected
 event. It does not certify later events, reconstruct a broker account, or
 protect against tampering before the checkpoint was recorded.
+
+
+On an existing dedicated database, rerun `PaperRuntime.initialize()` in a
+maintenance window to apply idempotent indexes without changing session data:
+
+```sh
+python -c 'import os; from apps.agents.runtime import PaperRuntime; PaperRuntime(os.environ["QBT_AGENTS_DSN"]).initialize()'
+```
+
+Staging startup already applies the schema. Without the new cancellation
+index, the status result is unchanged but the journal query may cost more.
+For checkpoint verification, use the exact sequence returned when recording
+the digest, not a nearby number or an event sequence from another session.
