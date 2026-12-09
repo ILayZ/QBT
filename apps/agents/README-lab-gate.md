@@ -91,6 +91,36 @@ plans. It cannot change a verdict or qualify a policy for promotion. A
 calibrated statistical gate would need separate preregistration of its
 hypotheses, data requirements and multiplicity policy.
 
-Without the new flag, output remains schema v2. Both v1 and v2 still verify
-under their original rules, and v3 replays with the seed stored in the
-artifact. A seed in the artifact is not evidence of prior preregistration.
+For a gate spec v1, omitting the flag writes a schema v2 artifact; using
+it writes a schema v3 artifact. Artifact schemas v1 and v2 verify under
+their original rules. A schema v3 artifact replays with its saved seed. A seed in the artifact is not evidence of prior preregistration.
+
+## Optional preregistered sensitivity guard (spec v2, artifact v4)
+
+For a stricter **screen for human review**, take the full spec above, set its
+top-level `"version"` to `2`, and add this top-level field:
+
+```json
+"evidence": {"seed": 42, "min_holdouts": 2, "min_total_holdout_bars": 128}
+```
+
+Freeze these settings with the windows and thresholds before seeing results.
+Every holdout must also contain at least 64 bars. For example, two 64-bar
+holdouts meet the example's coverage if the ordinary `min_bars` permits them.
+The gap ranges are not counted. Run and verify as above, without
+`--bootstrap-seed`: v2 pins the seed in the plan itself. Forward capture
+registration also accepts this gate template and includes it in the plan hash
+and exported shadow spec.
+
+Each holdout's point estimates and the lower ends of its paired resampling
+ranges must pass **the same** frozen criterion: either both return advantages
+clear the minimum, or both drawdown reductions clear their minimum and both
+return advantages stay within the permitted shortfall. If a point-estimate
+pass lacks usable sensitivity ranges, the verdict is rejected. An applicant
+with an identical realized path to DCA still cannot pass.
+
+This is a robustness rule over descriptive resamples, **not** a confidence
+test, a multiple-comparison correction, or evidence of live performance.
+There is no automatic promotion. An unmodified v1 spec keeps its existing
+default v2 output and optional report-only v3 behavior. Existing artifacts v1,
+v2 and v3 still verify under their original rules.
