@@ -81,6 +81,75 @@ fn signed_zero_matches_legacy_fixture_hashes() -> Result<()> {
 }
 
 #[test]
+fn parquet_output_preserves_bar_hashes_or_rejects_precision_loss() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("qbt-precision-{}-{nonce}", std::process::id()));
+    // Exclusive creation keeps the fixture isolated from leftovers of earlier runs.
+    std::fs::create_dir(&dir)?;
+    // Armed only after this run created the directory, so it never deletes a
+    // directory it does not own, and it also cleans up when an assertion panics.
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    (|| {
+        let header = "timestamp,open,high,low,close,volume\n";
+        let aligned = dir.join("aligned.csv");
+        std::fs::write(
+            &aligned,
+            format!(
+                "{header}2020-01-01T00:00:00Z,10,11,9,10,1\n2020-01-01T01:00:00.250Z,10,11,9,10,1\n"
+            ),
+        )?;
+        let fractional = dir.join("fractional.csv");
+        std::fs::write(
+            &fractional,
+            format!(
+                "{header}2020-01-01T00:00:00Z,10,11,9,10,1\n2020-01-01T01:00:00.000000500Z,10,11,9,10,1\n"
+            ),
+        )?;
+        for input in [
+            aligned.clone(),
+            repo().join("apps/cli/tests/fixtures/legacy-polars.parquet"),
+        ] {
+            let series = PriceSeries::from_path_unvalidated(&input, "BTC".into())?;
+            let output = dir.join("aligned.parquet");
+            series.to_parquet(&output)?;
+            let loaded = PriceSeries::from_path_unvalidated(&output, "BTC".into())?;
+            assert_eq!(
+                manifest::bars_hash(&loaded),
+                manifest::bars_hash(&series),
+                "{}",
+                input.display()
+            );
+            std::fs::remove_file(output)?;
+        }
+
+        let series = PriceSeries::from_path_unvalidated(&fractional, "BTC".into())?;
+        let source = std::fs::read(&fractional)?;
+        let output = dir.join("fractional.parquet");
+        let error = series.to_parquet(&output).unwrap_err().to_string();
+        ensure!(
+            error.contains("2020-01-01T01:00:00.000000500Z")
+                && error.contains("whole milliseconds")
+                && error.contains("was not created or modified"),
+            "unexpected error: {error}"
+        );
+        ensure!(!output.exists(), "rejected output was created");
+        assert_eq!(std::fs::read(&fractional)?, source);
+        Ok(())
+    })()
+}
+
+/// Removes a test-owned temporary directory when dropped, including during a panic.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
 #[ignore = "requires QBT_LEGACY_BIN pointing to a pre-migration QBT CLI"]
 fn legacy_cli_reads_arrow_output() -> Result<()> {
     let old = std::env::var_os("QBT_LEGACY_BIN").expect("set QBT_LEGACY_BIN");
