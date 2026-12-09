@@ -2,15 +2,16 @@
 
 import json
 import unittest
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from threading import BoundedSemaphore, Event
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from apps.agents.alpaca import AlpacaMarketData, AlpacaPaper, _transport
-from apps.agents.venue_contract import OrderIntent, VenueRejected, VenueUnavailable
+from apps.agents.venue_contract import OrderIntent, VenueRejected, VenueSubmissionExpired, VenueUnavailable
 
 D = Decimal
 NOW = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
@@ -140,6 +141,61 @@ class AlpacaPaperTests(unittest.TestCase):
                           "time_in_force": "day", "client_order_id": "paper-1"})
         self.assertFalse(self.remote.responses)
 
+    def test_deadline_crossed_in_each_preflight_blocks_post(self):
+        preflights = [("/v2/account", ACCOUNT), ("/v2/assets/AAPL", EQUITY), ("/v2/clock", MARKET),
+                      ("/v2/positions/AAPL", {"symbol": "AAPL", "side": "long", "qty": "2", "qty_available": "2"})]
+        for elapsed_path, _ in preflights:
+            with self.subTest(path=elapsed_path):
+                self.assert_preflight_expiry(preflights, elapsed_path)
+
+    def assert_preflight_expiry(self, preflights, elapsed_path):
+        now = NOW
+        remote = Fake(*((200, body) for _, body in preflights))
+
+        def transport(method, url, headers, body):
+            nonlocal now
+            result = remote(method, url, headers, body)
+            if urlsplit(url).path == elapsed_path:
+                now += timedelta(seconds=2)
+            return result
+
+        venue = AlpacaPaper("paper-key", "paper-secret", transport=transport, now=lambda: now)
+        order = replace(self.intent(side="sell"), submission_deadline=NOW + timedelta(seconds=1))
+        with self.assertRaises(VenueSubmissionExpired):
+            venue.submit(order)
+        self.assertEqual([(c[0], urlsplit(c[1]).path) for c in remote.calls],
+                         [("GET", path) for path, _ in preflights])
+
+    def test_default_transport_rechecks_after_request_setup(self):
+        now = NOW
+        remote = Fake((200, ACCOUNT), (200, EQUITY), (200, MARKET))
+        setup_count = 0
+
+        def build_opener(*_handlers):
+            nonlocal setup_count, now
+            setup_count += 1
+            if setup_count == 4:
+                # The adapter's caller-thread check already passed, but the
+                # network worker has not called opener.open yet.
+                now += timedelta(seconds=2)
+
+            def open_request(request, *, timeout):
+                status, content = remote(request.get_method(), request.full_url, {}, request.data)
+                response = MagicMock()
+                response.status = status
+                response.read.return_value = content
+                response.__enter__.return_value = response
+                return response
+
+            return Mock(open=open_request)
+
+        client = AlpacaPaper("paper-key", "paper-secret", now=lambda: now)
+        with patch("apps.agents.alpaca.build_opener", build_opener):
+            with self.assertRaises(VenueSubmissionExpired):
+                client.submit(replace(self.intent(), submission_deadline=NOW + timedelta(seconds=1)))
+        self.assertEqual(setup_count, 4)
+        self.assertEqual([x[0] for x in remote.calls], ["GET", "GET", "GET"])
+
     def test_closed_market_blocked_account_and_sell_without_position_do_not_submit(self):
         cases = [
             ([(200, {**ACCOUNT, "trading_blocked": True})], self.intent()),
@@ -198,7 +254,8 @@ class AlpacaPaperTests(unittest.TestCase):
 
     def test_ambiguous_post_is_not_retried_and_never_echoes_credentials(self):
         for failure in [(422, {"message": "paper-secret duplicate"}), (302, {}), (200, TimeoutError("paper-secret")),
-                        (201, raw_order(limit_price="115")), (201, b"not-json")]:
+                        (201, raw_order(limit_price="115")), (201, b"not-json"),
+                        (200, VenueSubmissionExpired("not proof after transport invocation"))]:
             with self.subTest(failure=failure):
                 client = self.make((200, ACCOUNT), (200, EQUITY), (200, MARKET), failure)
                 with self.assertRaises(VenueUnavailable) as caught:

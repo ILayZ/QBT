@@ -39,8 +39,8 @@ class FakeRuntime:
     def record_decision(self, lease, obs, intent, state, reason):
         self.decisions[obs.id] = (state, reason, intent)
 
-    def queue(self, lease, obs, side, qty, price, intent):
-        self.pending = OrderIntent("fixture", self.snapshot["config"]["symbol"], side, qty, price)
+    def queue(self, lease, obs, side, qty, price, intent, *, quote_deadline):
+        self.pending = OrderIntent("fixture", self.snapshot["config"]["symbol"], side, qty, price, quote_deadline)
         self.decisions[obs.id] = ("queued", "approved", intent)
         return self.pending.client_order_id
 
@@ -78,7 +78,9 @@ class CycleTests(TestCase):
     def test_paper_allocation_and_idempotence(self):
         p = Policy({"action": "target_weight", "weight": "0.4"})
         self.assertEqual(self.run_with(p).state, "queued")
-        self.assertEqual(self.runtime.sent, [OrderIntent("fixture", "BTC/USD", "buy", D(4), D(100))])
+        expected_quote_deadline = self.market.quote_time + timedelta(seconds=self.limits.quote_age_seconds)
+        self.assertEqual(self.runtime.sent, [OrderIntent("fixture", "BTC/USD", "buy", D(4), D(100),
+                                                         expected_quote_deadline)])
         self.assertEqual(self.run_with(p).reason, "already_decided")
         self.assertEqual(p.calls, 1)
 

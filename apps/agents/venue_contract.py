@@ -1,6 +1,7 @@
 """Small, paper-only protocol shared by the runtime and venue adapters."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
@@ -20,6 +21,10 @@ class VenueRejected(VenueError):
     """The venue confirmed that it rejected this operation."""
 
 
+class VenueSubmissionExpired(VenueError):
+    """The trusted adapter blocked an expired order before initiating its POST."""
+
+
 @dataclass(frozen=True)
 class OrderIntent:
     """A limit order already approved by deterministic runtime policy."""
@@ -29,6 +34,7 @@ class OrderIntent:
     side: OrderSide
     quantity: Decimal
     limit_price: Decimal
+    submission_deadline: datetime | None = None
 
 
 @dataclass(frozen=True)

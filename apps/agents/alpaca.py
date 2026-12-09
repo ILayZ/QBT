@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .venue_contract import OrderIntent, VenueOrder, VenueRejected, VenueUnavailable
+from .venue_contract import OrderIntent, VenueOrder, VenueRejected, VenueSubmissionExpired, VenueUnavailable
 
 _PAPER = "https://paper-api.alpaca.markets"
 _DATA = "https://data.alpaca.markets"
@@ -62,16 +62,22 @@ def _safe_transport_error(error: Exception) -> _TransportFailure:
 
 
 def _transport(method: str, url: str, headers: Mapping[str, str],
-               body: bytes | None) -> tuple[int, bytes]:
+               body: bytes | None, *, before_send: Callable[[], None] | None = None) -> tuple[int, bytes]:
     """Bound caller wait across DNS, TLS and reads, with no overlapping retries."""
     if not _IN_FLIGHT.acquire(blocking=False):
         raise _TransportFailure("Previous Alpaca request has not finished")
-    result: Queue[tuple[int, bytes] | _TransportFailure] = Queue(maxsize=1)
+    result: Queue[tuple[int, bytes] | _TransportFailure | VenueSubmissionExpired] = Queue(maxsize=1)
 
     def exchange():
-        value: tuple[int, bytes] | _TransportFailure = _TransportFailure("Alpaca transport failed unexpectedly")
+        value: tuple[int, bytes] | _TransportFailure | VenueSubmissionExpired
+        value = _TransportFailure("Alpaca transport failed unexpectedly")
         try:
-            value = _socket_transport(method, url, headers, body)
+            if before_send is None:
+                value = _socket_transport(method, url, headers, body)
+            else:
+                value = _socket_transport(method, url, headers, body, before_send=before_send)
+        except VenueSubmissionExpired:
+            value = VenueSubmissionExpired("Paper order expired before Alpaca POST")
         except _TransportFailure as error:
             # Drop the worker traceback and any captured vendor exception chain.
             value = _TransportFailure(str(error))
@@ -92,16 +98,18 @@ def _transport(method: str, url: str, headers: Mapping[str, str],
         value = result.get(timeout=_TIMEOUT)
     except Empty:
         raise _TransportFailure("Alpaca request exceeded its deadline") from None
-    if isinstance(value, _TransportFailure):
+    if isinstance(value, (_TransportFailure, VenueSubmissionExpired)):
         raise value from None
     return value
 
 
 def _socket_transport(method: str, url: str, headers: Mapping[str, str],
-                      body: bytes | None) -> tuple[int, bytes]:
+                      body: bytes | None, *, before_send: Callable[[], None] | None = None) -> tuple[int, bytes]:
     """Use TLS verification and never honor environmental proxies or redirects."""
     req = Request(url, data=body, headers=dict(headers), method=method)
     opener = build_opener(ProxyHandler({}), _NoRedirect())
+    if before_send is not None:
+        before_send()
     try:
         try:
             response = opener.open(req, timeout=_TIMEOUT)
@@ -114,7 +122,8 @@ def _socket_transport(method: str, url: str, headers: Mapping[str, str],
             if len(data) > _MAX_RESPONSE:
                 raise _TransportFailure("Alpaca response exceeds size limit")
             return response.status, data
-    except (URLError, OSError, HTTPException, ValueError) as error:
+    except (URLError, OSError, HTTPException, ValueError, VenueSubmissionExpired) as error:
+        # A transport/open error cannot retrospectively prove a POST was unsent.
         raise _safe_transport_error(error) from None
 
 
@@ -131,7 +140,8 @@ def _bad_constant(value):
     raise ValueError("nonfinite JSON constant")
 
 
-def _request(transport, origin, credentials, method, path, *, query=None, data=None, allowed=(200,)):
+def _request(transport, origin, credentials, method, path, *, query=None, data=None, allowed=(200,),
+             before_send: Callable[[], None] | None = None):
     # Origin and path roots are constants; all variable path segments are validated
     # and escaped by their caller.
     url = origin + path + ("?" + urlencode(query) if query else "")
@@ -141,8 +151,18 @@ def _request(transport, origin, credentials, method, path, *, query=None, data=N
     body = None if data is None else json.dumps(data, separators=(",", ":")).encode("utf-8")
     if body is not None:
         headers["Content-Type"] = "application/json"
+    # The default transport rechecks inside its worker immediately before opening
+    # the request. An injected transport is checked before invoking it at all.
+    if before_send is not None:
+        before_send()
     try:
-        status, content = transport(method, url, headers, body)
+        if before_send is not None and transport is _transport:
+            status, content = _transport(method, url, headers, body, before_send=before_send)
+        else:
+            try:
+                status, content = transport(method, url, headers, body)
+            except VenueSubmissionExpired:
+                raise _TransportFailure("Alpaca custom transport returned no confirmed response") from None
     except _TransportFailure:
         raise
     except VenueUnavailable:
@@ -370,7 +390,13 @@ class AlpacaPaper:
         payload = {"symbol": order.symbol, "side": order.side, "type": "limit",
                    "qty": format(order.quantity, "f"), "limit_price": format(order.limit_price, "f"),
                    "time_in_force": rules.time_in_force, "client_order_id": order.client_order_id}
-        raw = self._api("POST", "/v2/orders", data=payload, allowed=(200, 201))
+
+        def check_submission_deadline():
+            if _utc(self._now()) > _utc(order.submission_deadline):
+                raise VenueSubmissionExpired("Paper order expired before Alpaca POST")
+
+        before_send = check_submission_deadline if order.submission_deadline is not None else None
+        raw = self._api("POST", "/v2/orders", data=payload, allowed=(200, 201), before_send=before_send)
         return _parse_order(raw, order.client_order_id, order.symbol, order)
 
     def lookup(self, client_order_id: str, symbol: str) -> VenueOrder | None:
