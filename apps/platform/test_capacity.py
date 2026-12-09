@@ -1,6 +1,7 @@
 """Private execution-capacity signal and the synthetic run marker."""
 
 import hashlib
+import secrets
 from uuid import uuid4
 
 import psycopg
@@ -78,6 +79,7 @@ def test_workers_and_queue(monkeypatch):
         initialize()
         seed_dataset()
         register_worker(api.BUILD, 5)
+        register_worker(api.BUILD, 89)
         register_worker(api.BUILD, 400)
         register_worker("other-build", 1)
         enqueue(api.BUILD, "queued", 120)
@@ -85,12 +87,42 @@ def test_workers_and_queue(monkeypatch):
         enqueue(api.BUILD, "running", 60)
         with capacity_client(monkeypatch) as http:
             body = http.get("/capacity").json()
+            # The 400-second-old heartbeat is past the 3 x 30s live grace: dead
+            # workers do not count, and the oldest age is over live workers only.
             assert body["workers"]["compatible"] == 2
             assert_age(body["workers"]["newest_seen_seconds"], 5)
-            assert_age(body["workers"]["oldest_seen_seconds"], 400)
+            assert_age(body["workers"]["oldest_seen_seconds"], 89)
             assert body["queue"]["queued"] == 2
             assert body["queue"]["running"] == 1
             assert_age(body["queue"]["oldest_queued_seconds"], 120)
+
+
+def _create_account(owner=False):
+    account_id = uuid4()
+    token = secrets.token_urlsafe(32)
+    assert len(token) == 43
+    digest = hashlib.sha256(token.encode("ascii")).digest()
+    with connect() as db:
+        db.execute("INSERT INTO qbt_accounts (id, token_digest) VALUES (%s, %s)",
+                   (account_id, digest))
+        if owner:
+            db.execute("UPDATE qbt_projects SET owner_id = %s WHERE id = %s",
+                       (account_id, LOCAL_PROJECT_ID))
+    return account_id, token
+
+
+def test_capacity_requires_local_owner_in_shared_mode(monkeypatch):
+    monkeypatch.setenv("QBT_SHARED_ACCESS", "1")
+    with scratch_database():
+        initialize()
+        owner_id, token = _create_account(owner=True)
+        other_id, other_token = _create_account()
+        with capacity_client(monkeypatch) as http:
+            assert http.get("/capacity").status_code == 401
+            assert http.get("/capacity", auth=(str(other_id), other_token)).status_code == 403
+            response = http.get("/capacity", auth=(str(owner_id), token))
+            assert response.status_code == 200
+            assert response.json()["workers"]["compatible"] == 0
 
 
 def test_synthetic_completion_ignores_other_runs(monkeypatch):
