@@ -187,8 +187,7 @@ impl PortfolioArgs {
             .legs
             .iter()
             .zip(spec.legs.iter().map(|leg| leg.strategy.name()));
-        ReportData::portfolio(&result.result, legs, quote_currency)?
-            .write_html(&report_output.file)?;
+        ReportData::portfolio(&result, legs, quote_currency)?.write_html(&report_output.file)?;
         if let Some(output) = &manifest_output {
             match manifest {
                 Some(manifest) => manifest.save(&output.file)?,
