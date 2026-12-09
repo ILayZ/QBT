@@ -46,7 +46,8 @@ def enqueue(build, state="queued", age_seconds=0, origin_kind=None, finished_age
             INSERT INTO qbt_runs (id, project_id, dataset, build, options, created_at, state,
                                   origin_kind, finished_at)
             VALUES (%s, %s, %s, %s, %s, clock_timestamp() - %s * interval '1 second', %s, %s,
-                    CASE WHEN %s IS NOT NULL THEN clock_timestamp() - %s * interval '1 second' END)
+                    CASE WHEN %s::double precision IS NOT NULL
+                        THEN clock_timestamp() - %s::double precision * interval '1 second' END)
         """, (run_id, LOCAL_PROJECT_ID, DATASET, build, Jsonb({}), age_seconds, state, origin_kind,
               finished_age_seconds, finished_age_seconds))
     return run_id
@@ -74,6 +75,7 @@ def test_empty_capacity(monkeypatch):
 
 def test_workers_and_queue(monkeypatch):
     with scratch_database():
+        initialize()
         seed_dataset()
         register_worker(api.BUILD, 5)
         register_worker(api.BUILD, 400)
@@ -93,6 +95,7 @@ def test_workers_and_queue(monkeypatch):
 
 def test_synthetic_completion_ignores_other_runs(monkeypatch):
     with scratch_database():
+        initialize()
         seed_dataset()
         enqueue(api.BUILD, "succeeded", 120, origin_kind="synthetic", finished_age_seconds=90)
         enqueue(api.BUILD, "succeeded", 30, origin_kind=None, finished_age_seconds=10)
@@ -105,6 +108,7 @@ def test_synthetic_completion_ignores_other_runs(monkeypatch):
 def test_submit_synthetic_run(monkeypatch):
     monkeypatch.setattr(api, "freeze_run", lambda dataset, options: Jsonb({"version": 1}))
     with scratch_database():
+        initialize()
         seed_dataset()
         with capacity_client(monkeypatch) as http:
             response = http.post("/v1/runs", json={"dataset": DATASET, "synthetic": True},
@@ -120,6 +124,7 @@ def test_submit_synthetic_run(monkeypatch):
 
 def test_synthetic_copy_rejected(monkeypatch):
     with scratch_database():
+        initialize()
         seed_dataset()
         with capacity_client(monkeypatch) as http:
             response = http.post("/v1/runs",
@@ -133,6 +138,7 @@ def test_idempotency_key_distinguishes_synthetic(monkeypatch):
     monkeypatch.setattr(api, "freeze_run", lambda dataset, options: Jsonb({"version": 1}))
     key = uuid4().hex
     with scratch_database():
+        initialize()
         seed_dataset()
         with capacity_client(monkeypatch) as http:
             headers = {"X-QBT-Request": "1", "Idempotency-Key": key}
