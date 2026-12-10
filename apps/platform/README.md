@@ -145,18 +145,104 @@ Shared mode uses HTTP Basic authentication with an account UUID as the username 
 
 Invalid or missing shared credentials return 401. An omitted, malformed or duplicate project selector returns 422 on project-scoped routes. A known foreign resource ID or history cursor returns the same 404 as an unknown one. An owner can grant project membership to an existing account. Revocation applies to subsequent requests. Each project has one owner, whose access stays in place. The database verifies that every run references a dataset in its own project.
 
-To enable sharing, follow the upgrade and backup procedure below, and keep the old backup and application image until the upgraded installation passes the checks. Stop the API and worker before provisioning the Local owner. Build the new image and start only PostgreSQL if needed.
+### Provision database roles for shared Compose
 
-```bash
-docker compose up -d --wait postgres
-docker compose build api
-docker compose run --rm --no-deps api python apps/platform/manage_projects.py create-account
-docker compose run --rm --no-deps api python apps/platform/manage_projects.py bootstrap-owner "$OWNER_ACCOUNT_ID"
-docker compose run --rm --no-deps api python apps/platform/manage_projects.py create-project "Research" "$OWNER_ACCOUNT_ID"
-QBT_SHARED_ACCESS=1 docker compose up --wait
-```
+The local quickstart remains unchanged. Shared Compose uses four PostgreSQL
+logins: `qbt_migrator` owns the QBT tables and runs schema upgrades when invoked;
+`qbt_api` and `qbt_worker` get separate runtime grants; `qbt_maintenance` runs
+account, retention, object and data-import commands. Neither application role
+can create tables, change the schema, edit the migration ledger or assume the
+migrator role. The API can read account token digests and manage memberships;
+the worker cannot read account credentials. These are service roles, not
+database-level tenant isolation: the API still enforces project access.
 
-`create-account` prints an `account_id` and token once. Use the returned ID for `OWNER_ACCOUNT_ID`, and deliver each account's token privately. The database stores token digests. Use `rotate-token ACCOUNT_ID` to issue replacement credentials and invalidate the previous token. Set `QBT_SHARED_ACCESS=1` persistently in your deployment environment. Shared startup requires the Local owner. After bootstrap, startup requires shared mode, so losing the setting cannot expose Local project history. Keep the API bound to loopback and terminate HTTPS on a reverse proxy before accepting remote connections. Preserve the `Authorization` header and project query parameter, and use the same origin for the workspace and API.
+1. For existing data, [drain and back up](#upgrade) first. Rehearse on an
+   isolated restore with its own PostgreSQL instance; scope this procedure to a
+   dedicated platform database and instance. It creates cluster-wide role names
+   once, revokes default public database privileges, and transfers ownership of
+   existing QBT tables without moving rows or object references. It intentionally
+   fails if any role already exists. The SQL rolls back on failure, including
+   role creation. If provisioning succeeded but password setup was interrupted,
+   resume password setup without rerunning the SQL. Do not drop existing roles
+   to force provisioning. Do not apply it to a shared PostgreSQL cluster or to
+   the separate paper-agent database.
+2. With the API and worker stopped, build the image, start PostgreSQL and
+   provision roles through the PostgreSQL admin. For the default Compose names:
+
+   ```bash
+   docker compose up -d --wait postgres
+   docker compose build api
+   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U qbt -d qbt \
+     < apps/platform/provision_shared_roles.sql
+   docker compose exec postgres psql -X -U qbt -d qbt
+   ```
+
+   In the interactive psql session, run `\password qbt_migrator`,
+   `\password qbt_api`, `\password qbt_worker`, and `\password qbt_maintenance`
+   with different generated passwords, then `\q`. Do not use PostgreSQL host
+   authentication `trust` for the deployment. Keep the bootstrap administrator
+   and migrator credentials out of all long-running application containers.
+3. Set `DATABASE_URL` in the operator shell from a private secret source to a
+   `qbt_migrator` DSN (e.g. `postgresql://qbt_migrator:<encoded-password>@postgres/qbt`
+   inside this Compose network). Apply migrations and exact role grants once,
+   then unset the variable. Upgrades replace the three runtime/maintenance
+   roles' direct table and column grants on managed QBT tables in the same
+   transaction as schema migration. Do not edit those grants or grant onward
+   access via a service role; the migrator does not change unrelated tables or
+   role memberships:
+
+   ```bash
+   docker compose run --rm --no-deps -e DATABASE_URL api python apps/platform/migrate_shared_db.py
+   unset DATABASE_URL
+   ```
+
+4. For a database without a Local owner, set `DATABASE_URL` to the
+   `qbt_maintenance` DSN and use the one-off operator commands below.
+   `create-account` prints an account ID and token once; deliver it privately.
+   Reuse existing accounts and ownership for a database already in shared mode.
+
+   ```bash
+   docker compose run --rm --no-deps -e DATABASE_URL -e QBT_DB_SCHEMA_MODE=verify api \
+     python apps/platform/manage_projects.py create-account
+   docker compose run --rm --no-deps -e DATABASE_URL -e QBT_DB_SCHEMA_MODE=verify api \
+     python apps/platform/manage_projects.py bootstrap-owner "$OWNER_ACCOUNT_ID"
+   unset DATABASE_URL
+   ```
+
+   Use the same one-off role and schema setting for `rotate-token`,
+   `create-project`, retention, object maintenance, and operator imports.
+   When an operator command needs object storage, pass the trusted bucket
+   settings and the operator's bucket credentials as well.
+5. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
+   to the corresponding role DSNs and use this invocation on every shared start
+   (do not fall back to base Compose). Never commit the secrets or share the
+   output of `docker compose config` with resolved credentials.
+
+   ```bash
+   docker compose -f compose.yaml -f compose.shared.yaml up --wait
+   ```
+
+   API and worker start in schema-verification mode: they fail rather than
+   applying migrations, accepting a newer schema, or accepting the wrong role.
+   An external orchestrator can configure the same settings on each service
+   (`QBT_DB_SCHEMA_MODE=verify` and the separate `DATABASE_URL` values;
+   also `QBT_SHARED_ACCESS=1` on API). The Local owner is still required; an
+   existing owner also prevents accidental local-mode startup. Keep the API
+   bound to loopback and terminate HTTPS at the reverse proxy. Preserve the
+   `Authorization` header and project query parameter; use the same origin
+   for the workspace and API.
+
+Use the provision script only once per dedicated instance. To restore an
+archive with `--no-owner --no-privileges` on a fresh instance, restore and
+provision in this order: restore using the administrator, provision roles
+against the **restored** database, set new role credentials, then run that
+image's migrator to reapply runtime grants. Keep the paired bucket restore
+procedure when using object storage. Do not grant bootstrap credentials to
+services as a rollback. If the schema is unchanged, roll back to the last
+tested least-privilege image/configuration; otherwise stop writes, restore
+the pre-upgrade paired snapshot into an isolated instance, and verify that
+version before switching traffic. Restoring a pre-upgrade snapshot does not
+preserve writes after that backup.
 
 Use the project's owner credentials to manage membership. Curl prompts for the token when only the account UUID is passed to `--user`.
 
@@ -169,11 +255,11 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
   "$base/v1/project/members/$MEMBER_ACCOUNT_ID?project=$PROJECT_ID"
 ```
 
-`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. For rollback before shared writes, restore the pre-upgrade backup into a fresh database and start the previous image against it, following the restore procedure below.
+`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. The role lifecycle test is `apps/platform/test_shared_roles.py` and requires an administrator on a disposable PostgreSQL instance.
 
 ## Import Binance spot candles
 
-Operators can import hourly Binance spot candles into an existing project. Run the command with the platform Python dependencies, `DATABASE_URL`, and `QBT_BINARY` set as for the API. `QBT_BINARY` defaults to `target/release/qbt`. Use the deployment's shared access, quota, and object storage settings. The command needs HTTPS access to `api.binance.com`.
+Operators can import hourly Binance spot candles into an existing project. Run the command with the platform Python dependencies, `DATABASE_URL`, and `QBT_BINARY` set as for the API. `QBT_BINARY` defaults to `target/release/qbt`. Use the deployment's shared access, quota, and object storage settings. In shared mode use the one-off maintenance DSN and schema setting rather than an application role. The command needs HTTPS access to `api.binance.com`.
 
 ```bash
 python apps/platform/manage_market_data.py import \
@@ -197,7 +283,7 @@ A dataset key includes the project UUID and dataset SHA-256. Artifact keys inclu
 
 The workspace and ordinary artifact URLs continue to download through the API. For an object-backed artifact, append `link=true` to its download URL to receive JSON with `url` and `expires_in`. In shared mode, keep the `project` selector and authenticate as usual. The API checks membership and the run's project before signing. The link is a bearer URL for one object and lasts up to 60 seconds. The client must be able to reach the configured object endpoint for a direct download. A completed historical run can still serve bytes from PostgreSQL until its artifacts are migrated.
 
-Existing rows stay readable after enabling the bucket. Run the migration in batches, using the same bucket and database configuration as the app. Each row switches to its object reference and drops its PostgreSQL copy in one transaction after readback verification. If the command stops, run it again to continue with the remaining rows. A run with zero migrated rows completes a pass over the eligible history.
+Existing rows stay readable after enabling the bucket. Run the migration in batches, using the same bucket configuration as the app. The examples below use local Compose. In shared mode run these commands as one-off maintenance jobs with the `qbt_maintenance` DSN and `QBT_DB_SCHEMA_MODE=verify`, not inside the API or worker service. Each row switches to its object reference and drops its PostgreSQL copy in one transaction after readback verification. If the command stops, run it again to continue with the remaining rows. A run with zero migrated rows completes a pass over the eligible history.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_objects.py migrate --limit 100
@@ -213,7 +299,7 @@ Pair PostgreSQL backups with bucket backups or retained object versions. Retain 
 
 ## Retention
 
-Back up the database before deleting run history: retention is permanent. Use `manage_retention.py` to preview or delete finished runs older than the selected number of days, optionally scoped to a project. After deletion, run `manage_objects.py collect` to remove unreferenced bucket objects. Scheduling with cron or systemd is up to the operator.
+Back up the database before deleting run history: retention is permanent. The examples below are local-only. In shared mode use the same one-off maintenance role and schema setting as for object maintenance. Use `manage_retention.py` to preview or delete finished runs older than the selected number of days, optionally scoped to a project. After deletion, run `manage_objects.py collect` to remove unreferenced bucket objects. Scheduling with cron or systemd is up to the operator.
 
 ```bash
 docker compose exec -T worker python apps/platform/manage_retention.py --older-than-days 90 --dry-run
@@ -262,7 +348,7 @@ docker compose exec -T postgres psql -U qbt -d qbt \
   -c "SELECT state, count(*) FROM qbt_runs WHERE state IN ('queued', 'running') GROUP BY state;"
 ```
 
-Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. On startup, both services apply the numbered schema migrations in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore.
+Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. In local mode, both services apply the numbered schema migrations on startup in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore. In shared Compose, run the matching new image’s one-off `migrate_shared_db.py` against the backup rehearsal, then against the stopped deployment, before starting the new API and worker. Do not rerun role provisioning on an in-place upgrade.
 
 For shared service, follow the [recovery rehearsal and digest rollback runbook](../../docs/shared-recovery.md).
 

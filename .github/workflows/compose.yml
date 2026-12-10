@@ -67,11 +67,11 @@ jobs:
 
       - name: Set up Docker Buildx
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build Compose API image
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6.10.0
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
           source: .
           files: compose.yaml
@@ -93,7 +93,7 @@ jobs:
 
       - name: Set up Python for the paired restore test
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           cache: pip

@@ -75,7 +75,7 @@ def offline_api(monkeypatch):
 
     # Exercise HTTP and lifespan state without initializing the real PostgreSQL pool.
     monkeypatch.setattr(api, "database_pool", lambda **_kwargs: nullcontext())
-    monkeypatch.setattr(api, "initialize", lambda: None)
+    monkeypatch.setattr(api, "initialize_runtime", lambda _role: None)
     monkeypatch.setattr(api, "access_mode", lambda: False)
     return api
 

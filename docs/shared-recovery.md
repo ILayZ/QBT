@@ -45,7 +45,10 @@ python apps/platform/check_paired_restore.py --evidence /path/to/new/recovery-ev
 ```
 
 The existing Compose CI paired-restore invocation runs the same checks without
-writing the optional report. The output contains workload bytes/counts, CLI and
+writing the optional report. A passing report is written only after disposable
+resource cleanup succeeds. Cleanup errors identify the generated resource and
+fail the rehearsal without replacing an earlier check failure. The output
+contains workload bytes/counts, CLI and
 dataset hashes, dump/restore/object-copy timings, and actual API canaries:
 
 - One dataset with two completed runs and five plus three downloadable

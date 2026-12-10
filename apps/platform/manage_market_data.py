@@ -22,7 +22,7 @@ from shared import (
     MAX_DATASET_BYTES,
     access_mode,
     connect,
-    initialize,
+    initialize_runtime,
     project_quotas,
 )
 
@@ -57,7 +57,7 @@ def import_snapshot(args, *, now_ms=None):
     end_ms = (args.end - EPOCH) // MILLISECOND
     validate_time_range(start_ms, end_ms, now_ms=now_ms)
 
-    initialize()
+    initialize_runtime("qbt_maintenance")
     with connect() as db:
         if db.execute("SELECT 1 FROM qbt_projects WHERE id = %s", (args.project,)).fetchone() is None:
             raise ImportFailed("Unknown project")

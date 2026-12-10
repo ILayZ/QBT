@@ -70,3 +70,52 @@ def test_paired_restore_rejects_nonloopback_libpq_hostaddr_before_starting(tmp_p
         restore.Fixture(
             tmp_path, "host=localhost hostaddr=192.0.2.1 user=fixture", "http://127.0.0.1:19003",
         )
+
+
+@pytest.mark.parametrize("rehearsal_fails", [False, True])
+def test_cleanup_failure_is_reported_without_clean_success_or_overwriting_cause(
+    monkeypatch, tmp_path, capsys, rehearsal_fails,
+):
+    destination = tmp_path / "evidence.json"
+    old_error = ValueError("original rehearsal error")
+    fixture = SimpleNamespace(
+        sql=Mock(), client=Mock(), logs=[],
+        verify=Mock(return_value={}, side_effect=old_error if rehearsal_fails else None),
+        clean_bucket=Mock(side_effect=[RuntimeError("backend connection details"), None, None]),
+    )
+    monkeypatch.setenv("QBT_TEST_RESTORE_ADMIN_DSN", "unused")
+    monkeypatch.setenv("QBT_TEST_RESTORE_S3_ENDPOINT", "unused")
+    monkeypatch.setattr(restore, "Fixture", lambda *_args: fixture)
+
+    with pytest.raises(ValueError if rehearsal_fails else RuntimeError) as failure:
+        restore.main(["--evidence", str(destination)])
+    assert not destination.exists()
+    output = capsys.readouterr()
+    assert "checks passed" not in output.out
+    assert "bucket qbt-restore-empty-" in output.err
+    assert "backend connection details" not in output.err
+    assert fixture.clean_bucket.call_count == 3
+    assert fixture.sql.call_count == 4  # Still attempts both database drops.
+    if rehearsal_fails:
+        assert failure.value is old_error
+        assert any("cleanup failed" in note for note in old_error.__notes__)
+
+
+def test_migration_probe_surfaces_failed_future_before_wait_timeout(monkeypatch):
+    holder = Mock()
+    migrator = Mock()
+    holder.__enter__ = Mock(return_value=holder)
+    holder.__exit__ = Mock(return_value=False)
+    migrator.__enter__ = Mock(return_value=migrator)
+    migrator.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(restore.psycopg, "connect", Mock(side_effect=[holder, migrator]))
+    error = RuntimeError("DDL rejected")
+    monkeypatch.setattr(restore, "apply_migrations", Mock(side_effect=error))
+    holder.execute.return_value.fetchone.return_value = (False,)
+    monkeypatch.setattr(restore, "make_conninfo", Mock(return_value="local fixture"))
+    fixture = SimpleNamespace(admin="local fixture")
+
+    with pytest.raises(RuntimeError) as failure:
+        restore.Fixture.migration_lock_probe(fixture, "restored")
+    assert failure.value is error
+    holder.rollback.assert_called_once()

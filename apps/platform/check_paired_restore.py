@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
@@ -222,19 +222,27 @@ class Fixture:
                 migrator.execute("SET LOCAL statement_timeout = '15s'")
                 apply_migrations(migrator)
                 migrator.commit()
+                return time.monotonic()
 
             start = time.monotonic()
             task = pool.submit(migrate)
-            try:
-                wait_for(lambda: holder.execute(
+
+            def lock_observed():
+                if task.done():
+                    task.result()  # Propagate the original migration error before polling times out.
+                    raise AssertionError("Migration completed without waiting for the fixture lock")
+                return holder.execute(
                     "SELECT %s = ANY(pg_blocking_pids(%s))",
                     (holder.info.backend_pid, migrator.info.backend_pid),
-                ).fetchone()[0], "injected migration lock wait")
+                ).fetchone()[0]
+
+            try:
+                wait_for(lock_observed, "injected migration lock wait")
             finally:
                 release = time.monotonic()
                 holder.rollback()
-            task.result()
-        return {"injected_wait_observed_s": release - start, "after_release_to_commit_s": time.monotonic() - release}
+            committed = task.result()
+        return {"injected_wait_observed_s": release - start, "after_release_to_commit_s": committed - release}
 
     def tenant_canary(self, base, run_id):
         # The second tenant can access its own project, not the restored run or artifact.
@@ -315,7 +323,6 @@ class Fixture:
             for run_id in hashes:
                 result = self.complete(base, run_id)
                 self.api(base, result["artifacts"]["summary.json"], status=503)
-        print(f"Paired restore verified {copied} S3 objects, 5+3 artifact hashes, signed downloads, and exact repeats.")
         return {
             "schema_version": 1,
             "scope": "disposable_loopback_fixture",
@@ -331,13 +338,32 @@ class Fixture:
     def clean_bucket(self, bucket):
         for page in self.client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
             if objects := [{"Key": obj["Key"]} for obj in page.get("Contents", [])]:
-                self.client.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+                result = self.client.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+                if result.get("Errors"):
+                    raise RuntimeError("Object store rejected part of the cleanup")
         self.client.delete_bucket(Bucket=bucket)
+
+
+def cleanup(fixture, buckets, databases):
+    failures = []
+
+    def remove(kind, resource, action, *args):
+        try:
+            action(*args)
+        except Exception as error:
+            # Backend exceptions can expose connection details. Report generated names only.
+            failures.append(f"{kind} {resource} ({type(error).__name__})")
+
+    for bucket in reversed(buckets):
+        remove("bucket", bucket, fixture.clean_bucket, bucket)
+    for db in reversed(databases):
+        remove("database", db, fixture.sql, "DROP DATABASE {} WITH (FORCE)", db)
+    return failures
 
 
 def main(argv=()):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence", type=Path, help="Write a new local JSON evidence file after all checks pass")
+    parser.add_argument("--evidence", type=Path, help="Write local JSON evidence after checks and cleanup pass")
     args = parser.parse_args(argv)
     admin = os.environ["QBT_TEST_RESTORE_ADMIN_DSN"]
     endpoint = os.environ["QBT_TEST_RESTORE_S3_ENDPOINT"]
@@ -355,10 +381,6 @@ def main(argv=()):
                 fixture.client.create_bucket(Bucket=bucket)
                 created_buckets.append(bucket)
             evidence = fixture.verify(*dbs, *buckets)
-            if args.evidence:
-                with args.evidence.open("x", encoding="utf-8") as file:
-                    json.dump(evidence, file, indent=2, sort_keys=True)
-                    file.write("\n")
         except Exception:
             for log in fixture.logs:
                 print(f"--- {log.name} ---", file=sys.stderr)
@@ -368,12 +390,21 @@ def main(argv=()):
                     print(f"Could not read log: {error.strerror}", file=sys.stderr)
             raise
         finally:
-            for bucket in reversed(created_buckets):
-                with suppress(Exception):
-                    fixture.clean_bucket(bucket)
-            for db in reversed(created_dbs):
-                with suppress(Exception):
-                    fixture.sql("DROP DATABASE {} WITH (FORCE)", db)
+            original = sys.exception()
+            failures = cleanup(fixture, created_buckets, created_dbs)
+            if failures:
+                message = "Disposable fixture cleanup failed: " + "; ".join(failures)
+                print(message, file=sys.stderr)
+                if original is None:
+                    raise RuntimeError(message)
+                original.add_note(message)
+
+    evidence["cleanup"] = {"status": "complete", "buckets": len(created_buckets), "databases": len(created_dbs)}
+    if args.evidence:
+        with args.evidence.open("x", encoding="utf-8") as file:
+            json.dump(evidence, file, indent=2, sort_keys=True)
+            file.write("\n")
+    print("Paired restore checks passed and disposable resources were removed.")
 
 
 if __name__ == "__main__":
