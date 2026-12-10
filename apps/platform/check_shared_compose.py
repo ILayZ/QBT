@@ -257,6 +257,7 @@ def main():
     assert missing.returncode != 0 and b"qbt_api connection string" in missing.stderr, missing.stderr
 
     admin_dsn = f"postgresql://qbt:{os.environ.get('QBT_DB_PASSWORD', 'qbt-local')}@postgres/qbt"
+    _secrets.append(admin_dsn)
     seeded_run, seeded_hashes = seed_local_mode()
     passwords, dsn = provision_roles()
     owner = migrate_and_bootstrap(dsn, admin_dsn)
