@@ -93,7 +93,7 @@ jobs:
 
       - name: Set up Python for the paired restore test
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
