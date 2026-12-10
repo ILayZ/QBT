@@ -15,7 +15,32 @@ pub enum ExecutionPolicy {
         version: u32,
         participation: f64,
         remainder: Remainder,
+        /// What `budget.min_notional` applies to. Omitted from saved policies when it is
+        /// the legacy `order` scope, so manifests written before it existed replay unchanged.
+        #[serde(default, skip_serializing_if = "MinNotionalScope::is_order")]
+        min_notional_scope: MinNotionalScope,
     },
+}
+
+/// Which quantity the minimum notional is compared with under volume-capped execution.
+///
+/// `Order` (the default and the only behavior before this setting existed) checks the
+/// order's notional, or a carried buy's remaining notional, before liquidity allocation;
+/// the volume cap can then make the executed fill smaller than the minimum. `Fill`
+/// additionally requires every executed fill, fresh or carried, to be worth at least the
+/// minimum at its execution price before fees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinNotionalScope {
+    #[default]
+    Order,
+    Fill,
+}
+
+impl MinNotionalScope {
+    pub fn is_order(&self) -> bool {
+        *self == Self::Order
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -35,6 +60,7 @@ impl ExecutionPolicy {
             version,
             participation,
             remainder,
+            ..
         } = self
         {
             ensure!(

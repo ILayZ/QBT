@@ -1,7 +1,9 @@
 mod carry_policy;
 mod volume_capped;
 
-use super::{ExecutionModel, ExecutionPolicy, OpenContext, OpenOutcome, Remainder};
+use super::{
+    ExecutionModel, ExecutionPolicy, MinNotionalScope, OpenContext, OpenOutcome, Remainder,
+};
 use crate::backtest::{BuyBudget, OrderEvent, Portfolio, Trade};
 use crate::strategy::{PositionPolicy, Signal};
 use anyhow::{Context, Result};
@@ -15,19 +17,23 @@ pub(super) fn build(
     initial_cash: f64,
     first_day: chrono::NaiveDate,
 ) -> Box<dyn ExecutionModel> {
-    let next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
+    let mut next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
     match *policy {
         ExecutionPolicy::NextOpen => Box::new(next_open),
         ExecutionPolicy::VolumeCapped {
             version,
             participation,
             remainder,
-        } => Box::new(volume_capped::VolumeCappedExecution::new(
-            next_open,
-            version,
-            participation,
-            remainder,
-        )),
+            min_notional_scope,
+        } => {
+            next_open.min_notional_scope = min_notional_scope;
+            Box::new(volume_capped::VolumeCappedExecution::new(
+                next_open,
+                version,
+                participation,
+                remainder,
+            ))
+        }
     }
 }
 
@@ -52,6 +58,8 @@ struct NextOpenExecution {
     allocation: Option<f64>,
     day: chrono::NaiveDate,
     opening: Option<Opening>,
+    /// Next-open fills are never split, so only volume-capped execution sets `Fill`.
+    min_notional_scope: MinNotionalScope,
 }
 
 struct BuyQuote {
@@ -92,7 +100,35 @@ impl NextOpenExecution {
             allocation,
             day: first_day,
             opening: None,
+            min_notional_scope: MinNotionalScope::Order,
         }
+    }
+
+    /// Whether the per-fill minimum stops a fill worth `notional` before fees.
+    ///
+    /// The comparison allows a relative rounding tolerance: a carried sell quantity is a
+    /// difference of floats, so a remainder worth exactly the minimum can price a hair
+    /// below it (100/9 - 10 units at 9 is 9.999999999999996, not 10) and would otherwise
+    /// be blocked at every open until it expires, stranding the position.
+    fn blocks_fill(&self, notional: f64, minimum: f64) -> bool {
+        self.min_notional_scope == MinNotionalScope::Fill && below_fill_minimum(notional, minimum)
+    }
+
+    /// Whether a buy order's notional is below the minimum. The legacy order scope keeps
+    /// its exact comparison; the fill scope uses the same tolerance as `blocks_fill`, so a
+    /// carried remainder the carry guard keeps is not then rejected when it is quoted.
+    fn below_order_minimum(&self, amount: f64, minimum: f64) -> bool {
+        match self.min_notional_scope {
+            MinNotionalScope::Order => amount < minimum,
+            MinNotionalScope::Fill => below_fill_minimum(amount, minimum),
+        }
+    }
+
+    /// Whether a carried remainder can never produce a fill that meets the per-fill minimum.
+    /// A buy remainder is a fixed notional, so it cannot grow; a sell remainder is a
+    /// quantity whose value can rise with the price, so it keeps carrying.
+    fn unfillable(&self, order: Order, minimum: f64) -> bool {
+        matches!(order, Order::Buy(notional) if self.blocks_fill(notional, minimum))
     }
 
     fn begin_bar(&mut self, timestamp: chrono::DateTime<chrono::Utc>, cash: f64) {
@@ -162,7 +198,7 @@ impl NextOpenExecution {
             BuyDecision::EmptyReserve(quote)
         } else if amount <= 0.0 {
             BuyDecision::DailyLimit(quote)
-        } else if amount < minimum {
+        } else if self.below_order_minimum(amount, minimum) {
             BuyDecision::BelowMinimum(quote)
         } else if cash < total_cost {
             BuyDecision::InsufficientCash(quote)
@@ -236,6 +272,13 @@ impl NextOpenExecution {
             }
         }
     }
+}
+
+/// The per-fill minimum comparison. A relative rounding tolerance lets a notional that is
+/// the minimum up to float error clear it.
+fn below_fill_minimum(notional: f64, minimum: f64) -> bool {
+    const TOLERANCE: f64 = 1e-9;
+    notional < minimum * (1.0 - TOLERANCE)
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +406,11 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             SellDecision::Filled { price, quantity } => {
                 let qty = quantity.min(self.capacity);
                 let partial = qty < quantity;
+                // A fresh notional sell already met the minimum as a whole order.
+                let checked = partial || matches!(order, Order::SellQuantity(_));
+                if quantity > 0.0 && checked && model.blocks_fill(qty * price, self.ctx.minimum) {
+                    return Ok(Attempt::Remaining(Order::SellQuantity(quantity)));
+                }
                 if qty > 0.0 || self.capacity.is_infinite() {
                     self.capacity -= qty;
                     let fee = self.portfolio.sell(
@@ -419,6 +467,10 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
         }
         let full_qty = quote.amount / quote.price;
         let qty = full_qty.min(self.capacity);
+        // A complete fill is the whole order, which already met the minimum above.
+        if qty < full_qty && model.blocks_fill(qty * quote.price, self.ctx.minimum) {
+            return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
+        }
         if qty == 0.0 && self.capacity.is_finite() {
             return Ok(Attempt::Remaining(Order::Buy(quote.amount)));
         }
@@ -454,7 +506,14 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
             quote.fee * fraction,
         )?;
         Ok(if partial {
-            Attempt::Remaining(Order::Buy(quote.amount * (1.0 - fraction)))
+            let remaining = match model.min_notional_scope {
+                MinNotionalScope::Order => quote.amount * (1.0 - fraction),
+                // What is left of the notional after this fill. Scaling by the unfilled
+                // fraction can round an exactly-minimum remainder below the minimum
+                // (51 * (1 - 1/(51/26)) is 24.999999999999996, not 25).
+                MinNotionalScope::Fill => (quote.amount - qty * quote.price).max(0.0),
+            };
+            Attempt::Remaining(Order::Buy(remaining))
         } else {
             Attempt::Complete
         })

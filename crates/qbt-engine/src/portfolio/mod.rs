@@ -503,7 +503,7 @@ impl<'a> LegState<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest::{Backtester, ExecutionPolicy, Remainder};
+    use crate::backtest::{Backtester, ExecutionPolicy, MinNotionalScope, Remainder};
     use crate::data::Bar;
     use crate::strategy::{BarRule, Regime};
     use chrono::TimeZone;
@@ -691,6 +691,7 @@ mod tests {
             version: 2,
             participation: 0.0005,
             remainder: Remainder::Carry { max_bars: 2 },
+            min_notional_scope: MinNotionalScope::Order,
         })
     }
 
@@ -1001,6 +1002,7 @@ mod tests {
             version: 1,
             participation: 0.5,
             remainder: Remainder::Carry { max_bars: 5 },
+            min_notional_scope: MinNotionalScope::Order,
         };
         portfolio_spec.budget.entry_amount = Some(900.0);
         let series_list = [buyer, seller];
@@ -1064,6 +1066,7 @@ mod tests {
             version: 1,
             participation: 0.5,
             remainder: Remainder::Carry { max_bars: 5 },
+            min_notional_scope: MinNotionalScope::Order,
         };
         portfolio_spec.budget.entry_amount = Some(900.0);
         let series_list = [buyer, trader];
@@ -1131,6 +1134,7 @@ mod tests {
             version: 2,
             participation: 0.5,
             remainder: Remainder::Carry { max_bars: 5 },
+            min_notional_scope: MinNotionalScope::Order,
         };
         portfolio_spec.budget.entry_amount = Some(900.0);
         let series_list = [buyer, trader];

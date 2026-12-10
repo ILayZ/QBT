@@ -238,7 +238,10 @@ fn hash_bar(mut hash: u64, bar: &Bar) -> u64 {
 mod tests {
     use super::*;
     use crate::{
-        backtest::{BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, Remainder},
+        backtest::{
+            BacktestConfig, Backtester, BuyBudget, CashFlow, ExecutionPolicy, MinNotionalScope,
+            Remainder,
+        },
         data::PriceSeries,
         run::{BUILTINS, builtin_strategy},
         strategy::Strategy,
@@ -383,6 +386,7 @@ mod tests {
             version: 1,
             participation: 0.5,
             remainder: Remainder::Carry { max_bars: 2 },
+            min_notional_scope: MinNotionalScope::Order,
         };
         let mut first = PaperSession::new(spec)?;
         let early = feed(&mut first, &series.bars[..2])?;

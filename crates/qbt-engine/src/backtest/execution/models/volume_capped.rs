@@ -84,7 +84,7 @@ impl VolumeCappedExecution {
         if let Some(remaining) = remaining {
             pending.attempts_left -= 1;
             let price = remaining.price(&self.next_open, ctx.exec_bar.open);
-            if pending.attempts_left == 0 {
+            if pending.attempts_left == 0 || self.next_open.unfillable(remaining, ctx.minimum) {
                 open.event(remaining, "expired", price, 0.0, 0.0)?;
             } else if signal.is_action() && !same_side {
                 open.event(remaining, "cancelled", price, 0.0, 0.0)?;
@@ -107,20 +107,22 @@ impl VolumeCappedExecution {
             && let Attempt::Remaining(remaining) = open.execute(&mut self.next_open, order)?
         {
             match self.remainder {
-                Remainder::Cancel => open.event(
-                    remaining,
-                    "expired",
-                    remaining.price(&self.next_open, ctx.exec_bar.open),
-                    0.0,
-                    0.0,
-                )?,
-                Remainder::Carry { max_bars } => {
+                Remainder::Carry { max_bars }
+                    if !self.next_open.unfillable(remaining, ctx.minimum) =>
+                {
                     self.pending = Some(Pending {
                         order: remaining,
                         attempts_left: max_bars,
                         signal_time: open.signal_time,
                     })
                 }
+                Remainder::Cancel | Remainder::Carry { .. } => open.event(
+                    remaining,
+                    "expired",
+                    remaining.price(&self.next_open, ctx.exec_bar.open),
+                    0.0,
+                    0.0,
+                )?,
             }
         }
         Ok(())
