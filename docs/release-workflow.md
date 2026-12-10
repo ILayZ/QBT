@@ -123,11 +123,57 @@ checkout and the actual resolved versions used by tests that intentionally
 exercise supported ranges; the lock is not evidence that every client setup
 was tested.
 
-For #279 follow-up, capture elapsed and billed runner minutes per job from
-several comparable dry runs (Linux and Windows separately); note runner labels,
-attempt count, cache policy, and image size. Use observed job durations and
-the account's billing report to estimate marginal cost before splitting lanes.
-This patch does not change the lane split, run a live scan, or verify its cost.
+## Measured release cost (#279)
+
+Measured from the Release workflow runs via the Actions API (per-job
+`started_at`/`completed_at`; GitHub rounds each job up to whole minutes,
+minimum one minute). Neither run was on `develop`: the dry run
+(2026-12-10, run 48508250611) is a `workflow_dispatch` on
+`feature/270-pin-ci-and-lock-mcp` (head `a59ab87`), and the tag run
+(2026-12-04, run 47338873165) is a `push` of `v0.1.0-rc.1`. The two runs
+agree closely, so the figures below are stable despite the small sample.
+
+| Job | Runner | Dry run 2026-12-10 (workflow_dispatch, attempt 1, run 48508250611) | Tag run 2026-12-04 (push, tag v0.1.0-rc.1, run 47338873165) |
+| --- | --- | --- | --- |
+| prepare | ubuntu-latest | 0.1 min elapsed / 1 rounded | 0.1 / 1 |
+| Build Linux (`x86_64-unknown-linux-gnu`) | ubuntu-22.04 | 3.2 / 4 | 3.0 / 3 |
+| Build Windows (`x86_64-pc-windows-msvc`) | windows-latest | 5.5 / 6 | 4.5 / 5 |
+| Build platform image and SBOMs | ubuntu-latest | 6.4 / 7 | 6.0 / 7 |
+| Verify and package release assets | ubuntu-latest | 0.1 / 1 | 0.1 / 1 |
+| Attest and create draft release | ubuntu-latest | skipped (dry run) | 0.6 failed + 0.8 re-run / 2 |
+
+Totals per run, in rounded job minutes: 13 Linux plus 6 Windows for the
+dry run; 14 Linux plus 5 Windows for the tag run, including the one
+re-run minute. At current list prices (Linux $0.006/min, Windows
+$0.010/min) that is about **$0.13–0.14 per run** — and $0 actually
+billed, because QBT is public and standard hosted runners are free.
+Wall clock is about 7 minutes for both runs; the tag run's elapsed
+~10 minutes includes the gap before the manual re-run of the failed
+Attest job. The platform image job (~6 minutes) dominates the critical
+path, with the two binary builds running in parallel with it.
+
+Cache policy: the binaries job uses no dependency cache (release builds
+must not consume caches other workflows can write); the platform job
+builds the image fresh each run. Image size is not recorded by the
+workflow (the GHCR package is private and the size lives only in the
+build log), so it is not part of this measurement. The Dec 4 run's
+attempt 1 is visible via the public API (the attempts endpoint); only
+Attest failed there (36 s) and was re-run (47 s, success), so the retry
+added about one rounded minute — the other jobs in attempt 2 carry
+attempt 1's timestamps and were not re-run.
+
+Decision: **do not split lanes.** At $0 billed per run the marginal
+cost of the current lanes is nil, and splitting would not shorten the
+wall clock — the platform job is the bottleneck and already runs in
+parallel with the binary builds. Revisit only if release frequency or
+job durations grow materially. This measurement does not run a live scan
+or verify its cost — see the image vulnerability policy above and #321
+for the offline evidence check; a real scanner/release rehearsal
+remains a separate step for the release maintainer.
+
+For a manual, offline pass over normalized evidence before sign-off, see the
+[image scan evidence validator](image-scan-evidence.md). This tool does not
+replace scanning or the maintainer's release review.
 
 ## Pinned inputs
 

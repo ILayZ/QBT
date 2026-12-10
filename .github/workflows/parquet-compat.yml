@@ -35,7 +35,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev
 
       - name: Verify existing datasets and current Parquet round-trips
         run: cargo test --release --locked -p qbt-cli --test dataset_compat
