@@ -26,6 +26,7 @@ updates:
           - minor
           - patch
 
+  # Updates requirements.lock (hashed, pip-compile) alongside the version ranges.
   - package-ecosystem: pip
     directory: /apps/mcp
     schedule:
