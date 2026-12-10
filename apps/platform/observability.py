@@ -17,17 +17,20 @@ FAILURE_CLASSES = frozenset({"build_unavailable", "engine_error", "execution_tim
                              "publication", "retry_limit", "worker_io"})
 
 
+QUEUE_METRICS_SQL = """
+    SELECT state, CASE WHEN state = 'failed' THEN error_class END AS failure_class, COUNT(*) AS count,
+        EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at))) AS oldest_seconds,
+        SUM(EXTRACT(EPOCH FROM (finished_at - first_started_at)))
+            FILTER (WHERE finished_at >= first_started_at) AS duration_seconds,
+        COUNT(*) FILTER (WHERE finished_at >= first_started_at) AS duration_count
+    FROM qbt_runs GROUP BY state, CASE WHEN state = 'failed' THEN error_class END
+"""
+
+
 class QueueCollector:
     def collect(self):
         with connect() as db:
-            rows = db.execute("""
-                SELECT state, CASE WHEN state = 'failed' THEN error_class END AS failure_class, COUNT(*) AS count,
-                    EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at))) AS oldest_seconds,
-                    SUM(EXTRACT(EPOCH FROM (finished_at - first_started_at)))
-                        FILTER (WHERE finished_at >= first_started_at) AS duration_seconds,
-                    COUNT(*) FILTER (WHERE finished_at >= first_started_at) AS duration_count
-                FROM qbt_runs GROUP BY state, CASE WHEN state = 'failed' THEN error_class END
-            """).fetchall()
+            rows = db.execute(QUEUE_METRICS_SQL).fetchall()
 
         counts, durations, samples, failures = Counts(), Counts(), Counts(), Counts()
         oldest = 0

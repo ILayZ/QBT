@@ -130,3 +130,53 @@ aggregation against the same seeded run history. Record dataset and deployment
 digests, lease/pool/worker settings, state distribution and warm/cold storage
 conditions; verify the returned artifacts against the single-run reference.
 The research report does not measure those hosted service limits.
+
+## Disposable service benchmark (#276)
+
+Run the real API, worker, PostgreSQL and RustFS on a quiet **Linux** machine as
+an unprivileged user. Use platform requirements from the lock file and locally
+installed PostgreSQL 16 binaries and RustFS. Build the release CLI from the same
+source. The harness does not download tools, use an existing DSN or bucket,
+reuse credentials, contact cloud services, or change worker settings outside the
+temporary stack. It creates randomized loopback endpoints, a temporary database
+and object directory, and tears the processes and data down on exit.
+
+```bash
+cargo build --release --locked -p qbt-cli
+mkdir -p bench-results
+python apps/platform/bench_service.py \
+  --qbt target/release/qbt --pg-bin /usr/lib/postgresql/16/bin \
+  --rustfs /path/to/rustfs --out bench-results/service-w2.json \
+  --bars 20000 --runs 20 --retained 10000 --workers 2 --pool-max 2 --interval .25
+```
+
+For a small smoke, use `--bars 360 --runs 3 --retained 100 --workers 2`.
+Compare one and two workers on the same host and keep the other flags,
+executable hashes, revision, Python dependencies, fonts and other host
+activity fixed. Repeat the **whole** command with a new report filename.
+`--interval 0` sends a burst with at most eight in-flight submissions; all
+runs preserve the same DCA spec and must match a single-run reference on
+all five artifacts byte-for-byte. The run fails on mismatched outputs,
+failed jobs, retries, or missing measurements.
+
+The report records submission and scheduling overhead, database timestamps
+from acceptance to completion (p95, median and range), time queued and
+processing, per-worker elapsed seconds per 1,000 input bars, API/worker
+PID RSS sampled at 250 ms, database connection and queue peaks, and native
+connection-pool counters (including startup, the reference and verification).
+It measures worker-side object dataset reads, CLI execution, artifact
+staging, and the full finish transaction; finish includes staging, so stage
+timings must not be added together. Stage bytes represent payload sizes:
+staging PUTs and reads back each object, so the recorded artifact bytes are
+the one-direction payload, not network bytes or client verification traffic.
+The report includes the exact production queue aggregation's
+`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` against seeded terminal history,
+with counts by state. The seeded rows do not populate historical objects.
+
+This is a local-mode, warm fixture workload on a disposable stack, **not**
+a production capacity forecast. Short-lived peaks can fall between samples.
+PID RSS excludes Rust child processes, PostgreSQL and RustFS; the offline
+research harness separately captures CLI peak RSS. The service run does not
+test shared access, network storage latency, container limits, cold caches,
+multi-tenant retained history, or a proposed production deployment. Collect
+those measurements at representative scale before raising worker capacity.
