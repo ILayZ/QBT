@@ -123,11 +123,44 @@ checkout and the actual resolved versions used by tests that intentionally
 exercise supported ranges; the lock is not evidence that every client setup
 was tested.
 
-For #279 follow-up, capture elapsed and billed runner minutes per job from
-several comparable dry runs (Linux and Windows separately); note runner labels,
-attempt count, cache policy, and image size. Use observed job durations and
-the account's billing report to estimate marginal cost before splitting lanes.
-This patch does not change the lane split, run a live scan, or verify its cost.
+## Measured release cost (#279)
+
+Measured from the Release workflow runs on `develop` via the Actions API
+(per-job `started_at`/`completed_at`; GitHub bills whole minutes per job,
+minimum one minute; Windows minutes at the public $0.016/min rate, Linux at
+$0.008/min). Two runs are available: a dry run and a tag run. They agree closely, so the estimate below is stable despite the small sample.
+
+| Job | Runner | Dry run 2026-12-10 (workflow_dispatch, attempt 1, run 48508250611) | Tag run 2026-12-04 (push, attempt 2, run 47338873165) |
+| --- | --- | --- | --- |
+| prepare | ubuntu-latest | 0.1 min elapsed / 1 billed | 0.1 / 1 |
+| Build Linux (`x86_64-unknown-linux-gnu`) | ubuntu-22.04 | 3.2 / 4 | 3.0 / 3 |
+| Build Windows (`x86_64-pc-windows-msvc`) | windows-latest | 5.5 / 6 | 4.5 / 5 |
+| Build platform image and SBOMs | ubuntu-latest | 6.4 / 7 | 6.0 / 7 |
+| Verify and package release assets | ubuntu-latest | 0.1 / 1 | 0.1 / 1 |
+| Attest and create draft release | ubuntu-latest | skipped (dry run) | 0.8 / 1 |
+
+Totals per run: 13 billed Linux minutes (~$0.10) plus 5–6 billed Windows minutes (~$0.08–0.10), about **$0.18–0.20 per run** at public rates. Wall
+clock is about 7 minutes for a dry run and about 10 minutes for a tag run;
+the platform image job (~6 minutes) dominates the critical path, with the two
+binary builds running in parallel with it.
+
+Cache policy: the binaries job uses no dependency cache (release builds must
+not consume caches other workflows can write); the platform job builds the
+image fresh each run. Image size is not recorded by the workflow (the GHCR
+package is private and the size lives only in the build log), so it is not
+part of this measurement. The Dec 4 run shows attempt 2; attempt 1's jobs are
+not visible via the public API, so any billed minutes from that attempt are
+not included — confirm exact billed minutes against the account billing report
+before any cost-sensitive decision.
+
+Decision: **do not split lanes.** At about $0.20 per run the marginal cost of
+the current lanes is negligible, and splitting would not shorten the wall
+clock — the platform job is the bottleneck and already runs in parallel with
+the binary builds. Revisit only if release frequency or job durations grow
+materially. This measurement does not run a live scan or verify its cost —
+see the image vulnerability policy above and #321 for the offline evidence
+check; a real scanner/release rehearsal remains a separate step for the
+release maintainer.
 
 ## Pinned inputs
 
