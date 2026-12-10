@@ -252,9 +252,12 @@ def check_database_roles(passwords):
 
 def main():
     require_fresh_project()
-    # The override refuses to render without the per-service DSNs (no fallback to the admin DSN).
-    missing = run(*SHARED_COMPOSE, "config", "--quiet", check=False)
-    assert missing.returncode != 0 and b"qbt_api connection string" in missing.stderr, missing.stderr
+    # The override refuses to render without each per-service DSN (no fallback to the admin DSN).
+    # Set one at a time: Compose's order for reporting missing variables is not stable.
+    placeholder = "postgresql://placeholder@postgres/qbt"
+    for present, absent in (("QBT_WORKER_DATABASE_URL", "qbt_api"), ("QBT_API_DATABASE_URL", "qbt_worker")):
+        missing = run(*SHARED_COMPOSE, "config", "--quiet", env={present: placeholder}, check=False)
+        assert missing.returncode != 0 and f"{absent} connection string".encode() in missing.stderr, missing.stderr
 
     admin_dsn = f"postgresql://qbt:{os.environ.get('QBT_DB_PASSWORD', 'qbt-local')}@postgres/qbt"
     _secrets.append(admin_dsn)
