@@ -5,8 +5,9 @@ import json
 import shutil
 import subprocess
 import sys
-
-import pytest
+import tempfile
+import unittest
+from pathlib import Path
 
 MODULE = [sys.executable, "-m", "apps.agents.lab_prereg"]
 NAMES = ("plan", "prompt", "model", "dataset", "assumptions", "final-plan", "final-dataset")
@@ -16,10 +17,7 @@ def run(*args, **kwargs):
     return subprocess.run([str(x) for x in args], capture_output=True, check=True, **kwargs).stdout
 
 
-@pytest.fixture
 def rehearsal(tmp_path):
-    if not shutil.which("openssl"):
-        pytest.skip("OpenSSL is needed for detached-signature integration")
     artifacts = {}
     for name in (*NAMES, "screen-report", "final-report"):
         artifacts[name] = tmp_path / name
@@ -71,44 +69,53 @@ def rehearsal(tmp_path):
     return artifacts, keys, sign, verify
 
 
-def test_three_phase_cli(rehearsal):
-    artifacts, _, _, verify = rehearsal
-    for phase, state in (
-        ("screen", "anchor_verified"),
-        ("unlock", "unlock_verified"),
-        ("final", "ready_for_human_review"),
-    ):
-        result = verify(phase)
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout)["state"] == state
-        assert json.loads(result.stdout)["outcome"] == "captured"
-    artifacts["final-dataset"].unlink()
-    assert verify("screen").returncode == verify("unlock").returncode == 0
-    assert verify("final").returncode == 2
+@unittest.skipUnless(shutil.which("openssl"), "OpenSSL is needed for detached-signature integration")
+class LabPreregTests(unittest.TestCase):
+    def setUp(self):
+        tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.artifacts, self.keys, self.sign, self.verify = rehearsal(Path(tmp_dir))
 
+    def test_three_phase_cli(self):
+        for phase, state in (
+            ("screen", "anchor_verified"),
+            ("unlock", "unlock_verified"),
+            ("final", "ready_for_human_review"),
+        ):
+            with self.subTest(phase=phase):
+                result = self.verify(phase)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["state"], state)
+                self.assertEqual(output["outcome"], "captured")
+        self.artifacts["final-dataset"].unlink()
+        self.assertEqual(self.verify("screen").returncode, 0)
+        self.assertEqual(self.verify("unlock").returncode, 0)
+        self.assertEqual(self.verify("final").returncode, 2)
 
-@pytest.mark.parametrize("name", [*NAMES, "screen-report", "final-report"])
-def test_freeze_rejects_mutated_artifacts(rehearsal, name):
-    artifacts, _, _, verify = rehearsal
-    artifacts[name].write_text("different artifact\n")
-    result = verify("final")
-    assert result.returncode == 2
-    assert not result.stdout
-    assert b"digest" in result.stderr
+    def test_freeze_rejects_mutated_artifacts(self):
+        for name, path in self.artifacts.items():
+            with self.subTest(artifact=name):
+                original = path.read_bytes()
+                try:
+                    path.write_text("different artifact\n")
+                    result = self.verify("final")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(result.stdout)
+                    self.assertIn(b"digest", result.stderr)
+                finally:
+                    path.write_bytes(original)
 
-
-def test_roles_and_order_must_match(rehearsal):
-    _, keys, sign, verify = rehearsal
-    assert verify("screen", anchor_pin="0" * 64).returncode == 2
-    result = verify("screen", custodian_key=keys["anchor"][1], custodian_pin=keys["anchor"][2])
-    assert b"distinct trusted keys" in result.stderr
-    sign("unlock", "2026-01-01T11:00:00Z", "anchor")
-    assert b"signature" in verify("unlock").stderr
-    sign("unlock", "2026-01-01T09:00:00Z")
-    assert b"anchor must precede human unlock" in verify("unlock").stderr
-    sign("unlock", "2026-01-01T11:00:00Z")
-    sign("report", "2026-01-01T10:30:00Z")
-    assert b"human unlock must precede final report" in verify("final").stderr
-    sign("report", "2026-01-01T12:00:00Z")
-    sign("unlock", "2026-01-01T11:01:00Z")
-    assert b"receipt does not bind" in verify("final").stderr
+    def test_roles_and_order_must_match(self):
+        self.assertEqual(self.verify("screen", anchor_pin="0" * 64).returncode, 2)
+        result = self.verify("screen", custodian_key=self.keys["anchor"][1], custodian_pin=self.keys["anchor"][2])
+        self.assertIn(b"distinct trusted keys", result.stderr)
+        self.sign("unlock", "2026-01-01T11:00:00Z", "anchor")
+        self.assertIn(b"signature", self.verify("unlock").stderr)
+        self.sign("unlock", "2026-01-01T09:00:00Z")
+        self.assertIn(b"anchor must precede human unlock", self.verify("unlock").stderr)
+        self.sign("unlock", "2026-01-01T11:00:00Z")
+        self.sign("report", "2026-01-01T10:30:00Z")
+        self.assertIn(b"human unlock must precede final report", self.verify("final").stderr)
+        self.sign("report", "2026-01-01T12:00:00Z")
+        self.sign("unlock", "2026-01-01T11:01:00Z")
+        self.assertIn(b"receipt does not bind", self.verify("final").stderr)
