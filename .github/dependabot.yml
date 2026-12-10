@@ -26,6 +26,9 @@ updates:
           - minor
           - patch
 
+  # Updates the version ranges in requirements.txt only. Dependabot treats a file
+  # as pip-compile output only when it is a .txt compiled from a matching .in, so
+  # it does not regenerate requirements.lock; see apps/mcp/README.md.
   - package-ecosystem: pip
     directory: /apps/mcp
     schedule:
@@ -53,7 +56,9 @@ updates:
           - patch
 
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /
+      - /apps/agents/deploy
     schedule:
       interval: weekly
     target-branch: develop
@@ -65,6 +70,9 @@ updates:
           - minor
           - patch
 
+  # Workflows pin full commit SHAs with a "# vX.Y.Z" comment; Dependabot bumps
+  # the SHA and the comment together. "/" covers .github/workflows (and
+  # .github/actions if composite actions are added).
   - package-ecosystem: github-actions
     directory: /
     schedule:
