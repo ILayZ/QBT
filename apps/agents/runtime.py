@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .model_gateway import MAX_RECEIPT_NANO_USD, MAX_RECEIPT_TOKENS, Failure, Receipt
-from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected, VenueSubmissionExpired
+from .venue_contract import (
+    OrderIntent,
+    PaperVenue,
+    VenueError,
+    VenueOrder,
+    VenueOrderReportUnusable,
+    VenueRejected,
+    VenueSubmissionExpired,
+)
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
@@ -84,6 +92,24 @@ _ORDER_SELECT = (
     "OR (j.kind='venue_update' AND j.payload->>'state'='canceled')) "
     "ORDER BY j.seq DESC LIMIT 1) c ON o.state='canceled' "
 )
+# Only explicit never-authorized resolutions are watched. The range is over
+# the journal timestamp, not observed_at; old canceled orders are not scanned.
+_RESOLVED_WATCH_SQL = """
+SELECT o.* FROM agents_journal AS r
+JOIN agents_order AS o ON o.session_id=r.session_id AND o.client_id=r.payload->>'client_order_id'
+LEFT JOIN LATERAL (
+    SELECT w.recorded_at FROM agents_journal AS w
+    WHERE w.session_id=r.session_id AND w.payload->>'client_order_id'=o.client_id
+    AND w.kind='resolved_unsent_watch' ORDER BY w.recorded_at DESC LIMIT 1
+) AS recent ON true
+WHERE r.session_id=%(sid)s AND r.kind='dispatch_unmarked' AND r.payload->>'reason'='never_authorized'
+AND r.recorded_at > %(now)s - interval '24 hours' AND r.recorded_at <= %(now)s
+AND o.state='canceled' AND o.dispatch_stage='prepared' AND NOT o.reconcile_needed
+AND o.filled=0 AND o.notional=0 AND o.venue_id IS NULL
+AND (recent.recorded_at IS NULL OR recent.recorded_at <= %(now)s - interval '15 minutes')
+ORDER BY recent.recorded_at NULLS FIRST, r.recorded_at, r.seq LIMIT 1
+"""
+
 # Polling reads only active orders; this never scans terminal history.
 _ACTIVE_ORDERS_SQL = (
     _ORDER_SELECT + "WHERE o.session_id=%s AND o.state IN " + _ACTIVE_STATES_SQL + " ORDER BY o.client_id"
@@ -1053,7 +1079,7 @@ class PaperRuntime:
             return {"client_order_id": cid, "state": "canceled", "paused": session["paused"], "preparation_seq": seq}
 
     def reconcile(self, lease: Lease, venue: PaperVenue) -> int:
-        """Resolve ambiguous and active orders using their stable client IDs."""
+        """Reconcile active IDs and check at most one recent known-unsent tombstone."""
         sid = lease.session_id
         with self._bounded() as db:
             session = self._fence(db, lease)
@@ -1074,6 +1100,16 @@ class PaperRuntime:
                     continue
                 applied, _ = self._reconcile_order(db, session, row, lease, venue)
                 accepted += applied
+        # Give active reconciliation priority; a resolved-order read can
+        # quarantine before TTL cancellation or any subsequent poll decision.
+        with self._bounded() as db:
+            session = self._fence(db, lease)
+            if session["pause_reason"] not in _HARD_QUARANTINES:
+                resolved = db.execute(_RESOLVED_WATCH_SQL, {"sid": sid, "now": session["db_now"]}).fetchone()
+                if resolved is not None:
+                    outcome = self._check_resolved_preparation(db, session, resolved, lease, venue)
+                    self._audit(db, sid, "resolved_unsent_watch", client_order_id=resolved["client_id"],
+                                outcome=outcome)
         if max_age is not None:
             self._cancel_expired_order(lease, venue, max_age)
         return accepted
@@ -1124,12 +1160,16 @@ class PaperRuntime:
             raise GuardError("checking a resolved order requires a paper venue")
         sid, cid = row["session_id"], row["client_id"]
         try:
-            reply = venue.lookup(cid, session["config"]["symbol"])
+            found = venue.lookup(cid, session["config"]["symbol"]) is not None
+        except VenueOrderReportUnusable:
+            # The pinned account returned the watched ID. Its other fields
+            # need not be usable to contradict a never-authorized resolution.
+            found = True
         except VenueError:
             self._fence(db, lease)
             return "lookup_unavailable"
         self._fence(db, lease)
-        if reply is None:
+        if not found:
             return "resolved_unsent_no_report"
         self._pause(db, sid, "venue_mismatch")
         self._audit(db, sid, "venue_result_rejected", client_order_id=cid, reason="resolved_unsent_has_venue_report")

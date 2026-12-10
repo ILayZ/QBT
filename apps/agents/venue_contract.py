@@ -17,6 +17,10 @@ class VenueUnavailable(VenueError):
     """The outcome is unknown or temporarily unavailable; reconcile before retry."""
 
 
+class VenueOrderReportUnusable(VenueUnavailable):
+    """A pinned paper account returned the exact requested ID, but no usable order snapshot."""
+
+
 class VenueRejected(VenueError):
     """The venue confirmed that it rejected this operation."""
 
