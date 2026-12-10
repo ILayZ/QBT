@@ -8,9 +8,11 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -50,6 +52,49 @@ if mode != "partial":
         file.write_text(f"{mode} {file.name}")
 """
 
+
+
+@contextmanager
+def stalled_object_server(method, body):
+    """Send bytes inside each SDK inactivity limit, but exceed the attempt budget."""
+    started, stop = Event(), Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert method == "GET"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for byte in body:
+                try:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                started.set()
+                if stop.wait(0.1):
+                    break
+
+        def do_PUT(self):
+            assert method == "PUT"
+            self.rfile.read(int(self.headers["Content-Length"]))
+            started.set()
+            stop.wait(30)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", started
+        finally:
+            stop.set()
+            server.shutdown()
+            thread.join()
 
 def wait_until(check):
     deadline = time.monotonic() + 15
@@ -105,11 +150,13 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.build = sha256(self.binary.read_bytes()).hexdigest()
 
         self.run_id = uuid4()
-        dataset = self.run_id.hex
+        content = (f"x\n{self.run_id.hex}\n").encode() * 2
+        dataset = sha256(content).hexdigest()
+        self.dataset, self.dataset_content = dataset, content
         with connect() as db:
             db.execute(
                 "INSERT INTO qbt_datasets (project_id, id, csv) VALUES (%s, %s, %s)",
-                (LOCAL_PROJECT_ID, dataset, b"x\n1\n"),
+                (LOCAL_PROJECT_ID, dataset, content),
             )
             db.execute("INSERT INTO qbt_runs (id, project_id, dataset, build, options) VALUES (%s, %s, %s, %s, %s)",
                        (self.run_id, LOCAL_PROJECT_ID, dataset, self.build, Jsonb({})))
@@ -121,13 +168,17 @@ class WorkerRecoveryTest(unittest.TestCase):
             db.execute("DELETE FROM qbt_runs WHERE id = %s", (self.run_id,))
             db.execute("DELETE FROM qbt_datasets WHERE project_id = %s AND id = %s", (LOCAL_PROJECT_ID, dataset))
 
-    def start_worker(self, mode, timeout=20):
+    def launch_worker(self, mode, timeout=20, **env):
         worker = subprocess.Popen([sys.executable, str(Path(__file__).with_name("worker.py"))],
                                   env={**os.environ, "QBT_BINARY": str(self.binary), "TMPDIR": str(self.work),
                                        "QBT_WORKER_LEASE_SECONDS": str(LEASE),
                                        "QBT_WORKER_HEARTBEAT_SECONDS": str(HEARTBEAT),
-                                       "QBT_WORKER_TIMEOUT_SECONDS": str(timeout), "QBT_TEST_MODE": mode})
+                                       "QBT_WORKER_TIMEOUT_SECONDS": str(timeout), "QBT_TEST_MODE": mode, **env})
         self.addCleanup(self.stop_worker, worker)
+        return worker
+
+    def start_worker(self, mode, timeout=20):
+        worker = self.launch_worker(mode, timeout)
         pidfile = self.work / f"{mode}.pid"
         wait_until(pidfile.exists)
         return worker, int(pidfile.read_text())
@@ -402,6 +453,37 @@ class WorkerRecoveryTest(unittest.TestCase):
         self.assertEqual(self.artifacts(), {})
         self.assertFalse(process_is_running(pid))
         self.assertIsNone(worker.poll())
+
+    @unittest.skipUnless(sys.platform == "linux", "hard synchronous I/O deadline requires Linux service")
+    def test_attempt_deadline_includes_streamed_dataset_read(self):
+        with connect() as db:
+            db.execute("""
+                UPDATE qbt_datasets SET csv = NULL, object_key = %s, object_sha256 = id, object_size = %s
+                WHERE project_id = %s AND id = %s
+            """, (f"test/{self.dataset}", len(self.dataset_content), LOCAL_PROJECT_ID, self.dataset))
+        self.assert_object_timeout("GET", "loading")
+        self.assertFalse((self.work / "replacement.pid").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "hard synchronous I/O deadline requires Linux service")
+    def test_attempt_deadline_includes_artifact_upload(self):
+        self.assert_object_timeout("PUT", "publishing")
+        self.assertTrue((self.work / "replacement.pid").exists())
+
+    def assert_object_timeout(self, method, stage):
+        with stalled_object_server(method, self.dataset_content) as (endpoint, started):
+            begin = time.monotonic()
+            worker = self.launch_worker(
+                "replacement", timeout=3, QBT_OBJECT_ENDPOINT=endpoint, QBT_OBJECT_BUCKET="isolated",
+                AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+                AWS_DEFAULT_REGION="us-east-1", AWS_EC2_METADATA_DISABLED="true",
+                QBT_WORKER_LEASE_SECONDS="12", NO_PROXY="127.0.0.1",
+            )
+            self.assertTrue(started.wait(3), f"Worker never reached {stage}")
+            wait_until(lambda: self.run_state()["state"] == "failed")
+            self.assertLess(time.monotonic() - begin, 6)
+            self.assertEqual(self.run_status()["error_class"], "execution_timeout")
+            self.assertEqual(self.artifacts(), {})
+            self.assertIsNone(worker.poll())
 
     def test_unexpected_iteration_error_is_logged_and_loop_continues(self):
         settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
