@@ -143,9 +143,10 @@ RULE_DRAFT_SPEND = """
         output_tokens bigint CHECK (output_tokens >= 0),
         finished_at timestamptz,
         CHECK ((state = 'reserved') = (finished_at IS NULL)),
-        CHECK ((state IN ('observed', 'overage')) = (estimated_nano_usd IS NOT NULL)),
-        CHECK ((estimated_nano_usd IS NULL) = (input_tokens IS NULL)),
-        CHECK ((estimated_nano_usd IS NULL) = (output_tokens IS NULL))
+        CHECK ((estimated_nano_usd IS NOT NULL) = (input_tokens IS NOT NULL AND output_tokens IS NOT NULL)),
+        CHECK (state <> 'observed' OR estimated_nano_usd IS NOT NULL),
+        CHECK (state <> 'overage' OR input_tokens IS NOT NULL OR output_tokens IS NOT NULL),
+        CHECK (state IN ('observed', 'overage') OR (input_tokens IS NULL AND output_tokens IS NULL))
     );
     CREATE INDEX IF NOT EXISTS qbt_rule_draft_calls_project_time
         ON qbt_rule_draft_calls (project_id, reserved_at);

@@ -45,12 +45,18 @@ class DraftBudget:
     def usage(self, receipt):
         if not isinstance(receipt, dict):
             return "usage_unknown", None, None, None
-        inputs, outputs = receipt.get("prompt_tokens"), receipt.get("completion_tokens")
-        if any(type(n) is not int or not 0 <= n <= 1_000_000_000 for n in (inputs, outputs)):
-            return "usage_unknown", None, None, None
-        cost = inputs * self.input_rate + outputs * self.output_rate
-        if inputs > self.input_limit or outputs > self.output_limit:
+        def counter(name):
+            value = receipt.get(name)
+            return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
+
+        inputs, outputs = counter("prompt_tokens"), counter("completion_tokens")
+        cost = (inputs * self.input_rate + outputs * self.output_rate
+                if inputs is not None and outputs is not None else None)
+        if ((inputs is not None and inputs > self.input_limit)
+                or (outputs is not None and outputs > self.output_limit)):
             return "overage", cost, inputs, outputs
+        if cost is None:
+            return "usage_unknown", None, None, None
         return "observed", cost, inputs, outputs
 
 

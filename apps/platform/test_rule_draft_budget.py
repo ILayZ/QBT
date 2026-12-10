@@ -42,6 +42,7 @@ def test_config_and_usage(monkeypatch):
     assert CONFIG.usage({"prompt_tokens": 30, "completion_tokens": 11}) == ("observed", 52, 30, 11)
     assert CONFIG.usage({"prompt_tokens": 10, "completion_tokens": 501}) == ("overage", 1012, 10, 501)
     assert CONFIG.usage({"prompt_tokens": False, "completion_tokens": 1}) == ("usage_unknown", None, None, None)
+    assert CONFIG.usage({"completion_tokens": 500}) == ("usage_unknown", None, None, None)
     for value in ("0", "32999", "1.5", "1" * 100, "-1"):
         monkeypatch.setenv(quotas.SETTINGS["daily"][0], value)
         with pytest.raises(ValueError, match="Invalid rule draft budget"):
@@ -207,6 +208,37 @@ def test_api_reservation_records_cost_and_never_refunds(monkeypatch, offline_api
             ("usage_unknown", 33_000, None, None, None),
             ("overage", 33_000, 1005, 3, 501),
         ]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(("receipt", "input_tokens", "output_tokens"), [
+    ({"completion_tokens": 501}, None, 501),
+    ({"prompt_tokens": 32_001, "completion_tokens": True}, 32_001, None),
+])
+def test_partial_usage_overage_blocks_later_calls(monkeypatch, offline_api, receipt, input_tokens, output_tokens):
+    # A second call would fit the budget; only the durable overage blocks it.
+    configure(monkeypatch, quotas.DraftBudget(66_000, 32_000, 500, 1, 2))
+    provider = FakeProvider()
+    provider.response = receipt
+    monkeypatch.setattr(rule_drafts, "configured_provider", lambda: provider)
+    with scratch_database():
+        initialize()
+        with TestClient(offline_api.app, base_url="http://localhost") as client:
+            response = client.post(ROUTE, json=PROMPT, headers=HEADERS)
+            assert response.status_code == 502
+        with TestClient(offline_api.app, base_url="http://localhost") as client:
+            response = client.post(ROUTE, json=PROMPT, headers=HEADERS)
+            assert response.status_code == 503 and "usage overage" in response.text
+        assert provider.calls == 1
+        with connect() as db:
+            rows = db.execute("""
+                SELECT state, reserved_nano_usd, estimated_nano_usd, input_tokens, output_tokens
+                FROM qbt_rule_draft_calls
+            """).fetchall()
+        assert [tuple(row.values()) for row in rows] == [
+            ("overage", 33_000, None, input_tokens, output_tokens),
+        ]
+
 
 @pytest.mark.db
 def test_rolling_rate_expires_without_refunding_reservations():
