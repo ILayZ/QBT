@@ -139,6 +139,9 @@ impl Portfolio {
     pub(super) fn plan_fifo_sale(&self, requested: f64) -> FifoSale {
         // A whole-position sale can exhaust all lots directly. Computing successive
         // remainders from the rounded position can otherwise strand the last lot.
+        // The account and fill ledger use the rounded f64 position total; FIFO
+        // trade rows still record each lot's full quantity, including smaller lots
+        // whose quantities rounded away in that aggregate.
         if requested > 0.0 && requested >= self.position_quantity {
             return FifoSale {
                 quantity: self.position_quantity,
@@ -210,7 +213,11 @@ impl Portfolio {
             record(&lot, lot.quantity);
         }
         if let Some(retained) = plan.retained {
-            let lot = &mut self.lots[0];
+            let lot = self
+                .lots
+                .first_mut()
+                .expect("a planned partial FIFO sale leaves a retained lot");
+            debug_assert!(retained > 0.0 && retained < lot.quantity);
             record(lot, lot.quantity - retained);
             lot.quantity = retained;
         }
@@ -671,6 +678,37 @@ mod fifo_tests {
     }
 
     #[test]
+    fn fifo_rounds_up_the_retained_lot_without_losing_a_positive_partial_take() {
+        let first = DateTime::from_timestamp(0, 0).unwrap();
+        let second = DateTime::from_timestamp(1, 0).unwrap();
+        let mut account = Portfolio::new(0.0);
+        let oldest = 1.0_f64;
+        let requested = 0.3_f64;
+        account.buy(oldest, 4.0, first);
+        account.buy(2.0, 5.0, second);
+
+        let rounded_retained = oldest - requested;
+        assert!(oldest - rounded_retained > requested);
+        let expected_retained = 0.7000000000000001;
+        let actual = oldest - expected_retained;
+        assert!(actual > 0.0 && actual < requested);
+        let plan = account.plan_fifo_sale(requested);
+        assert_eq!(plan.quantity, actual);
+        assert_eq!(plan.full_lots, 0);
+        assert_eq!(plan.retained, Some(expected_retained));
+
+        let mut trades = Vec::new();
+        let fee = account.apply_fifo_sale(plan, 16.0, 0.125, second, &mut trades);
+        assert_eq!(fee, actual * 2.0);
+        assert_eq!(account.cash, actual * 14.0);
+        assert_eq!(account.lots[0].quantity, expected_retained);
+        assert_eq!(account.lots[1].quantity, 2.0);
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].entry_time, first);
+        assert_eq!(trades[0].quantity, actual);
+    }
+
+    #[test]
     fn fifo_cannot_sell_a_quantity_too_small_to_decrement_the_first_lot() {
         let tick = DateTime::from_timestamp(0, 0).unwrap();
         let mut account = Portfolio::new(100.0);
@@ -690,9 +728,14 @@ mod fifo_tests {
         // A whole-position exit still removes both lots even when the small one
         // is not separately representable in the rounded aggregate quantity.
         let plan = account.plan_fifo_sale(account.position_quantity);
+        let rounded_position = 2_f64.powi(30);
+        assert_eq!(plan.quantity, rounded_position);
         account.apply_fifo_sale(plan, 1.0, 0.0, tick, &mut trades);
+        assert_eq!(account.cash, 100.0 + rounded_position);
         assert!(!account.has_lots());
         assert_eq!(account.position_quantity, 0.0);
         assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].quantity, rounded_position);
+        assert_eq!(trades[1].quantity, 2_f64.powi(-30));
     }
 }
