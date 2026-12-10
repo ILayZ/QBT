@@ -124,3 +124,6 @@ test, a multiple-comparison correction, or evidence of live performance.
 There is no automatic promotion. An unmodified v1 spec keeps its existing
 default v2 output and optional report-only v3 behavior. Existing artifacts v1,
 v2 and v3 still verify under their original rules.
+
+For team decisions with an independent witness and a final untouched holdout,
+use the optional [offline preregistration workflow](README-lab-prereg.md).
