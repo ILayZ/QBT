@@ -25,12 +25,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch pinned TLC
+      - name: Fetch and verify pinned TLC
+        env:
+          # Upstream v1.7.4 asset. Keep the digest equal to verification/paper-order/check.sh.
+          TLC_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          TLC_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
         run: |
           curl --fail --silent --show-error --location --max-time 45 \
             --proto '=https' --proto-redir '=https' \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
-            -o "$RUNNER_TEMP/tla2tools.jar"
+            "$TLC_URL" -o "$RUNNER_TEMP/tla2tools.jar"
+          # Fail closed: delete the jar unless its digest matches the pin.
+          if ! printf '%s  %s\n' "$TLC_SHA256" "$RUNNER_TEMP/tla2tools.jar" | sha256sum --strict --check -; then
+            rm -f -- "$RUNNER_TEMP/tla2tools.jar"
+            echo "::error::tla2tools.jar does not match the pinned SHA-256" >&2
+            exit 1
+          fi
 
       - name: Check protocol and negative controls offline
         run: |
