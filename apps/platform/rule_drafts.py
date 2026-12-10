@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 import httpx2
 from starlette.concurrency import run_in_threadpool
 
+import rule_draft_budget
+
 MAX_COMPLETION_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
 TIMEOUT = 30
@@ -69,10 +71,18 @@ class OpenAICompatibleProvider:
         self.trust_env = not loopback_http
 
     async def complete(self, system, user, *, timeout):
+        raw, _ = await self.complete_with_usage(system, user, timeout=timeout)
+        if raw is None:
+            raise ProviderError("Invalid provider response")
+        return raw
+
+    async def complete_with_usage(self, system, user, *, timeout, max_output_tokens=None):
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
+        if max_output_tokens is not None:
+            body.update(max_completion_tokens=max_output_tokens, n=1)
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
@@ -87,16 +97,57 @@ class OpenAICompatibleProvider:
                     if len(chunk) > MAX_RESPONSE_BYTES - len(data):
                         raise ProviderError("Response exceeds size limit")
                     data.extend(chunk)
-            raw = json.loads(data)["choices"][0]["message"]["content"]
-            if not isinstance(raw, str):
+            result = json.loads(data)
+            if not isinstance(result, dict):
                 raise TypeError
-            return raw
+            try:
+                raw = result["choices"][0]["message"]["content"]
+            except (TypeError, KeyError, IndexError):
+                raw = None
+            return raw if isinstance(raw, str) else None, result.get("usage")
         except httpx2.TimeoutException:
             raise TimeoutError from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise ProviderError("Provider unavailable") from None
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             raise ProviderError("Invalid provider response") from None
+
+
+class BudgetedProvider:
+    def __init__(self, provider, project_id, budget):
+        self.provider = provider
+        self.project_id = project_id
+        self.budget = budget
+
+    async def complete(self, system, user, *, timeout):
+        budget = self.budget
+        if not budget.fits(system, user):
+            raise rule_draft_budget.DraftRejected("input")
+        call_id = await run_in_threadpool(rule_draft_budget.reserve, self.project_id, budget)
+        try:
+            raw, usage = await self.provider.complete_with_usage(
+                system, user, timeout=timeout, max_output_tokens=budget.output_limit,
+            )
+        except (ProviderError, TimeoutError):
+            await run_in_threadpool(rule_draft_budget.finish, self.project_id, call_id, "failed")
+            raise
+        # Cancellation/process death leaves a charged reservation, with no retry.
+        receipt = budget.usage(usage)
+        await run_in_threadpool(rule_draft_budget.finish, self.project_id, call_id, *receipt)
+        if receipt[0] != "observed":
+            raise ProviderError("Provider usage unavailable or outside the reserved bound")
+        if raw is None:
+            raise ProviderError("Invalid provider response")
+        return raw
+
+
+def route_budget(provider, *, shared_access):
+    if not isinstance(provider, OpenAICompatibleProvider):
+        return None
+    budget = rule_draft_budget.configured_budget()
+    if shared_access and budget is None:
+        raise ValueError("Shared rule draft provider requires a durable quota")
+    return budget
 
 
 def configured_provider():

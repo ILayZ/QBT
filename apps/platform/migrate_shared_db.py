@@ -7,7 +7,7 @@ from shared import connect, require_database_role
 
 MANAGED_TABLES = (
     "qbt_accounts", "qbt_artifacts", "qbt_datasets", "qbt_object_namespace", "qbt_project_members",
-    "qbt_projects", "qbt_runs", "qbt_schema_migrations", "qbt_workers",
+    "qbt_projects", "qbt_rule_draft_calls", "qbt_runs", "qbt_schema_migrations", "qbt_workers",
 )
 RUNTIME_ROLES = ("qbt_api", "qbt_worker", "qbt_maintenance")
 
@@ -21,6 +21,11 @@ GRANTS = """
     GRANT SELECT ON qbt_accounts, qbt_projects, qbt_project_members,
                     qbt_datasets, qbt_runs, qbt_artifacts, qbt_workers TO qbt_api;
     GRANT INSERT, DELETE ON qbt_project_members TO qbt_api;
+    GRANT SELECT ON qbt_rule_draft_calls TO qbt_api;
+    GRANT INSERT (id, project_id, reserved_at, reserved_nano_usd, daily_limit_nano_usd)
+        ON qbt_rule_draft_calls TO qbt_api;
+    GRANT UPDATE (state, estimated_nano_usd, input_tokens, output_tokens, finished_at)
+        ON qbt_rule_draft_calls TO qbt_api;
     GRANT INSERT ON qbt_datasets, qbt_runs TO qbt_api;
     GRANT UPDATE (format, symbol, quote_currency, validation, source) ON qbt_datasets TO qbt_api;
     GRANT UPDATE (state, attempt, expires_at, run_progress, finished_at) ON qbt_runs TO qbt_api;
