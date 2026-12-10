@@ -94,6 +94,13 @@ _OLDEST_ACTIVE_SQL = (
 _HISTORY_SQL = _ORDER_SELECT + "WHERE o.session_id=%s ORDER BY o.client_id"
 _HISTORY_PAGE_SQL = _ORDER_SELECT + "WHERE o.session_id=%s AND o.client_id>%s ORDER BY o.client_id LIMIT %s"
 _ORDER_SQL = _ORDER_SELECT + "WHERE o.session_id=%s AND o.client_id=%s"
+# Reservation checks in queue(): literal states so agents_order_active serves them.
+_ACTIVE_EXISTS_SQL = "SELECT 1 FROM agents_order WHERE session_id=%s AND state IN " + _ACTIVE_STATES_SQL + " LIMIT 1"
+_RESERVATIONS_SQL = (
+    "SELECT coalesce(sum((quantity-filled)*limit_price) FILTER (WHERE side='buy'),0) AS buy, "
+    "coalesce(sum(quantity-filled) FILTER (WHERE side='sell'),0) AS sell "
+    "FROM agents_order WHERE session_id=%s AND state IN " + _ACTIVE_STATES_SQL
+)
 
 
 @dataclass(frozen=True)
@@ -505,8 +512,12 @@ class PaperRuntime:
                 orders = db.execute(_HISTORY_SQL, (sid,)).fetchall()
                 page = {}
             else:
-                orders = db.execute(_HISTORY_PAGE_SQL, (sid, cursor or "", limit)).fetchall()
-                page = {"next_after": orders[-1]["client_id"] if len(orders) == limit else None}
+                # One extra row proves another page exists, so an exactly
+                # full last page still reports next_after=None.
+                orders = db.execute(_HISTORY_PAGE_SQL, (sid, cursor or "", limit + 1)).fetchall()
+                more = len(orders) > limit
+                orders = orders[:limit]
+                page = {"next_after": orders[-1]["client_id"] if more else None}
             active = db.execute(_OLDEST_ACTIVE_SQL, (session["db_now"], sid)).fetchone()
             return {**session, "orders": orders, "oldest_active_order": active, **page}
 
@@ -526,16 +537,28 @@ class PaperRuntime:
 
     def order(self, session_id: str, client_id: str) -> dict | None:
         """One order in the status row shape, or None. Takes no lock."""
+        return self.order_status(session_id, client_id)["order"]
+
+    def order_status(self, session_id: str, client_id: str) -> dict:
+        """Session state plus one order (``order``, or None) from one snapshot.
+
+        Lets a caller judge an order and the session's pause state from the
+        same consistent view, as status() did. Takes no lock.
+        """
         sid, cid = _identifier(session_id), _identifier(client_id)
         with self._bounded(snapshot=True) as db:
-            self._session_snapshot(db, sid)
-            return db.execute(_ORDER_SQL, (sid, cid)).fetchone()
+            session = self._session_snapshot(db, sid)
+            return {**session, "order": db.execute(_ORDER_SQL, (sid, cid)).fetchone()}
 
     def journal(self, session_id: str, *, through_seq: int | None = None) -> list[dict]:
-        """Journal events in sequence order, optionally only up to ``through_seq``."""
+        """Journal events in sequence order, optionally only up to ``through_seq``.
+
+        Bounded like status(): one read-only snapshot, no row lock, and a
+        classified ControlPathUnavailable if a wait runs out.
+        """
         if through_seq is not None and type(through_seq) is not int:
             raise GuardError("journal sequence must be an integer")
-        with self._transaction() as db:
+        with self._bounded(snapshot=True) as db:
             return db.execute(
                 "SELECT seq,recorded_at,kind,payload FROM agents_journal WHERE session_id=%s "
                 "AND (%s::bigint IS NULL OR seq<=%s) ORDER BY seq",
@@ -693,7 +716,7 @@ class PaperRuntime:
             return True
 
     def observation_seen(self, session_id: str, observation_id: str) -> bool:
-        with self._transaction() as db:
+        with self._bounded(snapshot=True) as db:
             return self._decision(db, _identifier(session_id), _identifier(observation_id)) is not None
 
     @_exact
@@ -750,10 +773,7 @@ class PaperRuntime:
                 raise GuardError("observation identifier already has a non-executable decision")
             if session["paused"] or self._uncertain(db, sid):
                 raise GuardError("session paused or reconciliation required")
-            if db.execute(
-                "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
-                (sid, list(OPEN)),
-            ).fetchone():
+            if db.execute(_ACTIVE_EXISTS_SQL, (sid,)).fetchone():
                 raise GuardError("an active order already exists")
             if not self._fresh(session, observation.observed_at):
                 raise GuardError("observation is stale or future-dated")
@@ -782,12 +802,7 @@ class PaperRuntime:
 
     @staticmethod
     def _reservations(db, sid):
-        row = db.execute(
-            "SELECT coalesce(sum((quantity-filled)*limit_price) FILTER (WHERE side='buy'),0) AS buy, "
-            "coalesce(sum(quantity-filled) FILTER (WHERE side='sell'),0) AS sell "
-            "FROM agents_order WHERE session_id=%s AND state=ANY(%s)",
-            (sid, list(OPEN)),
-        ).fetchone()
+        row = db.execute(_RESERVATIONS_SQL, (sid,)).fetchone()
         return row["buy"], row["sell"]
 
     def dispatch_one(self, lease: Lease, venue: PaperVenue, *, only_client_id: str | None = None) -> str | None:

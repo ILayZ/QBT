@@ -29,6 +29,7 @@ CONFIG = SessionConfig("TEST", Decimal("100"), Decimal("10"))
 LEASE_TTL = 12
 POLL_SECONDS = 1.0
 CRASH_AFTER_ACCEPT = 73
+FIRST_BAR = "fake-first-bar"
 
 
 def state_dir() -> Path:
@@ -51,7 +52,7 @@ def runtime_dsn() -> str:
 
 
 def observation() -> Observation:
-    return Observation("fake-first-bar", datetime.now(timezone.utc), {"source": "synthetic closed bar", "close": "10"})
+    return Observation(FIRST_BAR, datetime.now(timezone.utc), {"source": "synthetic closed bar", "close": "10"})
 
 
 def prepare(runtime: PaperRuntime, session: str):
@@ -108,16 +109,20 @@ def _supervise_worker(runtime, directory, session, worker):
                 else:
                     runtime.heartbeat(lease, LEASE_TTL)
                 runtime.reconcile(lease, venue)
-                snapshot = runtime.status(session)
-                if not snapshot["paused"] and not snapshot["orders"]:
+                # Active state only (#277): the poll never reads terminal
+                # history. The session queues its one synthetic order once;
+                # observation_seen() replaces the old "no orders at all" check.
+                snapshot = runtime.active_status(session)
+                if (not snapshot["paused"] and not snapshot["active_orders"]
+                        and not runtime.observation_seen(session, FIRST_BAR)):
                     try:
                         runtime.queue(lease, observation(), "buy", Decimal("1"), Decimal("10"))
                     except GuardError:
                         # An operator pause between status and queue is normal.
-                        if not runtime.status(session)["paused"]:
+                        if not runtime.active_status(session)["paused"]:
                             raise
                 runtime.dispatch_one(lease, venue)
-                current = runtime.status(session)
+                current = runtime.active_status(session)
                 beat(marker, current["paused"], braked=restart_braked(current))
             except LeaseLost:
                 lease = None
@@ -180,7 +185,7 @@ def drill(runtime: PaperRuntime, directory: Path) -> dict:
     )
     fake = FakeVenue(vdb)
     require(fake.counters() == (1, 1), "expected exactly one venue fill and one submit")
-    require(runtime.status(session)["orders"][0]["state"] == "uncertain", "dispatch marker was not durable")
+    require(runtime.order(session, cid)["state"] == "uncertain", "dispatch marker was not durable")
 
     deadline = time.monotonic() + 8
     while True:
@@ -194,15 +199,15 @@ def drill(runtime: PaperRuntime, directory: Path) -> dict:
     try:
         runtime.reconcile(b, fake)
         require(runtime.dispatch_one(b, fake) is None, "restart submitted a duplicate order")
-        snap = runtime.status(session)
+        snap = runtime.order_status(session, cid)
         require(
-            snap["orders"][0]["state"] == "filled"
+            snap["order"]["state"] == "filled"
             and Decimal(str(snap["cash"])) == Decimal("90")
             and Decimal(str(snap["position"])) == Decimal("1"),
             "reconciled order or balance differs",
         )
         runtime.set_paused(session, True)
-        require(runtime.status(session)["paused"], "operator pause did not persist")
+        require(runtime.active_status(session)["paused"], "operator pause did not persist")
         try:
             obs = Observation("paused-test", datetime.now(timezone.utc), {"source": "synthetic"})
             runtime.queue(b, obs, "buy", Decimal("1"), Decimal("10"))

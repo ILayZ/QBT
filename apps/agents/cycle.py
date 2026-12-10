@@ -244,7 +244,9 @@ def run_cycle(
     dispatched = runtime.dispatch_one(lease, venue, only_client_id=cid)
     if dispatched is not None and dispatched != cid:
         raise GuardError("dispatch returned a different client order ID")
-    order = runtime.order(session_id, cid)
+    # One snapshot for the order and the pause flag, as status() gave before.
+    view = runtime.order_status(session_id, cid)
+    order = view["order"]
     if order is None:
         raise GuardError("order missing after queue")
     state = order["state"]
@@ -260,5 +262,4 @@ def run_cycle(
         return CycleResult("skipped", f"already_{state}", cid)
     if state != "queued" or dispatched is not None:
         raise GuardError("unexpected order state after dispatch")
-    paused = runtime.active_status(session_id)["paused"]
-    return CycleResult("waiting", "paused" if paused else "not_submitted", cid)
+    return CycleResult("waiting", "paused" if view["paused"] else "not_submitted", cid)

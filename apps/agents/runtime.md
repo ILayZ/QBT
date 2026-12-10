@@ -107,7 +107,7 @@ and connects with a 5-second `connect_timeout` unless the DSN sets its own.
 
 | Path | Transaction | Row lock |
 | --- | --- | --- |
-| `status`, `active_status`, `order` | read-only `REPEATABLE READ` snapshot | none |
+| `status`, `active_status`, `order`, `order_status`, `observation_seen`, `journal` | read-only `REPEATABLE READ` snapshot | none |
 | `claim`, `reconcile` (including the TTL cancel), `reconcile_balances` | bounded | session row |
 | `operator_cancel_order` / `cancel_order` (both transactions) | bounded | session row |
 | `operator_set_paused` (unchanged bounds) | bounded | session row |
@@ -118,7 +118,10 @@ holds the session row across its venue request. Fenced writes still lock the
 session row exactly as before, so lease fencing, pause/dispatch
 serialization and monotonic reconciliation are unchanged. Dispatch, queueing,
 decisions, model reservations, heartbeat, release and operator
-reconcile/resolve keep their existing transactions.
+reconcile/resolve keep their existing transactions. `journal()` (and so
+`op journal`) is bounded the same way: an export that waits past the bounds
+exits 3 and can be retried, for example with `--through-seq` to stop at a
+recorded checkpoint.
 
 A wait that runs out raises a `ControlPathUnavailable` subclass from
 `apps.agents.runtime`, chained to the psycopg error:
@@ -142,16 +145,26 @@ retries on its next poll.
 
 ### Active orders and paged order history
 
-Polling (`paper_poll.poll_once` and `cycle.run_cycle`) reads
-`active_status()`, whose `active_orders` holds only queued, uncertain and open
-orders in the `status()["orders"]` row shape, and looks up its own order with
-`order(session_id, client_id)`. The partial index `agents_order_active`
-(applied by `initialize()`) serves those reads, the oldest-active-order age,
-reservation checks and the reconciliation scan, so their cost does not grow
-with terminal history. `status()` without arguments still returns every order.
-For long histories, page with `status(session_id, limit=N, after=cursor)`
-(1–1000 orders by client ID); the result adds `next_after`, the cursor for
-the next page, or null on the last page. The operator command exposes it as
+Polling (`paper_poll.poll_once`, `cycle.run_cycle` and the fake staging
+supervisor's poll loop) reads `active_status()`, whose `active_orders` holds
+only queued, uncertain and open orders in the `status()["orders"]` row shape,
+and looks up its own order with `order(session_id, client_id)` or
+`order_status(session_id, client_id)`, which returns the session state and
+that order (`order`) from one snapshot. None of them reads terminal history;
+the supervisor's staging drill also checks its order by client ID. The
+partial index `agents_order_active` (applied by `initialize()`) serves those
+reads, the oldest-active-order age, `queue()`'s active-order and reservation
+checks and the reconciliation scan, so their cost does not grow with terminal
+history. Every query meant to use it names the active states as a literal
+(`state IN ('queued','uncertain','open')`), never a bound parameter, so the
+planner can prove the index predicate even for a generic prepared-statement
+plan; the growth tests assert these plans, including under
+`plan_cache_mode = force_generic_plan`. `status()` without arguments still
+returns every order (the operator `status` command and supervisor `status`
+action). For long histories, page with `status(session_id, limit=N,
+after=cursor)` (1–1000 orders by client ID); the result adds `next_after`,
+the cursor for the next page, or null on the last page, including a last page
+that is exactly full (the query probes one row past the page). The operator command exposes it as
 `op status --limit N [--after CLIENT_ORDER_ID]`. `op journal --through-seq`
 now reads only events up to that sequence.
 

@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -1133,6 +1134,23 @@ class ControlPathBoundsTests(unittest.TestCase):
             return db.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params).fetchone()[
                 "QUERY PLAN"][0]["Plan"]
 
+    def explain_generic(self, sql, params):
+        # A server-side prepared statement under force_generic_plan: the
+        # planner must prove the partial-index predicate without seeing
+        # parameter values, as for any reused prepared statement.
+        numbered, n = sql, 0
+        while "%s" in numbered:
+            n += 1
+            numbered = numbered.replace("%s", f"${n}", 1)
+        from psycopg import sql as pgsql
+
+        with self.runtime._transaction() as db:
+            db.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            db.execute("PREPARE plan_probe AS " + numbered)
+            execute = pgsql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE plan_probe({})").format(
+                pgsql.SQL(",").join(pgsql.Literal(value) for value in params))
+            return db.execute(execute).fetchone()["QUERY PLAN"][0]["Plan"]
+
     # Contended locks ---------------------------------------------------
 
     def test_status_reads_do_not_wait_for_the_session_row_lock(self):
@@ -1199,6 +1217,30 @@ class ControlPathBoundsTests(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, QueryCanceled)
         self.assertEqual(caught.exception.reason, "statement_timeout")
 
+    def test_journal_reads_are_bounded_and_classified(self):
+        from psycopg.errors import QueryCanceled
+
+        self.open_order()
+        with self.runtime._transaction() as blocker:
+            blocker.execute("LOCK TABLE agents_journal IN ACCESS EXCLUSIVE MODE")
+            with (
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "5s"),
+                patch("apps.agents.runtime._CONTROL_STATEMENT_TIMEOUT", "50ms"),
+                self.assertRaises(StatementWaitTimeout) as caught,
+            ):
+                self.runtime.journal(self.sid)
+            with (
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"),
+                patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+            ):
+                self.assertEqual(operator.main(["--session", self.sid, "--confirm-paper-only", "journal"]), 3)
+        self.assertIsInstance(caught.exception.__cause__, QueryCanceled)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("DatabaseLockTimeout (lock_timeout, retryable)", err.getvalue())
+        # Once the table is free the same read succeeds.
+        self.assertIn("dispatch_marked", self.kinds())
+
     def test_operator_cli_reports_bounded_waits_as_retryable_exit_3(self):
         cid = self.queue()
         self.runtime.release(self.lease)
@@ -1232,6 +1274,9 @@ class ControlPathBoundsTests(unittest.TestCase):
             "status": lambda: dead.status(self.sid),
             "active_status": lambda: dead.active_status(self.sid),
             "order": lambda: dead.order(self.sid, "missing"),
+            "order_status": lambda: dead.order_status(self.sid, "missing"),
+            "observation_seen": lambda: dead.observation_seen(self.sid, "missing"),
+            "journal": lambda: dead.journal(self.sid),
             "claim": lambda: dead.claim(self.sid, "worker-two"),
             "cancel": lambda: dead.operator_cancel_order(self.lease, "missing", operator="ops"),
             "reconcile": lambda: dead.reconcile(self.lease, self.venue),
@@ -1344,6 +1389,28 @@ class ControlPathBoundsTests(unittest.TestCase):
             oldest = list(_plan_nodes(self.explain(module._OLDEST_ACTIVE_SQL,
                                                    (datetime.now(timezone.utc), sid))))
             self.assertIn("agents_order_active", [n.get("Index Name") for n in oldest])
+            # queue()'s active-order and reservation checks use the same
+            # literal states, so the partial index serves them too.
+            for name in ("_ACTIVE_EXISTS_SQL", "_RESERVATIONS_SQL"):
+                for explain in (self.explain, self.explain_generic):
+                    with self.subTest(query=name, plan=explain.__name__, history=sid == large):
+                        check = list(_plan_nodes(explain(getattr(module, name), (sid,))))
+                        self.assertIn("agents_order_active", [n.get("Index Name") for n in check])
+                        self.assertNotIn(("Seq Scan", "agents_order"),
+                                         [(n["Node Type"], n.get("Relation Name")) for n in check])
+                        for scan in (n for n in check if n.get("Relation Name") == "agents_order"):
+                            self.assertLessEqual(scan["Actual Rows"], 1)
+                            self.assertEqual(scan.get("Rows Removed by Filter", 0), 0)
+            for sql in (module._ACTIVE_ORDERS_SQL, module._OLDEST_ACTIVE_SQL):
+                params = (sid,) if sql is module._ACTIVE_ORDERS_SQL else (datetime.now(timezone.utc), sid)
+                generic = list(_plan_nodes(self.explain_generic(sql, params)))
+                self.assertIn("agents_order_active", [n.get("Index Name") for n in generic])
+        # Control: the parameterized state=ANY(%s) form these checks used to
+        # have cannot use the partial index once the plan is generic.
+        old = list(_plan_nodes(self.explain_generic(
+            "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
+            (large, list(module.OPEN)))))
+        self.assertNotIn("agents_order_active", [n.get("Index Name") for n in old])
         # Buffers touched stay flat while history grows by HISTORY rows.
         self.assertLessEqual(cost[large], cost[small] + 4, cost)
 
@@ -1388,6 +1455,62 @@ class ControlPathBoundsTests(unittest.TestCase):
         unpaged = json.loads(out.getvalue())
         self.assertEqual(len(unpaged["orders"]), self.HISTORY + 1)
         self.assertNotIn("next_after", unpaged)
+
+    def test_exactly_full_last_history_page_has_no_cursor(self):
+        self.add_history(self.sid, 4)
+        expected = [o["client_id"] for o in self.runtime.status(self.sid)["orders"]]
+        self.assertEqual(len(expected), 4)
+        whole = self.runtime.status(self.sid, limit=4)
+        self.assertEqual([o["client_id"] for o in whole["orders"]], expected)
+        self.assertIsNone(whole["next_after"])
+        first = self.runtime.status(self.sid, limit=2)
+        self.assertEqual(first["next_after"], expected[1])
+        last = self.runtime.status(self.sid, limit=2, after=first["next_after"])
+        self.assertEqual([o["client_id"] for o in last["orders"]], expected[2:])
+        self.assertIsNone(last["next_after"])
+        short = self.runtime.status(self.sid, limit=3, after=expected[0])
+        self.assertEqual(([o["client_id"] for o in short["orders"]], short["next_after"]), (expected[1:], None))
+        self.assertEqual(self.runtime.status(self.sid, limit=5)["next_after"], None)
+
+    def test_staging_supervisor_poll_never_reads_full_order_history(self):
+        import tempfile
+
+        from apps.agents.deploy import supervisor
+
+        session = uuid4().hex
+        supervisor.prepare(self.runtime, session)
+        self.add_history(session, self.HISTORY)
+
+        class ThreePolls:
+            def __init__(self):
+                self.polls = 0
+
+            def is_set(self):
+                return self.polls >= 3
+
+            def set(self):
+                self.polls = 3
+
+            def wait(self, _seconds):
+                self.polls += 1
+
+        beats = []
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(supervisor, "Event", ThreePolls),
+            patch.object(supervisor.signal, "signal"),
+            patch.object(supervisor, "beat", side_effect=lambda _path, paused, braked: beats.append((paused, braked))),
+            patch.object(self.runtime, "status", side_effect=AssertionError("supervisor read full order history")),
+        ):
+            supervisor.supervise(self.runtime, Path(directory), session)
+        # Every poll reported healthy; the one synthetic order was queued and
+        # filled once and not re-queued after it left the active set.
+        self.assertEqual(beats, [(False, False)] * 3)
+        queued = [e for e in self.runtime.journal(session) if e["kind"] == "queued"]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["payload"]["observation_id"], supervisor.FIRST_BAR)
+        self.assertEqual(self.runtime.order(session, queued[0]["payload"]["client_order_id"])["state"], "filled")
+        self.assertEqual(self.runtime.active_status(session)["active_orders"], [])
 
     def test_poll_and_cycle_never_read_full_order_history(self):
         from apps.agents.paper_poll import poll_once
