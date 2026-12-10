@@ -4,4 +4,4 @@ psycopg[binary]>=3.3.9,<4
 psycopg-pool>=3.3.3,<4
 boto3>=1.44.19,<2
 prometheus-client>=0.26.0,<1
-httpx2>=2.18.0,<3
+httpx2>=2.18.1,<3
