@@ -6,6 +6,17 @@ updates:
       interval: weekly
     target-branch: develop
     groups:
+      # Arrow and Parquet share Rust types; put this before the catch-all.
+      arrow-parquet:
+        applies-to: version-updates
+        patterns:
+          - arrow
+          - "arrow-*"
+          - parquet
+        update-types:
+          - major
+          - minor
+          - patch
       cargo-minor-patch:
         patterns:
           - "*"

@@ -171,6 +171,10 @@ or verify its cost — see the image vulnerability policy above and #321
 for the offline evidence check; a real scanner/release rehearsal
 remains a separate step for the release maintainer.
 
+For a manual, offline pass over normalized evidence before sign-off, see the
+[image scan evidence validator](image-scan-evidence.md). This tool does not
+replace scanning or the maintainer's release review.
+
 ## Pinned inputs
 
 Every workflow, not only Release, references actions by full 40-character
