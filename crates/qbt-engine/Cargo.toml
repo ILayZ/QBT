@@ -8,7 +8,7 @@ license.workspace = true
 # Data handling
 csv = "1.4"
 arrow-array = "59"
-arrow-cast = "59"
+arrow-cast = "60"
 arrow-schema = "59"
 parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd", "flate2-rust_backend", "lz4", "brotli"] }
 serde = { version = "1.0", features = ["derive"] }
