@@ -16,7 +16,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .venue_contract import OrderIntent, VenueOrder, VenueRejected, VenueSubmissionExpired, VenueUnavailable
+from .venue_contract import (
+    OrderIntent,
+    VenueOrder,
+    VenueOrderReportUnusable,
+    VenueRejected,
+    VenueSubmissionExpired,
+    VenueUnavailable,
+)
 
 _PAPER = "https://paper-api.alpaca.markets"
 _DATA = "https://data.alpaca.markets"
@@ -406,7 +413,16 @@ class AlpacaPaper:
             self._account()
         raw = self._api("GET", "/v2/orders:by_client_order_id",
                         query={"client_order_id": client_order_id}, allowed=(200, 404))
-        return None if raw is None else _parse_order(raw, client_order_id, symbol)
+        if raw is None:
+            return None
+        try:
+            return _parse_order(raw, client_order_id, symbol)
+        except VenueUnavailable:
+            # Positive evidence of the ID is useful to the resolved-order watch
+            # even when the response is unfit for applying an order update.
+            if self.paper_account_id is not None and raw.get("client_order_id") == client_order_id:
+                raise VenueOrderReportUnusable("Unusable Alpaca report for the requested paper order") from None
+            raise
 
     def cancel(self, client_order_id: str, symbol: str) -> VenueOrder:
         order = self.lookup(client_order_id, symbol)

@@ -7,16 +7,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
+from apps.agents.alpaca import AlpacaPaper, ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
 from apps.agents.deploy.poll_fixture import update_heartbeat
 from apps.agents.deploy.supervisor import healthy
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
@@ -116,6 +117,163 @@ class PaperRecoveryTests(TestCase):
         )
         self.rt.dispatch_one(self.lease, self.venue)
         self.venue.calls.clear()
+
+    def resolve_preparation(self, name):
+        cid = self.rt.queue(
+            self.lease, Observation(name, datetime.now(timezone.utc), {}), "buy", D(2), D(100),
+        )
+        transact = self.rt._transaction
+        started = False
+
+        @contextmanager
+        def stop_after_prepare():
+            nonlocal started
+            if started:
+                raise RuntimeError("interrupted after durable preparation")
+            started = True
+            with transact() as conn:
+                yield conn
+
+        with patch.object(self.rt, "_transaction", stop_after_prepare):
+            with self.assertRaisesRegex(RuntimeError, "interrupted after durable preparation"):
+                self.rt.dispatch_one(self.lease, self.venue)
+        self.rt.set_paused(self.sid, True)
+        self.rt.operator_resolve_unsent(self.lease, cid, operator="test-operator")
+        self.rt.set_paused(self.sid, False)
+        return cid
+
+    def test_poll_automatically_quarantines_late_resolved_report_without_model_or_ledger_change(self):
+        cid = self.resolve_preparation("prepared-then-resolved")
+        hold = Hold()
+        self.assertEqual(self.poll(hold).reason, "policy_hold")
+        self.assertEqual(self.venue.calls, ["lookup", "balances"])
+        watches = [event for event in self.rt.journal(self.sid) if event["kind"] == "resolved_unsent_watch"]
+        self.assertEqual(watches[-1]["payload"]["outcome"], "resolved_unsent_no_report")
+
+        # A successor respects the last committed watch result.
+        self.rt.release(self.lease)
+        self.rt = PaperRuntime(DSN)
+        self.lease = self.rt.claim(self.sid, "worker-two")
+        self.venue.order = VenueOrder(cid, "AAPL", "filled", D(2), D(100), "unexpected")
+        self.venue.calls.clear()
+        self.poll(hold)
+        self.assertNotIn("lookup", self.venue.calls)
+        with self.rt._transaction() as db:
+            db.execute(
+                "UPDATE agents_journal SET recorded_at=clock_timestamp()-interval '16 minutes' "
+                "WHERE session_id=%s AND kind='resolved_unsent_watch'", (self.sid,),
+            )
+
+        before = self.rt.status(self.sid)
+        model_calls = hold.calls
+        self.venue.calls.clear()
+        self.rt.release(self.lease)
+        events = []
+        self.assertEqual(run_polls(
+            self.rt, self.sid, self.venue, self.source, hold, max_weight=D("0.5"),
+            ticks=1, interval_seconds=60, emit=lambda line: events.append(json.loads(line)),
+        ), 0)
+        self.assertEqual([(event["event"], event["reason"]) for event in events],
+                         [("tick_result", "venue_mismatch")])
+        self.lease = self.rt.claim(self.sid, "verify-quarantine")
+        self.assertEqual(self.venue.calls, ["lookup"])
+        self.assertEqual(hold.calls, model_calls)
+        after = self.rt.status(self.sid)
+        self.assertEqual(after["pause_reason"], "venue_mismatch")
+        self.assertEqual((after["cash"], after["position"], after["orders"]),
+                         (before["cash"], before["position"], before["orders"]))
+        watch = self.rt.journal(self.sid)[-1]
+        self.assertEqual(
+            watch["payload"], {"version": 1, "client_order_id": cid, "outcome": "unexpected_venue_report"},
+        )
+
+        self.venue.calls.clear()
+        self.assertEqual(self.poll(hold).reason, "venue_mismatch")
+        self.assertEqual(self.venue.calls, [])
+        with self.assertRaises(GuardError):
+            self.rt.set_paused(self.sid, False)
+
+    def test_poll_quarantines_matching_alpaca_id_with_unusable_report(self):
+        cid = self.resolve_preparation("prepared-for-alpaca-watch")
+        account_id = self.venue.paper_account_id
+        requests = []
+
+        def transport(method, url, _headers, body):
+            endpoint = urlsplit(url)
+            self.assertEqual((method, endpoint.scheme, endpoint.netloc, body),
+                             ("GET", "https", "paper-api.alpaca.markets", None))
+            requests.append(endpoint.path)
+            if endpoint.path == "/v2/account":
+                return 200, json.dumps({"id": account_id}).encode()
+            self.assertEqual(endpoint.path, "/v2/orders:by_client_order_id")
+            self.assertEqual(parse_qs(endpoint.query), {"client_order_id": [cid]})
+            return 200, json.dumps({"client_order_id": cid, "symbol": "MSFT"}).encode()
+
+        self.venue = AlpacaPaper("fixture-key", "fixture-secret", transport=transport,
+                                 expected_account_id=account_id)
+        before = self.rt.status(self.sid)
+        hold = Hold()
+        self.assertEqual(self.poll(hold).reason, "venue_mismatch")
+        self.assertEqual(requests, ["/v2/account", "/v2/orders:by_client_order_id"])
+        self.assertEqual(hold.calls, 0)
+        after = self.rt.status(self.sid)
+        self.assertEqual((after["cash"], after["position"], after["orders"]),
+                         (before["cash"], before["position"], before["orders"]))
+        watch = self.rt.journal(self.sid)[-1]
+        self.assertEqual(watch["kind"], "resolved_unsent_watch")
+        self.assertEqual(watch["payload"]["outcome"], "unexpected_venue_report")
+
+    def test_tombstone_watch_bounds_lookups_and_ignores_expired(self):
+        ancient = self.resolve_preparation("aged")
+        first = self.resolve_preparation("first-recent")
+        second = self.resolve_preparation("second-recent")
+        with self.rt._transaction() as db:
+            db.execute(
+                "UPDATE agents_journal SET recorded_at=clock_timestamp()-interval '25 hours' "
+                "WHERE session_id=%s AND kind='dispatch_unmarked' AND payload->>'client_order_id'=%s",
+                (self.sid, ancient),
+            )
+        watched = []
+
+        def unavailable(cid, symbol):
+            self.assertEqual(symbol, "AAPL")
+            watched.append(cid)
+            raise VenueUnavailable("private errors are not logged")
+
+        with patch.object(self.venue, "lookup", side_effect=unavailable):
+            self.poll(Hold())
+            self.assertEqual(watched, [first])
+            self.poll(Hold())
+            self.assertEqual(watched, [first, second])
+            self.poll(Hold())
+        self.assertEqual(watched, [first, second])
+        self.assertFalse(self.rt.status(self.sid)["paused"])
+        watches = [event["payload"] for event in self.rt.journal(self.sid) if event["kind"] == "resolved_unsent_watch"]
+        self.assertEqual([event["outcome"] for event in watches], ["lookup_unavailable", "lookup_unavailable"])
+        self.assertNotIn("private errors", str(watches))
+
+    def test_active_reconciliation_precedes_unavailable_tombstone_and_poll_stays_paused(self):
+        resolved = self.resolve_preparation("resolved-before-active")
+        self.open_order()
+        active = self.venue.order.client_order_id
+        self.rt.set_paused(self.sid, True)
+        lookup = self.venue.lookup
+        self.venue.settle_during_lookup = True
+
+        def observe(cid, symbol):
+            if cid == resolved:
+                self.assertEqual(self.rt.active_status(self.sid)["position"], D(2))
+                self.venue.calls.append("watch")
+                raise VenueUnavailable("late report lookup timed out")
+            self.assertEqual(cid, active)
+            return lookup(cid, symbol)
+
+        hold = Hold()
+        with patch.object(self.venue, "lookup", side_effect=observe):
+            self.assertEqual(self.poll(hold).reason, "paused")
+        self.assertEqual(self.venue.calls, ["lookup", "watch"])
+        self.assertEqual(hold.calls, 0)
+        self.assertEqual(self.rt.status(self.sid)["pause_reason"], "operator")
 
     def test_fill_reconciles_before_latest_balance_read(self):
         self.open_order()
@@ -460,7 +618,9 @@ class PollHeartbeatTests(TestCase):
     def test_any_tick_result_renews_heartbeat_and_no_payload_is_recorded(self):
         with tempfile.TemporaryDirectory() as work:
             marker = Path(work) / "heartbeat.json"
-            for reason in ("policy_hold", "market_closed", "provider_failure", "other_reason", "paused"):
+            for reason in (
+                "policy_hold", "market_closed", "provider_failure", "other_reason", "paused", "venue_mismatch",
+            ):
                 update_heartbeat(marker, {
                     "event": "tick_result",
                     "reason": reason,
@@ -468,6 +628,6 @@ class PollHeartbeatTests(TestCase):
                 })
                 doc = json.loads(marker.read_text())
                 self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked"})
-                self.assertEqual(doc["paused"], reason == "paused")
+                self.assertEqual(doc["paused"], reason in {"paused", "venue_mismatch"})
             update_heartbeat(marker, {"event": "tick_error", "error_class": "VenueUnavailable"})
             self.assertFalse(marker.exists())

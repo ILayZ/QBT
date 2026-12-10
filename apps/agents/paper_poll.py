@@ -62,7 +62,11 @@ def poll_once(
             if matched and not restart_braked(session):
                 # Verification makes manual resume possible; never auto-resume.
                 return CycleResult("waiting", "balance_reconciled")
-        return CycleResult("waiting", "repeated_failures" if restart_braked(session) else "paused")
+        if restart_braked(session):
+            return CycleResult("waiting", "repeated_failures")
+        if session["pause_reason"] == "venue_mismatch":
+            return CycleResult("waiting", "venue_mismatch")
+        return CycleResult("waiting", "paused")
     if pending:
         return CycleResult("waiting", "outbox_or_order_pending")
     try:
