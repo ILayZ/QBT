@@ -6,13 +6,16 @@ Run from anywhere: ``python scripts/check_ci_pins.py``. Standard library only.
 Checks:
 - every remote ``uses:`` in .github/workflows and .github/actions is a full
   40-character commit SHA followed by a ``# vX.Y.Z`` comment (see BRANCH_PINS
-  for actions that publish no release tags);
+  for actions that publish no release tags: those are pinned to a commit in
+  the named branch's history with a ``# <branch> YYYY-MM-DD`` comment, so a
+  stale pin is visible);
 - workflow service/container images and Dockerfile base and syntax images are
   pinned by digest, and the CI PostgreSQL service matches compose.yaml;
 - the TLC jar is verified in CI with the same SHA-256 as the offline runner;
 - each supported deployment's requirements.txt is fully covered by a hashed
-  pip-compile lock, CI installs that lock with --require-hashes and audits it,
-  and Dependabot maintains it.
+  pip-compile lock whose versions satisfy the source specifiers, CI installs
+  that lock with ``pip install --require-hashes`` and separately audits it with
+  pip-audit, and Dependabot watches its source ranges.
 """
 
 from __future__ import annotations
@@ -23,8 +26,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Actions without release tags. Their SHA is refreshed manually from the named branch.
-BRANCH_PINS = {"dtolnay/rust-toolchain": "stable"}
+# Actions without release tags. Their SHA is refreshed manually from the named
+# branch; only commits in that branch's history are kept by the upstream.
+BRANCH_PINS = {"dtolnay/rust-toolchain": "master"}
 
 # (requirements.txt, hashed lock) for each supported deployment.
 LOCKS = [
@@ -80,8 +84,8 @@ def check_actions() -> None:
                 continue
             expected = BRANCH_PINS.get(pinned["action"])
             if expected is not None:
-                if comment != expected:
-                    fail(where, f"{ref} must carry the comment '# {expected}'")
+                if not re.fullmatch(rf"{re.escape(expected)} \d{{4}}-\d{{2}}-\d{{2}}", comment):
+                    fail(where, f"{ref} must carry the comment '# {expected} YYYY-MM-DD'")
             elif not VERSION_COMMENT.match(comment):
                 fail(where, f"{ref} needs a trailing '# vX.Y.Z' version comment")
 
@@ -132,7 +136,7 @@ def check_tlc() -> None:
     runner = (ROOT / "verification/paper-order/check.sh").read_text()
     ci = re.search(r"TLC_SHA256:\s*([0-9a-f]{64})\b", workflow)
     url = re.search(r"TLC_URL:\s*(\S+)", workflow)
-    local = re.search(r"'([0-9a-f]{64})'", runner)
+    local = re.search(r"^tlc_sha256='([0-9a-f]{64})'$", runner, re.M)
     if not ci or not url or not local:
         fail("paper-order-verification.yml", "TLC_URL, TLC_SHA256 or the runner digest is missing")
         return
@@ -148,16 +152,94 @@ def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def requirement_names(path: Path) -> set[str]:
-    names = set()
-    for line in path.read_text().splitlines():
+VERSION = re.compile(
+    r"^(?P<release>\d+(?:\.\d+)*)(?:(?P<phase>a|b|rc)(?P<pre>\d+))?"
+    r"(?:\.post(?P<post>\d+))?(?:\.dev(?P<dev>\d+))?$"
+)
+SPECIFIER = re.compile(r"^(?P<op>~=|==|!=|<=|>=|<|>)\s*(?P<version>[0-9][0-9a-z.]*(?:\.\*)?)$")
+
+
+def release(text: str) -> tuple[int, ...]:
+    parts = [int(part) for part in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def version_key(text: str) -> tuple | None:
+    """Sort key for the PEP 440 subset used in this repository; None if unsupported."""
+    match = VERSION.match(text)
+    if not match:
+        return None
+    if match["phase"]:
+        pre = ("a", "b", "rc").index(match["phase"]), int(match["pre"])
+    elif match["dev"] and not match["post"]:
+        pre = -1, 0  # X.devN sorts before X.aN
+    else:
+        pre = 3, 0
+    post = int(match["post"]) if match["post"] else -1
+    dev = int(match["dev"]) if match["dev"] else float("inf")
+    return release(match["release"]), pre, post, dev
+
+
+def satisfies(version: str, op: str, bound: str) -> bool | None:
+    """Whether ``version`` satisfies ``op bound``; None if either is unsupported."""
+    key = version_key(version)
+    if key is None:
+        return None
+    if bound.endswith(".*"):
+        if op not in {"==", "!="} or version_key(bound[:-2]) is None:
+            return None
+        prefix = tuple(int(part) for part in bound[:-2].split("."))
+        full = tuple(int(part) for part in VERSION.match(version)["release"].split("."))
+        full += (0,) * max(0, len(prefix) - len(full))
+        return (full[: len(prefix)] == prefix) == (op == "==")
+    other = version_key(bound)
+    if other is None:
+        return None
+    if op == "~=":
+        head = bound.split(".")[:-1]
+        if not head:
+            return None
+        return key >= other and satisfies(version, "==", ".".join(head) + ".*")
+    return {
+        "==": key == other, "!=": key != other, "<=": key <= other,
+        ">=": key >= other, "<": key < other, ">": key > other,
+    }[op]
+
+
+def requirements(path: Path) -> dict[str, list[str]]:
+    """Map each requirement name to its specifiers, e.g. ['>=2.3.0', '<3']."""
+    found: dict[str, list[str]] = {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
         line = line.split("#", 1)[0].strip()
         if not line or line.startswith("-"):
             continue
-        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
-        if match:
-            names.add(normalize(match[1]))
-    return names
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*?)\s*(;.*)?$", line)
+        if not match:
+            fail(f"{rel(path)}:{number}", f"cannot parse requirement {line!r}")
+            continue
+        if match[3]:
+            # Lock checks assume one target environment; evaluate markers before relying on them.
+            fail(f"{rel(path)}:{number}", "environment markers are not supported by check_ci_pins.py")
+        specs = [spec.strip() for spec in match[2].split(",") if spec.strip()]
+        found.setdefault(normalize(match[1]), []).extend(specs)
+    return found
+
+
+def install_lines(workflows: str, lock: str) -> tuple[bool, bool]:
+    """Whether a non-comment workflow line installs ``lock`` with hashes, and whether one audits it."""
+    target = rf"-r\s+{re.escape(lock)}(?:\s|$)"
+    installs = audits = False
+    for line in workflows.splitlines():
+        line = line.strip()
+        if line.startswith("#") or not re.search(target, line):
+            continue
+        if re.search(r"\bpip-audit\b", line):
+            audits = audits or "--require-hashes" in line
+        elif re.search(r"(?:^|\s|/)(?:pip3?|-m pip) install\b", line) and "--require-hashes" in line:
+            installs = True
+    return installs, audits
 
 
 def check_locks() -> None:
@@ -172,12 +254,14 @@ def check_locks() -> None:
         if "pip-compile" not in text or "--generate-hashes" not in text:
             fail(lock, "is not a pip-compile --generate-hashes lock")
         pinned: dict[str, bool] = {}
+        versions: dict[str, str] = {}
         current = None
         for line in text.splitlines():
-            match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==\S+", line)
+            match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", line)
             if match:
                 current = normalize(match[1])
                 pinned[current] = False
+                versions[current] = match[2]
             elif current and "--hash=sha256:" in line:
                 pinned[current] = True
             elif not line.startswith(" "):
@@ -185,13 +269,25 @@ def check_locks() -> None:
         for name, hashed in pinned.items():
             if not hashed:
                 fail(lock, f"{name} has no hash")
-        missing = requirement_names(ROOT / source) - set(pinned)
+        wanted = requirements(ROOT / source)
+        missing = set(wanted) - set(pinned)
         if missing:
             fail(lock, f"does not pin {sorted(missing)} from {source}; regenerate it")
-        if not re.search(rf"--require-hashes[^\n]*-r {re.escape(lock)}", workflows):
-            fail(lock, "no workflow installs or audits it with --require-hashes")
-        if not re.search(rf"pip-audit[^\n]*-r {re.escape(lock)}", workflows):
-            fail(lock, "is not audited with pip-audit in CI")
+        for name, specs in sorted(wanted.items()):
+            if name not in versions:
+                continue
+            for spec in specs:
+                parsed = SPECIFIER.match(spec)
+                ok = parsed and satisfies(versions[name], parsed["op"], parsed["version"])
+                if ok is None or not parsed:
+                    fail(lock, f"cannot compare {name}=={versions[name]} with {spec!r} from {source}")
+                elif not ok:
+                    fail(lock, f"{name}=={versions[name]} does not satisfy {spec} from {source}; regenerate it")
+        installs, audits = install_lines(workflows, lock)
+        if not installs:
+            fail(lock, "no workflow installs it with pip install --require-hashes")
+        if not audits:
+            fail(lock, "is not audited with pip-audit --require-hashes in CI")
         directory = "/" + str(Path(lock).parent)
         if not re.search(rf"package-ecosystem: pip\s+directory: {re.escape(directory)}\s", dependabot):
             fail(".github/dependabot.yml", f"pip updates for {directory} are not configured")

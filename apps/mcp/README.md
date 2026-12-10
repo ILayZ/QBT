@@ -21,8 +21,14 @@ docker run --rm -v "$PWD/apps/mcp:/w" -w /w python:3.12-slim-bookworm \
     --output-file=requirements.lock requirements.txt'
 ```
 
-Dependabot updates the lock and the ranges weekly. `python scripts/check_ci_pins.py`
-fails when the lock no longer covers `requirements.txt`.
+Dependabot proposes weekly updates to the ranges in `requirements.txt` only; it
+does not regenerate `requirements.lock`. Whoever changes `requirements.txt`,
+including by merging a Dependabot pull request, regenerates the lock in the same
+pull request with the command above. `python scripts/check_ci_pins.py` fails
+when the lock misses a package from `requirements.txt` or pins a version outside
+its range, so a raised minimum cannot merge with a stale lock. Locked versions
+that are still inside the ranges change only when the lock is regenerated, for
+example when `pip-audit` in CI reports an advisory.
 
 The MCP client launches the server over stdio. Configure a client that accepts `mcpServers` with the following entry.
 

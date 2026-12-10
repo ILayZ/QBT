@@ -26,7 +26,9 @@ updates:
           - minor
           - patch
 
-  # Updates requirements.lock (hashed, pip-compile) alongside the version ranges.
+  # Updates the version ranges in requirements.txt only. Dependabot treats a file
+  # as pip-compile output only when it is a .txt compiled from a matching .in, so
+  # it does not regenerate requirements.lock; see apps/mcp/README.md.
   - package-ecosystem: pip
     directory: /apps/mcp
     schedule:

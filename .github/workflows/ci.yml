@@ -63,7 +63,9 @@ jobs:
           python-version: '3.12'
 
       - name: Check workflow pins and lock coverage
-        run: python scripts/check_ci_pins.py
+        run: |
+          python scripts/check_ci_pins.py
+          python -m unittest discover -s scripts -p 'test_check_ci_pins.py' -v
 
       - name: Audit locked Python dependencies
         run: |
@@ -112,8 +114,9 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
