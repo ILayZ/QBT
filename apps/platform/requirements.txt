@@ -1,5 +1,5 @@
 fastapi>=0.165.2,<1
-uvicorn>=0.55.0,<1
+uvicorn>=0.56.0,<1
 psycopg[binary]>=3.3.9,<4
 psycopg-pool>=3.3.3,<4
 boto3>=1.44.19,<2
