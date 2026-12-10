@@ -101,7 +101,7 @@ dependencies = [
  "ahash",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "chrono",
  "half",
  "hashbrown",
@@ -132,7 +132,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-data",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "arrow-select",
  "atoi",
  "base64",
@@ -150,7 +150,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aee86955e4b574e821fd64d65bd9bf41c2c61b863750671ecb38c75fa56de5d"
 dependencies = [
  "arrow-buffer",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "half",
  "num-integer",
  "num-traits",
@@ -165,7 +165,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "arrow-select",
  "flatbuffers",
 ]
@@ -179,7 +179,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "arrow-select",
 ]
 
@@ -188,6 +188,12 @@ name = "arrow-schema"
 version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56aa009563c7100bafca7f0c4259b9ae83a439d676a6314b3a8c96f12a92f51"
+
+[[package]]
+name = "arrow-schema"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 
 [[package]]
 name = "arrow-select"
@@ -199,7 +205,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "num-traits",
 ]
 
@@ -991,7 +997,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-data",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 59.3.3",
  "arrow-select",
  "base64",
  "brotli",
@@ -1148,7 +1154,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-cast",
- "arrow-schema",
+ "arrow-schema 60.2.0",
  "chrono",
  "csv",
  "parquet",
