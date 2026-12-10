@@ -161,8 +161,11 @@ database-level tenant isolation: the API still enforces project access.
    dedicated platform database and instance. It creates cluster-wide role names
    once, revokes default public database privileges, and transfers ownership of
    existing QBT tables without moving rows or object references. It intentionally
-   fails if any role already exists. Do not apply it to a shared PostgreSQL
-   cluster or to the separate paper-agent database.
+   fails if any role already exists. The SQL rolls back on failure, including
+   role creation. If provisioning succeeded but password setup was interrupted,
+   resume password setup without rerunning the SQL. Do not drop existing roles
+   to force provisioning. Do not apply it to a shared PostgreSQL cluster or to
+   the separate paper-agent database.
 2. With the API and worker stopped, build the image, start PostgreSQL and
    provision roles through the PostgreSQL admin. For the default Compose names:
 

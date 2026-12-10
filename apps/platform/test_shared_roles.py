@@ -17,6 +17,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 import api
+import object_storage as storage
 from migrate_shared_db import migrate
 from shared import LOCAL_PROJECT_ID, connect, initialize_runtime
 from test_migrations import scratch_database
@@ -125,10 +126,14 @@ def test_shared_database_role_lifecycle(old_fixture):
                 initialize_runtime("qbt_worker")
             with postgres_as(dsns["qbt_migrator"]), connect() as db:
                 db.execute("DELETE FROM qbt_schema_migrations WHERE version=999")
+                namespace = storage.namespace(db)
             for role in ROLES[1:]:
                 with postgres_as(dsns[role]):
                     initialize_runtime(role)
                     with connect() as db:
+                        # Bucket-backed input and artifact keys use this namespace.
+                        assert storage.namespace(db) == namespace
+                        cannot_run(db, "UPDATE qbt_object_namespace SET id = id")
                         cannot_run(db, "CREATE TABLE public.permission_probe (id integer)")
                         cannot_run(db, "CREATE TEMP TABLE permission_probe (id integer)")
                         cannot_run(db, "ALTER TABLE qbt_runs ADD COLUMN permission_probe integer")
