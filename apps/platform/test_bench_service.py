@@ -1,6 +1,8 @@
 """Small regressions for the opt-in service benchmark."""
 
+import os
 from queue import SimpleQueue
+from unittest.mock import Mock
 
 import pytest
 
@@ -77,6 +79,13 @@ def test_observer_reads_only_incrementally_acknowledged_run_ids(monkeypatch):
 
 @pytest.mark.parametrize(("bars", "valid"), [(1, False), (2, True)])
 def test_cli_validates_minimum_bars_before_starting_stack(monkeypatch, tmp_path, capsys, bars, valid):
+    # The CLI intentionally scrubs its environment. Exercise that behavior on a
+    # private copy rather than clearing the pytest process environment.
+    process_env = os.environ.copy()
+    cli_os = Mock(wraps=os)
+    cli_os.environ = process_env.copy()
+    cli_os.environ["DATABASE_URL"] = "excluded-test-dsn"
+    monkeypatch.setattr(bench_service, "os", cli_os)
     monkeypatch.setattr(bench_service.sys, "platform", "linux")
     monkeypatch.setattr(bench_service.sys, "argv", [
         "bench_service", "--bars", str(bars), "--qbt", "/unused", "--pg-bin", "/unused",
@@ -93,6 +102,9 @@ def test_cli_validates_minimum_bars_before_starting_stack(monkeypatch, tmp_path,
     monkeypatch.setattr(bench_service, "file_digest", lambda _path: "fixture")
     with pytest.raises(RunnerReached if valid else SystemExit) as exc:
         bench_service.main()
-    if not valid:
+    assert os.environ == process_env
+    if valid:
+        assert "DATABASE_URL" not in cli_os.environ
+    else:
         assert exc.value.code == 2
         assert "bars 2..100000" in capsys.readouterr().err
