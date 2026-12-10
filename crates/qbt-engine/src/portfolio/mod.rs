@@ -20,7 +20,7 @@ use crate::strategy::{
     BarContext, PortfolioView, PositionPolicy, Signal, Strategy, StrategyRuntime,
 };
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -67,24 +67,53 @@ pub struct LegSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortfolioResult {
+    /// For spec v2, read CAGR from `calendar_metrics`: this legacy-shaped result
+    /// uses zero as a placeholder when calendar CAGR is unavailable.
     pub result: BacktestResult,
     pub timestamps: Vec<DateTime<Utc>>,
     pub legs: Vec<LegSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar_metrics: Option<PortfolioCalendarMetrics>,
+}
+
+/// V2 annualization evidence; event prices and execution are not resampled.
+#[derive(Debug, Clone, Serialize)]
+pub struct PortfolioCalendarMetrics {
+    pub elapsed_seconds: f64,
+    pub interval_seconds: i64,
+    pub annualization_days: u16,
+    pub complete_regular_grid: bool,
+    pub cagr: Option<f64>,
+    pub cagr_unavailable_reason: Option<CagrUnavailableReason>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CagrUnavailableReason {
+    ZeroElapsedTime,
+    NonFinite,
 }
 
 impl PortfolioSpec {
     pub const VERSION: u32 = 1;
+    pub const CALENDAR_METRICS_VERSION: u32 = 2;
+
+    pub fn validate_version(&self) -> Result<()> {
+        ensure!(
+            matches!(self.version, Self::VERSION | Self::CALENDAR_METRICS_VERSION),
+            "Unsupported PortfolioSpec version {} (this QBT reads versions 1 and 2)",
+            self.version
+        );
+        Ok(())
+    }
+
     pub const MAX_LEGS: usize = 20;
     /// Scope of `budget.daily_limit` in a portfolio: each leg has its own daily allowance,
     /// reset on each new UTC date, while all legs draw on one shared cash balance.
     pub const DAILY_BUY_LIMIT_SCOPE: &'static str = "per_leg";
 
     pub fn validate(&self, series: &[PriceSeries]) -> Result<()> {
-        ensure!(
-            self.version == Self::VERSION,
-            "Unsupported PortfolioSpec version {}",
-            self.version
-        );
+        self.validate_version()?;
         ensure!(
             (1..=Self::MAX_LEGS).contains(&self.legs.len()),
             "Portfolio needs 1 to {} legs",
@@ -263,6 +292,47 @@ pub fn run_portfolio(
         timeframe.bars_per_year(),
         None,
     );
+    let calendar_metrics = (spec.version == PortfolioSpec::CALENDAR_METRICS_VERSION).then(|| {
+        let elapsed_seconds = (clock[clock.len() - 1] - clock[0]).as_seconds_f64();
+        // Equality of lengths suffices: every leg's strictly increasing timestamps are
+        // a subset of the union. Check the union cadence separately.
+        let interval_seconds = timeframe.seconds();
+        let annualization_days = 365;
+        let complete_regular_grid = clock.len() >= 2
+            && series.iter().all(|leg| leg.bars.len() == clock.len())
+            && clock
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == TimeDelta::seconds(interval_seconds));
+        let cagr = (elapsed_seconds > 0.0)
+            .then(|| {
+                let seconds_per_year = f64::from(annualization_days) * 86_400.0;
+                (metrics.final_value / metrics.initial_capital)
+                    .powf(seconds_per_year / elapsed_seconds)
+                    - 1.0
+            })
+            .filter(|value| value.is_finite());
+        // BacktestResult has a non-optional CAGR shared with legacy simulations. V2
+        // reports use the optional calendar value, not this zero fallback.
+        metrics.cagr = cagr.unwrap_or_default();
+        metrics.calmar_ratio =
+            cagr.and_then(|cagr| crate::metrics::finite_ratio(cagr, metrics.max_drawdown));
+        if !complete_regular_grid {
+            metrics.sharpe_ratio = None;
+            metrics.sortino_ratio = None;
+        }
+        PortfolioCalendarMetrics {
+            elapsed_seconds,
+            interval_seconds,
+            annualization_days,
+            complete_regular_grid,
+            cagr,
+            cagr_unavailable_reason: cagr.is_none().then_some(if elapsed_seconds == 0.0 {
+                CagrUnavailableReason::ZeroElapsedTime
+            } else {
+                CagrUnavailableReason::NonFinite
+            }),
+        }
+    });
     metrics.dip_reserve = states.iter().any(|s| s.has_allocation).then(|| {
         states
             .iter()
@@ -281,6 +351,7 @@ pub fn run_portfolio(
         result: metrics,
         timestamps,
         legs,
+        calendar_metrics,
     })
 }
 
@@ -748,6 +819,38 @@ mod tests {
             ]
         );
         reconcile(&series_list, &out, &ledger);
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_metrics_require_a_complete_common_grid_not_just_regular_union() -> Result<()> {
+        let mut portfolio_spec = spec(
+            vec![
+                ("A", bar_rule("AlphaRule", "close_above_open", 80.0)),
+                ("B", bar_rule("BetaRule", "close_above_open", 80.0)),
+            ],
+            1000.0,
+            0.0,
+            MissingBars::Skip,
+        );
+        portfolio_spec.version = PortfolioSpec::CALENDAR_METRICS_VERSION;
+        let a = series(
+            "A",
+            &[(0, 100.0, 110.0), (1, 100.0, 110.0), (2, 100.0, 100.0)],
+        );
+        let mut b = series("B", &[(0, 100.0, 110.0), (2, 100.0, 100.0)]);
+        let (out, _) = run(&portfolio_spec, &[a.clone(), b.clone()])?;
+        assert_eq!(out.timestamps, [hour(0), hour(1), hour(2)]);
+        assert!(!out.calendar_metrics.unwrap().complete_regular_grid);
+        assert_eq!(out.result.sharpe_ratio, None);
+        for bar in &mut b.bars {
+            bar.timestamp += TimeDelta::minutes(30);
+        }
+        let (out, _) = run(&portfolio_spec, &[a, b])?;
+        let calendar = out.calendar_metrics.unwrap();
+        assert_eq!(calendar.elapsed_seconds, 9000.0);
+        assert!(!calendar.complete_regular_grid);
+        assert_eq!(out.result.sortino_ratio, None);
         Ok(())
     }
 

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "kind": "portfolio",
+  "executable_xxh3_128": "ca2a65148abd917108ad5f23f00a1ceb1",
+  "legs": [
+    {
+      "symbol": "BTC",
+      "bars_xxh3_128": "972ac8fa246aa1707c329c092217a4f6",
+      "quote_currency": "USD"
+    }
+  ],
+  "spec": {
+    "version": 1,
+    "legs": [
+      {
+        "symbol": "BTC",
+        "strategy": {"DCA": {"interval_hours": 24, "amount": 100}},
+        "quote_currency": "USD"
+      }
+    ],
+    "config": {
+      "initial_capital": 10000,
+      "trading_fee": 0.001,
+      "slippage": 0.0005,
+      "risk_free_rate": 0.03
+    }
+  }
+}
