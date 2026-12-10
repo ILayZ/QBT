@@ -7,12 +7,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Timer
+from threading import Timer, current_thread, main_thread
 from uuid import uuid4
 
 from psycopg import OperationalError
+from psycopg.errors import QueryCanceled
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
@@ -32,6 +34,7 @@ MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
+FAILURE_WRITE_TIMEOUT_SECONDS = 2
 LOGGER = logging.getLogger("qbt.worker")
 
 
@@ -205,8 +208,45 @@ def read_progress(path):
     return None
 
 
-def simulate(run, work, settings):
-    with connect() as db:
+class AttemptTimeout(BaseException):
+    """Interrupt I/O without HTTP SDK Exception handlers converting it to a retry."""
+
+
+def remaining_time(deadline, ceiling=None):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AttemptTimeout("Worker attempt timed out")
+    return remaining if ceiling is None else min(remaining, ceiling)
+
+
+@contextmanager
+def attempt_alarm(deadline):
+    """Interrupt synchronous I/O in the Linux service, even on a trickling response."""
+    if not hasattr(signal, "setitimer") or current_thread() is not main_thread():
+        yield
+        return
+
+    def expired(_signum, _frame):
+        raise AttemptTimeout("Worker attempt timed out")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def set_statement_timeout(db, deadline):
+    if deadline is not None:
+        db.execute("SELECT set_config('statement_timeout', %s, true)",
+                   (f"{max(1, math.ceil(remaining_time(deadline) * 1000))}ms",))
+
+
+def simulate(run, work, settings, deadline):
+    with connect(timeout=remaining_time(deadline)) as db:
+        set_statement_timeout(db, deadline)
         dataset = db.execute(f"""
             SELECT csv, format, symbol, quote_currency, {storage.REFERENCE_FIELDS}
             FROM qbt_datasets WHERE project_id = %s AND id = %s
@@ -214,10 +254,9 @@ def simulate(run, work, settings):
     source = work / f"input.{dataset['format']}"
     source.write_bytes(storage.read_content(dataset, "csv"))
     renew_timeout = min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)
-    if not renew(run, settings.lease, timeout=renew_timeout):
+    if not renew(run, settings.lease, timeout=remaining_time(deadline, renew_timeout)):
         return False
 
-    deadline = time.monotonic() + settings.timeout
     progress_path = work / "progress.json"
     if "search" in run["options"]:
         spec = work / "spec.json"
@@ -228,7 +267,9 @@ def simulate(run, work, settings):
         if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
             return False
         progress_path.unlink(missing_ok=True)
-        if not renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "rendering"}):
+        if not renew(
+            run, settings.lease, timeout=remaining_time(deadline, renew_timeout), progress={"stage": "rendering"},
+        ):
             return False
         cmd = [str(BINARY), "search-report", "--input", str(result), "--output", str(work / "report.html")]
     else:
@@ -245,7 +286,7 @@ def simulate(run, work, settings):
             cmd.extend(["--ledger", str(work / "orders.csv"), "--equity", str(work / "equity.json")])
     if not execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
         return False
-    return renew(run, settings.lease, timeout=renew_timeout, progress={"stage": "publishing"})
+    return renew(run, settings.lease, timeout=remaining_time(deadline, renew_timeout), progress={"stage": "publishing"})
 
 
 def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
@@ -276,7 +317,7 @@ def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
                         raise subprocess.TimeoutExpired(cmd, settings.timeout) from None
                     progress = read_progress(progress_path)
                     update = progress if progress != last_progress else None
-                    if not renew(run, settings.lease, timeout=renew_timeout, progress=update):
+                    if not renew(run, settings.lease, timeout=remaining_time(deadline, renew_timeout), progress=update):
                         return False
                     if progress is not None:
                         last_progress = progress
@@ -293,17 +334,22 @@ def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
                 proc.communicate()
 
 
-def stage_run_artifacts(db, store, run, work, names, settings):
+def stage_run_artifacts(db, store, run, work, names, settings, deadline):
     keys = storage.artifact_keys(db, run["project_id"], run["id"], run["attempt"], names)
     references = {}
     for name, key in keys.items():
-        if settings and not renew(run, settings.lease, timeout=min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)):
-            return None
+        if settings:
+            renew_timeout = min(settings.heartbeat, RENEW_TIMEOUT_SECONDS)
+            if not renew(run, settings.lease, timeout=remaining_time(deadline, renew_timeout)):
+                return None
+        set_statement_timeout(db, deadline)
         references[name] = storage.stage(db, store, key, (work / name).read_bytes(), ARTIFACTS[name], attachment=name)
     return references
 
 
-def finish(run, work, error=None, *, error_class=None, settings=None):
+def finish(run, work, error=None, *, error_class=None, settings=None, deadline=None):
+    if deadline is None and settings is not None:
+        deadline = time.monotonic() + settings.timeout
     if "search" in run["options"]:
         names = ("report.html", "search.json")
     elif "windows" in run["options"]:
@@ -311,11 +357,13 @@ def finish(run, work, error=None, *, error_class=None, settings=None):
     else:
         names = STANDARD_ARTIFACTS
     store = storage.configured_store() if error is None else None
-    with connect() as db, db.transaction():
+    with connect(timeout=remaining_time(deadline) if deadline is not None else None) as db, db.transaction():
+        set_statement_timeout(db, deadline)
         if store is not None:
-            references = stage_run_artifacts(db, store, run, work, names, settings)
+            references = stage_run_artifacts(db, store, run, work, names, settings, deadline)
             if references is None:
                 return False
+        set_statement_timeout(db, deadline)
         if not lock_attempt(db, run):
             return False
         current = db.execute("""
@@ -334,32 +382,41 @@ def finish(run, work, error=None, *, error_class=None, settings=None):
             for name in names:
                 db.execute("INSERT INTO qbt_artifacts (run_id, name, content) VALUES (%s, %s, %s)",
                            (run["id"], name, (work / name).read_bytes()))
+        if deadline is not None:
+            remaining_time(deadline)
         return True
 
 
 def process(run, settings):
     def report_failure(error, error_class):
-        if finish(run, None, str(error), error_class=error_class):
-            log_run(logging.WARNING, "failed", run, error_class)
-        else:
-            log_run(logging.WARNING, "lost_lease", run)
+        # Only a short fenced status update may outlive the work budget.
+        cleanup_deadline = time.monotonic() + FAILURE_WRITE_TIMEOUT_SECONDS
+        try:
+            with attempt_alarm(cleanup_deadline):
+                recorded = finish(run, None, str(error), error_class=error_class, deadline=cleanup_deadline)
+        except (AttemptTimeout, OperationalError, QueryCanceled):
+            # Leave ownership to expire naturally if PostgreSQL cannot record the result.
+            log_run(logging.WARNING, "failure_write_unavailable", run, error_class)
+            return
+        log_run(logging.WARNING, "failed" if recorded else "lost_lease", run, error_class if recorded else None)
 
     error_class = "worker_io"
     try:
-        with tempfile.TemporaryDirectory() as tmp:
+        deadline = time.monotonic() + settings.timeout
+        with tempfile.TemporaryDirectory() as tmp, attempt_alarm(deadline):
             work = Path(tmp)
-            if not simulate(run, work, settings):
+            if not simulate(run, work, settings, deadline):
                 log_run(logging.WARNING, "lost_lease", run)
                 return
             error_class = "publication"
-            if finish(run, work, settings=settings):
+            if finish(run, work, settings=settings, deadline=deadline):
                 log_run(logging.INFO, "published", run)
             else:
                 log_run(logging.WARNING, "lost_lease", run)
     except storage.StorageError as exc:
         # Let the lease expire so a transient storage failure can be retried.
         log_run(logging.WARNING, "storage_retry", run, **exc.log_details())
-    except subprocess.TimeoutExpired as exc:
+    except (AttemptTimeout, subprocess.TimeoutExpired) as exc:
         report_failure(exc, "execution_timeout")
     except ValueError as exc:
         report_failure(exc, "engine_error")
