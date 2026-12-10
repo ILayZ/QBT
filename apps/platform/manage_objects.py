@@ -15,7 +15,7 @@ from object_storage import (
     require_store,
     stage,
 )
-from shared import ARTIFACTS, connect, initialize
+from shared import ARTIFACTS, connect, initialize_runtime
 
 UUID_KEY = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 DATASET_KEY = rf"datasets/{UUID_KEY}/[0-9a-f]{{64}}/{UUID_KEY}"
@@ -117,7 +117,7 @@ def main():
     args = parser.parse_args()
     try:
         store = require_store()
-        initialize()
+        initialize_runtime("qbt_maintenance")
         if args.command == "migrate":
             datasets, artifacts = migrate(store, args.limit)
             print(f"Migrated {datasets} datasets and {artifacts} artifacts")

@@ -1,0 +1,173 @@
+"""Shared role lifecycle on disposable PostgreSQL (no external services)."""
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+import api
+from migrate_shared_db import migrate
+from shared import LOCAL_PROJECT_ID, connect, initialize_runtime
+from test_migrations import scratch_database
+
+pytestmark = pytest.mark.db
+PLATFORM = Path(__file__).resolve().parent
+ROLES = ("qbt_migrator", "qbt_api", "qbt_worker", "qbt_maintenance")
+
+
+def env_for(dsn, **extra):
+    return {"DATABASE_URL": dsn, "QBT_DB_SCHEMA_MODE": "verify", **extra}
+
+
+def postgres_as(dsn):
+    return patch.dict(os.environ, env_for(dsn))
+
+
+def cannot_run(db, statement):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+        db.execute(statement)
+
+
+def account(dsn, owner=False):
+    args = [sys.executable, str(PLATFORM / "manage_projects.py")]
+    env = {**os.environ, **env_for(dsn)}
+    result = subprocess.run([*args, "create-account"], env=env, timeout=15, check=True, capture_output=True)
+    created = json.loads(result.stdout)
+    if owner:
+        subprocess.run([*args, "bootstrap-owner", created["account_id"]], env=env, timeout=15, check=True,
+                       capture_output=True)
+    return created["account_id"], created["token"]
+
+
+@pytest.mark.parametrize("old_fixture", [None, "pre_project.sql"], ids=["fresh", "upgrade"])
+def test_shared_database_role_lifecycle(old_fixture):
+    root_dsn = os.environ.get("DATABASE_URL")
+    if not root_dsn:
+        pytest.skip("Set DATABASE_URL to a disposable PostgreSQL instance")
+    with psycopg.connect(root_dsn, autocommit=True) as db:
+        if not db.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            pytest.skip("Role provisioning test needs a disposable admin PostgreSQL instance")
+    with scratch_database(old_fixture):
+        admin = os.environ["DATABASE_URL"]
+        history = uuid4()
+        if old_fixture:
+            with connect() as db:
+                db.execute("INSERT INTO qbt_datasets (id, csv) VALUES ('old-input', %s)", (b"old-input",))
+                db.execute("INSERT INTO qbt_runs (id, dataset, options, build, state) "
+                           "VALUES (%s, 'old-input', '{}', 'old-build', 'succeeded')", (history,))
+                db.execute("INSERT INTO qbt_artifacts VALUES (%s, 'report.html', %s)", (history, b"old-report"))
+        with connect() as db:
+            db.execute((PLATFORM / "provision_shared_roles.sql").read_text())
+        try:
+            dsns = {}
+            with connect() as db:
+                for role in ROLES:
+                    password = secrets.token_urlsafe(24)
+                    db.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+                    dsns[role] = make_conninfo(admin, user=role, password=password)
+
+            with postgres_as(admin), pytest.raises(RuntimeError, match="Expected PostgreSQL role qbt_api"):
+                initialize_runtime("qbt_api")
+            with postgres_as(dsns["qbt_api"]), pytest.raises(RuntimeError, match="schema is missing"):
+                initialize_runtime("qbt_api")
+
+            with postgres_as(dsns["qbt_migrator"]):
+                migrate()
+                with connect() as db:
+                    ledger = "SELECT version, applied_at FROM qbt_schema_migrations ORDER BY version"
+                    before = db.execute(ledger).fetchall()
+                migrate()  # idempotent and preserves applied_at
+                with connect() as db:
+                    assert db.execute(ledger).fetchall() == before
+                    db.execute("INSERT INTO qbt_schema_migrations VALUES (999, 'future')")
+                with pytest.raises(RuntimeError, match="unknown to this build"):
+                    migrate()
+
+            with postgres_as(dsns["qbt_worker"]), pytest.raises(RuntimeError, match="does not match"):
+                initialize_runtime("qbt_worker")
+            with postgres_as(dsns["qbt_migrator"]), connect() as db:
+                db.execute("DELETE FROM qbt_schema_migrations WHERE version=999")
+            for role in ROLES[1:]:
+                with postgres_as(dsns[role]):
+                    initialize_runtime(role)
+                    with connect() as db:
+                        cannot_run(db, "CREATE TABLE public.permission_probe (id integer)")
+                        cannot_run(db, "CREATE TEMP TABLE permission_probe (id integer)")
+                        cannot_run(db, "ALTER TABLE qbt_runs ADD COLUMN permission_probe integer")
+                        cannot_run(db, "UPDATE qbt_schema_migrations SET name = 'not-allowed'")
+                        assert not db.execute(
+                            "SELECT pg_has_role(current_user, 'qbt_migrator', 'MEMBER') AS allowed",
+                        ).fetchone()["allowed"]
+            with postgres_as(dsns["qbt_api"]), connect() as db:
+                cannot_run(db, "DELETE FROM qbt_runs")
+                cannot_run(db, "UPDATE qbt_accounts SET token_digest = token_digest")
+                cannot_run(db, "UPDATE qbt_datasets SET csv = csv")
+            with postgres_as(dsns["qbt_worker"]), connect() as db:
+                cannot_run(db, "SELECT token_digest FROM qbt_accounts")
+                cannot_run(db, "DELETE FROM qbt_artifacts")
+                cannot_run(db, "UPDATE qbt_runs SET options = options")
+            owner = account(dsns["qbt_maintenance"], owner=True)
+
+            with patch.dict(os.environ, env_for(dsns["qbt_api"], QBT_SHARED_ACCESS="1",
+                                                QBT_ALLOWED_HOSTS="testserver")), TestClient(api.app) as http:
+                assert http.get("/readyz").status_code == 200
+                assert http.get("/v1/projects", auth=owner).json()["projects"][0]["role"] == "owner"
+                assert http.get("/capacity", auth=owner).status_code == 200
+                project = {"project": str(LOCAL_PROJECT_ID)}
+                if old_fixture:
+                    assert http.get(f"/v1/runs/{history}/artifacts/report.html", params=project,
+                                    auth=owner).content == b"old-report"
+                headers = {"X-QBT-Request": "1", "Content-Type": "text/csv"}
+                bars = (PLATFORM / "fixtures" / "hourly.csv").read_bytes()
+                uploaded = http.post("/v1/datasets", params=project, content=bars, headers=headers, auth=owner)
+                assert uploaded.status_code == 201, uploaded.text
+                options = {"dataset": uploaded.json()["id"], "options": {"strategy": "DCA", "capital": 1000}}
+                run = http.post("/v1/runs", params=project, auth=owner, headers={"X-QBT-Request": "1"}, json=options)
+                assert run.status_code == 202, run.text
+                path = f"/v1/runs/{run.json()['id']}"
+                second = http.post("/v1/runs", params=project, auth=owner, headers={"X-QBT-Request": "1"}, json=options)
+                assert second.status_code == 202, second.text
+                cancelled = http.post(f"/v1/runs/{second.json()['id']}/cancel", params=project, auth=owner,
+                                      headers={"X-QBT-Request": "1"})
+                assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled", cancelled.text
+                worker_env = {**os.environ, **env_for(dsns["qbt_worker"]), "QBT_WORKER_TIMEOUT_SECONDS": "20"}
+                with subprocess.Popen([sys.executable, str(PLATFORM / "worker.py")],
+                                      env=worker_env, stderr=subprocess.PIPE, text=True) as worker:
+                    try:
+                        until = time.monotonic() + 25
+                        while time.monotonic() < until:
+                            status = http.get(path, params=project, auth=owner).json()
+                            if status["state"] in {"succeeded", "failed", "cancelled"}:
+                                assert status["state"] == "succeeded", status
+                                break
+                            assert worker.poll() is None, worker.stderr.read()
+                            time.sleep(0.1)
+                        else:
+                            pytest.fail("worker did not finish in time")
+                        for artifact in ("manifest.json", "summary.json", "orders.csv", "equity.json", "report.html"):
+                            body = http.get(status["artifacts"][artifact], auth=owner)
+                            assert body.status_code == 200 and body.content, (artifact, body.status_code)
+                    finally:
+                        worker.terminate()
+                        try:
+                            worker.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            worker.kill()
+                            worker.communicate(timeout=5)
+        finally:
+            # Drop role ACLs and owned objects *in the disposable database only*.
+            with connect() as db:
+                roles = sql.SQL(", ").join(map(sql.Identifier, ROLES))
+                db.execute(sql.SQL("DROP OWNED BY {}").format(roles))
+                db.execute(sql.SQL("DROP ROLE {}").format(roles))

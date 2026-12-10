@@ -1,0 +1,12 @@
+# Apply with: docker compose -f compose.yaml -f compose.shared.yaml ...
+# Provision the database first; see apps/platform/README.md.
+services:
+  api:
+    environment:
+      DATABASE_URL: ${QBT_API_DATABASE_URL:?Set the qbt_api connection string}
+      QBT_DB_SCHEMA_MODE: verify
+      QBT_SHARED_ACCESS: "1"
+  worker:
+    environment:
+      DATABASE_URL: ${QBT_WORKER_DATABASE_URL:?Set the qbt_worker connection string}
+      QBT_DB_SCHEMA_MODE: verify

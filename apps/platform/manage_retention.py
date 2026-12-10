@@ -3,7 +3,7 @@
 import argparse
 from uuid import UUID
 
-from shared import connect, initialize
+from shared import connect, initialize_runtime
 
 BATCH_SIZE = 500
 
@@ -32,7 +32,7 @@ ELIGIBLE_CTE = """
 
 
 def retain(older_than_days, project=None, dry_run=False):
-    initialize()
+    initialize_runtime("qbt_maintenance")
     counts = {}
     if dry_run:
         with connect() as db:
