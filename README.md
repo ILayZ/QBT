@@ -306,6 +306,24 @@ with a build mismatch before running, so an old manifest replays only with its
 original binary. The end-to-end replay test for this field captures and replays
 with the same binary.
 
+### Reconciled FIFO sell accounting
+
+To opt in, pass `--execution '{"model":"next_open_v2"}'` to `qbt run`, or
+set `"version":3` on a `volume_capped` policy. Volume-capped v3 keeps v2's
+carry priority and opposite-side cancellation rules.
+
+These versions retain positive lot balances instead of using a fixed quantity
+cutoff. Proceeds, fees, FIFO trades, executed quantity and remaining liquidity
+use the amount the lots actually give up. If an attempted partial sell is too
+small to decrement the oldest lot at floating-point precision, nothing executes
+at that open. No later lot is sold ahead of it. Volume-capped orders continue to
+use their configured remainder policy; next-open orders do not carry. A
+whole-position sell can still consume every lot.
+
+The default `next_open` and volume-capped v1/v2 keep their historical accounting.
+The new policy is saved in the run manifest; executable fingerprints still
+apply as above.
+
 ### Performance ratios
 
 Undefined ratios appear as `N/A` in HTML and `null` in JSON. Sharpe requires

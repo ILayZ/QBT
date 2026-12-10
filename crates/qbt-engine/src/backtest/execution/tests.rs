@@ -176,10 +176,10 @@ fn opposite_signal_cancels_the_remainder_and_shares_the_open_capacity() {
 }
 
 #[test]
-fn v2_cancels_the_carried_buy_before_the_fresh_sell_uses_full_capacity() {
+fn v2_and_v3_cancel_the_carried_buy_before_the_fresh_sell_uses_full_capacity() {
     let mut series = fixture();
     series.bars[1].volume = 4.0;
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let (ledger, _) = simulate_version(
             version,
             &series,
@@ -341,7 +341,7 @@ fn partial_buy_spends_only_the_filled_daily_allowance() {
 fn invalid_volume_policies_fail_before_simulation() {
     for (version, participation, max_bars) in [
         (0, 0.5, 1),
-        (3, 0.5, 1),
+        (4, 0.5, 1),
         (1, 0.0, 1),
         (1, 1.5, 1),
         (1, 0.5, 0),
@@ -866,4 +866,66 @@ fn min_notional_scope_defaults_to_order_and_round_trips() {
     assert_eq!(serde_json::to_string(&policy).unwrap(), fill);
     let invalid = r#"{"model":"volume_capped","version":1,"participation":0.5,"remainder":{"policy":"cancel"},"min_notional_scope":"leg"}"#;
     assert!(serde_json::from_str::<ExecutionPolicy>(invalid).is_err());
+}
+
+#[test]
+fn fifo_v2_keeps_and_sells_a_remainder_smaller_than_legacy_lot_epsilon() {
+    let mut series = fixture();
+    let price = 2_f64.powi(32);
+    for bar in &mut series.bars {
+        bar.open = price;
+        bar.high = price;
+        bar.low = price;
+        bar.close = price;
+        bar.volume = 1.0;
+    }
+    let signals = vec![
+        Signal::Buy { amount: 8.0 },
+        Signal::Sell { amount: 6.0 },
+        SELL,
+    ];
+    for (policy, expected_cash, expected_rows) in [
+        (ExecutionPolicy::NextOpen, 9998.0, 2),
+        (ExecutionPolicy::NextOpenV2, 10000.0, 3),
+        (
+            ExecutionPolicy::VolumeCapped {
+                version: 3,
+                participation: 1.0,
+                remainder: CARRY,
+                min_notional_scope: MinNotionalScope::Order,
+            },
+            10000.0,
+            3,
+        ),
+    ] {
+        let config = BacktestConfig {
+            execution: policy,
+            slippage: 0.0,
+            trading_fee: 0.0,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        let result = Backtester::new(config)
+            .run_with_runtime(
+                &series,
+                StrategyRun::benchmark("Scripted", Box::new(Scripted(signals.clone()))),
+                &BuyBudget::default(),
+                0,
+                |event| {
+                    orders.push(event);
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(orders.len(), expected_rows);
+        assert_eq!(orders.last().unwrap().cash, expected_cash);
+        assert_eq!(result.final_value, expected_cash);
+        if expected_rows == 3 {
+            assert_eq!(orders[2].quantity, 2.0 / price);
+            assert_eq!(result.trade_log[1].quantity, orders[2].quantity);
+            assert_eq!(result.trade_log[1].pnl, Some(0.0));
+            reconcile(&series, &result, &orders);
+        }
+    }
 }
