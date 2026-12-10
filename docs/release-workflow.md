@@ -129,6 +129,10 @@ attempt count, cache policy, and image size. Use observed job durations and
 the account's billing report to estimate marginal cost before splitting lanes.
 This patch does not change the lane split, run a live scan, or verify its cost.
 
+For a manual, offline pass over normalized evidence before sign-off, see the
+[image scan evidence validator](image-scan-evidence.md). This tool does not
+replace scanning or the maintainer's release review.
+
 ## Pinned inputs
 
 Every workflow, not only Release, references actions by full 40-character
