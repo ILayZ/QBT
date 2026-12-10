@@ -45,6 +45,7 @@ from shared import (
     ARTIFACTS,
     BINARY,
     DATASET_LABEL_PATTERN,
+    LOCAL_PROJECT_ID,
     MAX_DATASET_BYTES,
     access_mode,
     build_id,
@@ -351,6 +352,7 @@ class Submission(BaseModel):
     windows: Windows | None = None
     search: SearchRequest | None = None
     origin_run_id: UUID | None = None
+    synthetic: bool = False
 
 
 def allowed_hosts():
@@ -483,6 +485,82 @@ def metrics(request: Request):
     except DatabaseError:
         raise HTTPException(503, "Metrics unavailable") from None
     return Response(content, headers={**PRIVATE_HEADERS, "Content-Type": CONTENT_TYPE_LATEST})
+
+
+def _age_seconds(value):
+    return None if value is None else float(value)
+
+
+def _live_worker_grace_seconds():
+    # A worker counts as live while its heartbeat is within 3 x the worker lease,
+    # the same grace reconcile() uses to fail stranded builds (worker.Settings.lease,
+    # default 30 seconds, from QBT_WORKER_LEASE_SECONDS). An invalid setting falls
+    # back to the default: the worker itself refuses to start on one.
+    try:
+        lease = float(os.environ.get("QBT_WORKER_LEASE_SECONDS", "30"))
+        if not math.isfinite(lease) or lease <= 0:
+            raise ValueError
+    except ValueError:
+        lease = 30.0
+    return 3 * lease
+
+
+@app.get("/capacity", include_in_schema=False)
+def capacity(request: Request, account_id: AccountID):
+    # Private execution-capacity signal: unlike /metrics it also answers in shared mode,
+    # so a dead worker fleet cannot hide behind a healthy API probe. In shared mode it
+    # is operator-only: only the Local project owner (Basic auth with the owner token)
+    # may read it, so it stays private behind a reverse proxy. In local mode the API
+    # is single-user on loopback by construction. It carries no project or run
+    # identifiers. API startup and submissions never wait on a worker; this endpoint
+    # only reads the heartbeat and run tables. It adds no admission gating.
+    # Workers count as compatible only while live (seen within the grace above);
+    # a dead worker's stale heartbeat must not look like capacity.
+    if request.app.state.shared_access:
+        with connect() as db:
+            owner = db.execute("SELECT 1 FROM qbt_projects WHERE id = %s AND owner_id = %s",
+                               (LOCAL_PROJECT_ID, account_id)).fetchone()
+        if owner is None:
+            raise HTTPException(403, "Local project owner required")
+    with connect() as db:
+        row = db.execute("""
+            WITH workers AS (
+                SELECT count(*) AS compatible,
+                       EXTRACT(EPOCH FROM (statement_timestamp() - MAX(last_seen))) AS newest_seen_seconds,
+                       EXTRACT(EPOCH FROM (statement_timestamp() - MIN(last_seen))) AS oldest_seen_seconds
+                FROM qbt_workers
+                WHERE build = %s
+                  AND last_seen >= statement_timestamp() - %s * interval '1 second'
+            ), queue AS (
+                SELECT count(*) FILTER (WHERE state = 'queued') AS queued,
+                       count(*) FILTER (WHERE state = 'running') AS running,
+                       EXTRACT(EPOCH FROM (statement_timestamp() - MIN(created_at) FILTER (WHERE state = 'queued')))
+                           AS oldest_queued_seconds
+                FROM qbt_runs
+            ), synthetic AS (
+                SELECT EXTRACT(EPOCH FROM (statement_timestamp() - MAX(finished_at)))
+                    AS last_completed_seconds
+                FROM qbt_runs
+                WHERE origin_kind = 'synthetic' AND state = 'succeeded' AND finished_at IS NOT NULL
+            )
+            SELECT w.compatible, w.newest_seen_seconds, w.oldest_seen_seconds,
+                   q.queued, q.running, q.oldest_queued_seconds, s.last_completed_seconds
+            FROM workers w, queue q, synthetic s
+        """, (app.state.build, _live_worker_grace_seconds())).fetchone()
+    return JSONResponse({
+        "build": app.state.build,
+        "workers": {
+            "compatible": row["compatible"],
+            "newest_seen_seconds": _age_seconds(row["newest_seen_seconds"]),
+            "oldest_seen_seconds": _age_seconds(row["oldest_seen_seconds"]),
+        },
+        "queue": {
+            "queued": row["queued"],
+            "running": row["running"],
+            "oldest_queued_seconds": _age_seconds(row["oldest_queued_seconds"]),
+        },
+        "synthetic": {"last_completed_seconds": _age_seconds(row["last_completed_seconds"])},
+    }, headers=PRIVATE_HEADERS)
 
 
 @app.get("/v1/run-options")
@@ -702,13 +780,15 @@ def submission_dataset(db, project_id, submission):
     return dataset
 
 
-def replay_existing(db, project_id, key, submission, explicit, options):
+def replay_existing(db, project_id, key, submission, explicit, options, origin_kind):
     db.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(project_id), key))
     existing = db.execute("""
         SELECT id, state, dataset = %s AND (request_options = %s OR options = %s)
-               AND origin_run_id IS NOT DISTINCT FROM %s AS matches
+               AND origin_run_id IS NOT DISTINCT FROM %s
+               AND origin_kind IS NOT DISTINCT FROM %s AS matches
         FROM qbt_runs WHERE project_id = %s AND idempotency_key = %s
-    """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, project_id, key)).fetchone()
+    """, (submission.dataset, explicit, Jsonb(options), submission.origin_run_id, origin_kind,
+          project_id, key)).fetchone()
     if existing is None:
         return None
     if not existing["matches"]:
@@ -743,6 +823,11 @@ def submit(
         if not 1 <= len(key) <= 128 or any(not "!" <= char <= "~" or char == "," for char in key):
             raise HTTPException(422, "Idempotency-Key must contain 1–128 visible ASCII characters without commas")
 
+    if submission.synthetic and submission.origin_run_id is not None:
+        raise HTTPException(422, "A synthetic run cannot copy another run")
+    origin_kind = ("synthetic" if submission.synthetic
+                   else "copy" if submission.origin_run_id is not None else None)
+
     options = submission_options(submission)
     explicit_options = submission.options.model_dump(exclude_unset=True)
     for evaluation in ("windows", "search"):
@@ -751,7 +836,7 @@ def submit(
     explicit = Jsonb(explicit_options)
     with connect() as db:
         if key is not None:
-            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            replayed = replay_existing(db, project_id, key, submission, explicit, options, origin_kind)
             if replayed is not None:
                 request.state.run_id = replayed["id"]
                 return replayed
@@ -762,7 +847,7 @@ def submit(
     with connect() as db:
         # A concurrent request may have inserted this key while the run was resolved.
         if key is not None:
-            replayed = replay_existing(db, project_id, key, submission, explicit, options)
+            replayed = replay_existing(db, project_id, key, submission, explicit, options, origin_kind)
             if replayed is not None:
                 request.state.run_id = replayed["id"]
                 return replayed
@@ -772,7 +857,7 @@ def submit(
                                   resolved_spec, request_options, origin_run_id, origin_kind)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, state
         """, (uuid4(), project_id, submission.dataset, Jsonb(options), app.state.build, key, snapshot, explicit,
-              submission.origin_run_id, "copy" if submission.origin_run_id is not None else None)).fetchone()
+              submission.origin_run_id, origin_kind)).fetchone()
     request.state.run_id = row["id"]
     return {"id": row["id"], "state": row["state"]}
 

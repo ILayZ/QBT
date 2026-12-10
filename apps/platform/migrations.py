@@ -122,6 +122,13 @@ RUN_STATE_AND_CLAIM_INDEX = """
         WHERE state IN ('queued', 'running');
 """
 
+SYNTHETIC_ORIGIN = """
+    ALTER TABLE qbt_runs DROP CONSTRAINT IF EXISTS qbt_runs_origin_kind_check;
+    ALTER TABLE qbt_runs ADD CONSTRAINT qbt_runs_origin_kind_check
+        CHECK (origin_kind IN ('copy', 'repeat', 'synthetic')) NOT VALID;
+    ALTER TABLE qbt_runs VALIDATE CONSTRAINT qbt_runs_origin_kind_check;
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
@@ -131,6 +138,7 @@ MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (6, "active_run_quota", ACTIVE_RUN_QUOTA),
     (7, "dataset_source", DATASET_SOURCE),
     (8, "run_state_and_claim_index", RUN_STATE_AND_CLAIM_INDEX),
+    (9, "synthetic_origin", SYNTHETIC_ORIGIN),
 )
 
 
