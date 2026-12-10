@@ -519,7 +519,10 @@ missing receipt. Missing usage or overage discards the draft, and a recorded
 overage stops new reservations for that project for the remainder of the
 reservation's UTC day. An already admitted call may be in flight.
 
-Quota exhaustion returns 429. Missing quota configuration in shared mode or
+Quota exhaustion returns 429. A lower configured daily ceiling applies to
+new admissions immediately. Once the project has admitted a call, raising
+the ceiling cannot restore headroom that UTC day; increases take effect
+on the next UTC day. Missing quota configuration in shared mode or
 unavailable quota storage prevents a provider call. To audit, a database
 operator may group `qbt_rule_draft_calls` by project and UTC reservation day:
 sum `reserved_nano_usd`, sum observed `estimated_nano_usd` separately, and
