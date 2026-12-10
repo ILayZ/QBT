@@ -5,6 +5,7 @@ on:
     branches: [develop, master, main]
     paths:
       - '.github/workflows/paper-order-verification.yml'
+      - 'scripts/check_ci_pins.py'
       - 'verification/paper-order/**'
       - 'docs/paper-order-verification.md'
   workflow_dispatch:
@@ -27,7 +28,8 @@ jobs:
 
       - name: Fetch and verify pinned TLC
         env:
-          # Upstream v1.7.4 asset. Keep the digest equal to verification/paper-order/check.sh.
+          # Upstream v1.7.4 asset. Keep the digest equal to verification/paper-order/check.sh;
+          # scripts/check_ci_pins.py enforces this.
           TLC_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           TLC_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
         run: |

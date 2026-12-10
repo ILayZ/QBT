@@ -21,7 +21,8 @@ docker run --rm -v "$PWD/apps/mcp:/w" -w /w python:3.12-slim-bookworm \
     --output-file=requirements.lock requirements.txt'
 ```
 
-Dependabot updates the lock and the ranges weekly.
+Dependabot updates the lock and the ranges weekly. `python scripts/check_ci_pins.py`
+fails when the lock no longer covers `requirements.txt`.
 
 The MCP client launches the server over stdio. Configure a client that accepts `mcpServers` with the following entry.
 

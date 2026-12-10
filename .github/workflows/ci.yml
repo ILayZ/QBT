@@ -62,6 +62,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Check workflow pins and lock coverage
+        run: python scripts/check_ci_pins.py
+
       - name: Audit locked Python dependencies
         run: |
           python -m pip install pip-audit==2.10.1
@@ -153,7 +156,7 @@ jobs:
     needs: build
     services:
       postgres:
-        # Same reference as compose.yaml.
+        # Same reference as compose.yaml; scripts/check_ci_pins.py keeps them equal.
         image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
         env:
           POSTGRES_PASSWORD: qbt

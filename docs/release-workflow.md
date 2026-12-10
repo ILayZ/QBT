@@ -44,3 +44,36 @@ gh attestation verify qbt-v0.1.0-x86_64-unknown-linux-gnu --repo ILayZ/QBT
 gh attestation verify qbt-v0.1.0-x86_64-pc-windows-msvc.exe --repo ILayZ/QBT
 gh attestation verify "oci://$(cat platform-image.txt)" --repo ILayZ/QBT
 ```
+
+## Pinned inputs
+
+Every workflow, not only Release, references actions by full 40-character
+commit SHA with a trailing `# vX.Y.Z` comment, for example
+`actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0`.
+Dependabot (`.github/dependabot.yml`, `github-actions`) proposes SHA bumps and
+updates the comment with them; review the upstream diff before merging.
+`dtolnay/rust-toolchain` publishes no release tags, so it is pinned to the head
+of its `stable` branch (`# stable`) and refreshed by hand: resolve the branch
+with `git ls-remote https://github.com/dtolnay/rust-toolchain refs/heads/stable`.
+To pin a new action, resolve the tag to its commit (dereference annotated tags,
+the `^{}` line of `git ls-remote --tags`) and pin that commit.
+
+Other release inputs are pinned too:
+
+- the Rust toolchain (`RUSTUP_TOOLCHAIN`) and `cargo-cyclonedx` by version, with
+  `--locked`;
+- the Dockerfile frontend (`# syntax=`) and base images by digest, and the
+  platform's Python packages by the hashed `apps/platform/requirements.lock`;
+- the CI PostgreSQL service by the same digest as `compose.yaml`;
+- the TLC jar in the paper-order verification workflow by SHA-256, checked
+  right after download and again by `verification/paper-order/check.sh`.
+
+`python scripts/check_ci_pins.py` enforces these rules and the lock coverage
+described in `apps/platform/README.md` and `apps/mcp/README.md`. The Supply
+chain CI job runs it. Each pin is a single line, so it can be reverted on its
+own; run the script afterwards to see which rule the revert relaxes.
+
+Not pinned: GitHub-hosted runner images (`ubuntu-latest`, `ubuntu-22.04`,
+`windows-latest`) and the tools they ship (`docker`, `gh`, `jq`, `rustup`),
+Debian packages installed with `apt-get`, the Python patch release chosen by
+`setup-python` for `'3.12'`, and `pip-audit` itself in CI.
