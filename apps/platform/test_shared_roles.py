@@ -50,6 +50,33 @@ def account(dsn, owner=False):
     return created["account_id"], created["token"]
 
 
+def grant_state(db):
+    return tuple(db.execute("""
+        SELECT has_table_privilege('qbt_worker', 'public.qbt_datasets', 'DELETE') AS stale_table,
+               has_column_privilege('qbt_worker', 'public.qbt_runs', 'options', 'UPDATE') AS stale_column,
+               has_column_privilege('qbt_worker', 'public.qbt_runs', 'state', 'UPDATE') AS retained_column,
+               has_table_privilege('qbt_worker', 'public.unmanaged_report', 'SELECT') AS unmanaged_table
+    """).fetchone().values())
+
+
+def check_grant_reconciliation():
+    with connect() as db:
+        db.execute("""
+            CREATE TABLE public.unmanaged_report (id integer);
+            GRANT SELECT ON public.unmanaged_report TO qbt_worker;
+            GRANT DELETE ON qbt_datasets TO qbt_worker;
+            GRANT UPDATE (options) ON qbt_runs TO qbt_worker;
+        """)
+        assert grant_state(db) == (True, True, True, True)
+    with patch("migrate_shared_db.GRANTS", "SELECT 1 / 0"), pytest.raises(psycopg.errors.DivisionByZero):
+        migrate()
+    with connect() as db:
+        assert grant_state(db) == (True, True, True, True)  # revokes rolled back
+    migrate()
+    with connect() as db:
+        assert grant_state(db) == (False, False, True, True)
+
+
 @pytest.mark.parametrize("old_fixture", [None, "pre_project.sql"], ids=["fresh", "upgrade"])
 def test_shared_database_role_lifecycle(old_fixture):
     root_dsn = os.environ.get("DATABASE_URL")
@@ -87,7 +114,7 @@ def test_shared_database_role_lifecycle(old_fixture):
                 with connect() as db:
                     ledger = "SELECT version, applied_at FROM qbt_schema_migrations ORDER BY version"
                     before = db.execute(ledger).fetchall()
-                migrate()  # idempotent and preserves applied_at
+                check_grant_reconciliation()  # repeats migration and preserves applied_at
                 with connect() as db:
                     assert db.execute(ledger).fetchall() == before
                     db.execute("INSERT INTO qbt_schema_migrations VALUES (999, 'future')")

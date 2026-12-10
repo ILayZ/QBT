@@ -182,7 +182,11 @@ database-level tenant isolation: the API still enforces project access.
 3. Set `DATABASE_URL` in the operator shell from a private secret source to a
    `qbt_migrator` DSN (e.g. `postgresql://qbt_migrator:<encoded-password>@postgres/qbt`
    inside this Compose network). Apply migrations and exact role grants once,
-   then unset the variable:
+   then unset the variable. Upgrades replace the three runtime/maintenance
+   roles' direct table and column grants on managed QBT tables in the same
+   transaction as schema migration. Do not edit those grants or grant onward
+   access via a service role; the migrator does not change unrelated tables or
+   role memberships:
 
    ```bash
    docker compose run --rm --no-deps -e DATABASE_URL api python apps/platform/migrate_shared_db.py
