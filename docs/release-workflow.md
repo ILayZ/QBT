@@ -12,15 +12,15 @@ must point to a commit on the default branch. The Linux binary needs glibc 2.35
 or newer.
 
 A newly created GHCR package is private; make it public in the package settings
-after the first release if needed. Re-running a failed tag run pushes the image
-tag again, so only re-run while the release is still a draft or absent.
+after the first release if needed. Before any release writes, check the
+publication and recovery instructions below.
 
 ## Dry run
 
 Once this workflow is available on the default branch (or a fork's default
 branch), select **Actions → Release → Run workflow** and choose the ref to test.
-A manual run builds with the synthetic version `v0.0.0-rc.1`, scans the local image,
-checks the assets and uploads `qbt-release-assets` to the Actions run. It does
+A manual run builds with the synthetic version `v0.0.0-rc.1`, generates a local
+image SBOM, checks the assets and uploads `qbt-release-assets` to the Actions run. It does
 not create a tag or draft, write to GHCR, or create attestations. Expect:
 
 - `qbt-v0.0.0-rc.1-x86_64-unknown-linux-gnu`
@@ -44,6 +44,90 @@ gh attestation verify qbt-v0.1.0-x86_64-unknown-linux-gnu --repo ILayZ/QBT
 gh attestation verify qbt-v0.1.0-x86_64-pc-windows-msvc.exe --repo ILayZ/QBT
 gh attestation verify "oci://$(cat platform-image.txt)" --repo ILayZ/QBT
 ```
+
+## Partial publication and recovery
+
+The tag workflow refuses an existing draft **or** published release before
+writing anything. It resolves the Git tag explicitly, rather than a branch
+with the same name. It rechecks release and tag state after loading the
+tested archive, before the final registry lookup and push, and again
+immediately before draft creation. Put the verified digest, source commit, binary checksums and
+attestation verification in the release evidence. Consumers should pin the
+`IMAGE@sha256:…` reference in `platform-image.txt`, not a mutable version tag.
+
+1. If image publication succeeded but draft creation failed, keep the same tag
+   and re-run **failed jobs only** in the original Actions run, while the
+   original image archive is retained (one day). Do not rebuild, retag or
+   upload a replacement. The workflow compares the registry manifest's config
+   digest with the ID of the tested image restored from that archive. A match
+   reuses the already published digest without pushing; a mismatch, unknown
+   registry state or ambiguous response stops and preserves the existing tag.
+2. If a draft exists, the workflow deliberately stops. Check the original
+   packed assets and verified image digest against the draft. An authorized
+   maintainer may complete only missing assets without overwrite, and should
+   verify every existing asset by checksum before publishing. Do not unpublish,
+   edit or overwrite an already published release as a retry. If evidence is
+   missing or a published artifact is wrong, stop and prepare a new version.
+3. No new release writer or manual tag push may run alongside the workflow.
+   The Actions concurrency group serializes this workflow per Git tag, not
+   writes from outside it; GHCR tags are mutable. A successful inspect is not
+   a registry lock. Do not run external writes against version tags, and never
+   reinterpret an auth/network error as a missing image. On a first push or
+   retry blocked by an unrecognized registry response, diagnose it rather than
+   bypassing the preflight.
+
+The offline rehearsal is
+`python -m unittest discover -s scripts -p 'test_release_publication.py'`.
+It models an image published before draft creation, retries against that same
+immutable digest without a second push, and rejects replaced images, moved tags,
+existing drafts, published releases and failed reads. It neither contacts GHCR
+nor proves the live registry and new-release permission path.
+
+## Image vulnerability and exception policy
+
+The release maintainer owns sign-off and temporarily delegates it only to
+another identified repository maintainer. Before publishing a draft, scan the
+**final Linux runtime image** identified by its recorded digest with a
+maintained OS-and-language vulnerability scanner. Record the scanner version,
+advisory DB version/date, source commit, image digest, full findings and
+decision on the release checklist. Use a DB refreshed within 24 hours of
+review (or an explicitly recorded current snapshot for an offline scan).
+Inventory packages from the final image, including `apt-get` packages; SPDX,
+Cargo audit and `pip-audit` are useful evidence but not a substitute for an
+image scan. Unavailable, stale or incomplete scans block sign-off.
+
+Hold for any Critical or High finding unless a maintainer records a narrow
+exception stating the advisory, exact affected package/version, affected image
+digest, whether the path is reachable, mitigation, tracking issue, approver
+and hard expiry. For a known actively exploited or remotely reachable issue
+with no effective mitigation, do not approve an exception. Otherwise set
+expiry at or before 30 days or the next patched release, whichever comes first;
+reopen for any new image digest or advisory change. Triage other severities
+with an owner and review date instead of suppressing them globally.
+
+**Chrono**: the release maintainer owns the existing
+`RUSTSEC-2026-0543` unmaintained-dependency exception in `deny.toml`, separate
+from the image scan. Re-evaluate the replacement/migration and affected use
+before the next release and no later than **2027-01-09**. After that date,
+require a new documented maintainer decision with a tracking issue and expiry
+before accepting a release. This is a manual gate; the existing cargo-deny
+ignore stanza does not enforce dates. It does not waive any separate Chrono
+security advisory.
+
+For the release inventory, capture the PostgreSQL image digest from
+`compose.yaml`, the target schema revision from
+`apps/platform/migrations.py`, locked runtime package versions from
+`apps/platform/requirements.lock`, and the tested optional clients from
+`sdk/python/pyproject.toml` and `apps/mcp/requirements.lock`. Record the
+checkout and the actual resolved versions used by tests that intentionally
+exercise supported ranges; the lock is not evidence that every client setup
+was tested.
+
+For #279 follow-up, capture elapsed and billed runner minutes per job from
+several comparable dry runs (Linux and Windows separately); note runner labels,
+attempt count, cache policy, and image size. Use observed job durations and
+the account's billing report to estimate marginal cost before splitting lanes.
+This patch does not change the lane split, run a live scan, or verify its cost.
 
 ## Pinned inputs
 
