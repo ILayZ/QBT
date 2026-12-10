@@ -31,6 +31,20 @@ class ResearchBenchmarkTests(unittest.TestCase):
         self.assertEqual([int(b["volume"]) for b in bars[1:7]], [4, 4, 4, 1, 1, 1])
         self.assertEqual(bars[12]["timestamp"], "2020-01-01T12:00:00Z")
 
+    def test_fifo_guard_requires_two_partial_sells_per_complete_cycle(self):
+        # 25 bars contain two complete cycles; the final bar has no next open.
+        case = Case("fifo_partial_sells", (), ("orders.csv",), 25)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            artifact = path / "orders.csv"
+            artifact.write_text("side,status\n" + "sell,partial\n" * 3)
+            with self.assertRaisesRegex(ValueError, "at least 4 partial sells, saw 3"):
+                outputs(case, path, b"")
+            with artifact.open("a") as out:
+                out.write("sell,partial\nsell,filled\nbuy,partial\n")
+            _, _, proof = outputs(case, path, b"")
+        self.assertEqual(proof, {"partial_sell_rows": 4, "minimum_partial_sell_rows": 4})
+
     def test_search_comparison_ignores_only_binary_fingerprint(self):
         case = Case("search", (), ("search.json",), 120, 1)
         result = {"executable_xxh3_128": "first", "best": 1,

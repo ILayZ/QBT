@@ -88,11 +88,12 @@ are used. FIFO's synthetic path requires the opt-in volume-capped v3 model.
 | --- | --- |
 | `load_history` | CSV loading and validation through `inspect-dataset` |
 | `long_history` | MomentumSMA on the same long history; HTML, summary, ledger and equity |
-| `fifo_partial_sells` | Many thin-liquidity sells of FIFO lots under volume-capped v3; verifies nontrivial partial-sell count |
+| `fifo_partial_sells` | Many thin-liquidity sells of FIFO lots under volume-capped v3; requires at least two partial sells per complete 12-bar cycle |
 | `wide_portfolio` | Independent series, a shared cash account, v2 valuation metrics and all four artifacts |
 | `search` | Full 10×10 grid with the requested workers; heatmap rendering timed separately |
 
-Each case has one untimed warm-up, then records wall time, nearest-rank p95,
+Each case has one warm-up followed by 20 measured repeats by default. It records
+wall time, nearest-rank p95,
 spread, and process CPU and peak RSS where wait4 provides them (Linux/macOS).
 A fresh, small timing process avoids inheriting the dataset generator’s RSS
 before exec; very small commands can still inherit the probe’s baseline.

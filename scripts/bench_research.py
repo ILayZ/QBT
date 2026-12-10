@@ -20,6 +20,8 @@ from gen_fixture import START, generate
 SEARCH_LOOKBACKS = list(range(10, 110, 10))
 SEARCH_THRESHOLDS = [value / 1000 for value in range(0, 20, 2)]
 SEARCH_TRIALS = len(SEARCH_LOOKBACKS) * len(SEARCH_THRESHOLDS)
+FIFO_CYCLE_BARS = 12
+MIN_PARTIAL_SELLS_PER_CYCLE = 2
 EXECUTION = {"model": "volume_capped", "version": 3, "participation": 0.5,
              "remainder": {"policy": "carry", "max_bars": 4}}
 
@@ -50,7 +52,7 @@ def sell_fixture(path, bars):
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(("timestamp", "open", "high", "low", "close", "volume"))
         for index in range(bars):
-            phase = index % 12
+            phase = index % FIFO_CYCLE_BARS
             close = 101 if phase < 3 else 99 if phase < 11 else 100
             volume = 4 if phase <= 3 else 1
             timestamp = START + timedelta(hours=index)
@@ -144,9 +146,12 @@ def outputs(case, path, stdout):
         with (path / "orders.csv").open(newline="", encoding="utf-8") as file:
             sells = sum(r["side"] == "sell" and r["status"] == "partial"
                         for r in csv.DictReader(file))
-        if sells < case.bar_visits // 12:
-            raise ValueError(f"{case.name}: expected frequent partial sells, saw {sells}")
-        evidence["partial_sell_rows"] = sells
+        # Whole cycles reliably produce two partial sell rows on the reference
+        # model. Ignore remaining bars because the final signal executes next bar.
+        minimum_sells = (case.bar_visits // FIFO_CYCLE_BARS) * MIN_PARTIAL_SELLS_PER_CYCLE
+        if sells < minimum_sells:
+            raise ValueError(f"{case.name}: expected at least {minimum_sells} partial sells, saw {sells}")
+        evidence.update(partial_sell_rows=sells, minimum_partial_sell_rows=minimum_sells)
     return hashes, semantic, evidence
 
 
@@ -245,7 +250,7 @@ def main():
     parser.add_argument("--legs", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 4])
-    parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--compare-to", type=Path)
     args = parser.parse_args()
