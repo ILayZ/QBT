@@ -26,6 +26,7 @@ GRANT USAGE, CREATE ON SCHEMA public TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_schema_migrations OWNER TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_accounts OWNER TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_projects OWNER TO qbt_migrator;
+ALTER TABLE IF EXISTS public.qbt_rule_draft_calls OWNER TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_project_members OWNER TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_datasets OWNER TO qbt_migrator;
 ALTER TABLE IF EXISTS public.qbt_runs OWNER TO qbt_migrator;

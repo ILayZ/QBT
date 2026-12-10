@@ -36,6 +36,7 @@ from pydantic import (
 from starlette.concurrency import run_in_threadpool
 
 import object_storage as storage
+import rule_draft_budget
 import rule_drafts
 from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from migrations import MIGRATIONS
@@ -564,9 +565,14 @@ def capacity(request: Request, account_id: AccountID):
 
 
 @app.get("/v1/run-options")
-def run_options():
+def run_options(request: Request):
+    provider = rule_drafts.configured_provider()
+    try:
+        rule_drafts.route_budget(provider, shared_access=request.app.state.shared_access)
+    except ValueError:
+        provider = None
     return {**Options.model_json_schema(), "strategy_catalog": STRATEGY_CATALOG,
-            "rule_drafting": rule_drafts.configured_provider() is not None}
+            "rule_drafting": provider is not None}
 
 
 @app.post("/v1/datasets", status_code=201)
@@ -614,12 +620,29 @@ async def make_rule_draft(body: RuleDraftRequest, request: Request, project_id: 
     prompt = body.request.strip()
     if not prompt:
         raise HTTPException(422, "Describe the rule you want to draft")
-    if not request.app.state.rule_draft_limit.take(project_id):
+    try:
+        budget = rule_drafts.route_budget(provider, shared_access=request.app.state.shared_access)
+    except ValueError:
+        raise HTTPException(503, "Rule draft spend quota is not configured") from None
+    if budget is not None:
+        provider = rule_drafts.BudgetedProvider(provider, project_id, budget)
+    elif not request.app.state.rule_draft_limit.take(project_id):
         raise HTTPException(429, "Too many rule drafts; retry in a minute", headers={"Retry-After": "60"})
     try:
         return await rule_drafts.draft(
             provider, prompt, STRATEGY_CATALOG["rule_document"], validate=validate_rule_document,
         )
+    except rule_draft_budget.DraftRejected as error:
+        if error.reason == "input":
+            raise HTTPException(422, "Rule draft exceeds the configured model input limit") from None
+        if error.reason == "rate":
+            raise HTTPException(429, "Too many rule drafts; retry in a minute",
+                                headers={"Retry-After": "60"}) from None
+        if error.reason == "overage":
+            raise HTTPException(503, "Rule drafting paused after a model usage overage") from None
+        raise HTTPException(429, "Daily rule draft spend quota exhausted") from None
+    except DatabaseError:
+        raise HTTPException(503, "Rule draft spend quota unavailable") from None
     except TimeoutError:
         raise HTTPException(504, "Rule draft provider timed out") from None
     except rule_drafts.ProviderError:

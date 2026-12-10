@@ -11,7 +11,13 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from apps.agents.alpaca import AlpacaMarketData, AlpacaPaper, _transport
-from apps.agents.venue_contract import OrderIntent, VenueRejected, VenueSubmissionExpired, VenueUnavailable
+from apps.agents.venue_contract import (
+    OrderIntent,
+    VenueOrderReportUnusable,
+    VenueRejected,
+    VenueSubmissionExpired,
+    VenueUnavailable,
+)
 
 D = Decimal
 NOW = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
@@ -246,6 +252,31 @@ class AlpacaPaperTests(unittest.TestCase):
         self.assertEqual([x[0] for x in self.remote.calls], ["GET", "DELETE", "GET"])
         self.assertEqual(self.remote.calls[1][1], "https://paper-api.alpaca.markets/v2/orders/alpaca-1")
         self.assertEqual(parse_qs(urlsplit(self.remote.calls[2][1]).query), {"client_order_id": ["paper-1"]})
+
+    def test_only_matching_positive_lookup_on_pinned_account_identifies_an_unusable_report(self):
+        for response, pinned, expected in (
+            ((200, {"client_order_id": "paper-1", "symbol": "MSFT"}), True, VenueOrderReportUnusable),
+            ((200, {"client_order_id": "paper-2", "symbol": "MSFT"}), True, VenueUnavailable),
+            ((200, {"client_order_id": "paper-1", "symbol": "MSFT"}), False, VenueUnavailable),
+            ((503, {"client_order_id": "paper-1"}), True, VenueUnavailable),
+            ((200, TimeoutError()), True, VenueUnavailable),
+            ((404, {"client_order_id": "paper-1"}), True, None),
+        ):
+            with self.subTest(pinned=pinned, expected=expected):
+                remote = Fake(*([(200, ACCOUNT)] if pinned else []), response)
+                client = AlpacaPaper(
+                    "paper-key", "paper-secret", transport=remote,
+                    expected_account_id=ACCOUNT["id"] if pinned else None,
+                )
+                if expected is None:
+                    self.assertIsNone(client.lookup("paper-1", "AAPL"))
+                else:
+                    with self.assertRaises(VenueUnavailable) as failure:
+                        client.lookup("paper-1", "AAPL")
+                    if expected is VenueOrderReportUnusable:
+                        self.assertIs(type(failure.exception), expected)
+                    else:
+                        self.assertNotIsInstance(failure.exception, VenueOrderReportUnusable)
 
     def test_lookup_missing_and_cancel_pending_are_not_acknowledged_as_canceled(self):
         client = self.make((404, {}), (200, raw_order()), (204, b""), (200, raw_order(status="pending_cancel")))
