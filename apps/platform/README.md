@@ -356,7 +356,7 @@ docker run --rm -v "$PWD/apps/platform:/w" -w /w python:3.12-slim-bookworm \
   sh -c "pip install pip-tools && pip-compile --generate-hashes --strip-extras --output-file requirements.lock requirements.txt"
 ```
 
-Base images are pinned by digest in `Dockerfile` and `compose.yaml`. Dependabot proposes weekly updates against `develop`.
+Base images are pinned by digest in `Dockerfile` and `compose.yaml`. Dependabot proposes weekly updates against `develop`. CI audits every lock with `pip-audit`, and `python scripts/check_ci_pins.py` fails when a package in `requirements.txt` or `requirements-dev.in` is missing from its lock or a lock entry lacks a hash.
 
 ## Machine-readable results
 

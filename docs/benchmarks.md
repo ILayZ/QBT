@@ -54,10 +54,79 @@ Two repeats give a very rough spread estimate. Treat these numbers as a smoke ba
 
 The `indicators` row is the sum of the first timed pass over the three indicators.
 
-## Scenarios to add
+## Scenarios to add to the legacy smoke harness
 
 - Portfolio (#74): one row per portfolio command.
 - Stress (#77): one row per stress scenario.
 - Paper trading (#82): one row per paper-trading command.
 
 Each new feature PR should add its scenario row.
+
+## Research scaling baseline (#276)
+
+Use the opt-in harness to measure a **release** binary with identical offline
+fixtures before considering worker-capacity or engine changes:
+
+```bash
+cargo build --release --locked -p qbt-cli
+python scripts/bench_research.py --qbt target/release/qbt --repeats 20 \
+  --workers 1 4 --out bench-results/research-before.json
+# Build the candidate in a separate checkout; reuse this harness and workload.
+python scripts/bench_research.py --qbt /path/to/candidate/target/release/qbt \
+  --repeats 20 --workers 1 4 --compare-to bench-results/research-before.json \
+  --out bench-results/research-after.json
+```
+
+The default scale is 100,000 hourly bars, 20 independently seeded portfolio
+legs with 25,000 bars each, and 100 MomentumSMA search trials. Tune
+`--bars`, `--portfolio-bars`, `--legs` and `--seed` for controlled comparisons.
+For a quick real-CLI smoke, use `--bars 360 --portfolio-bars 120 --legs 3
+--workers 1 2 --repeats 2`. No services, network calls or trading credentials
+are used. FIFO's synthetic path requires the opt-in volume-capped v3 model.
+
+| Case | Workload |
+| --- | --- |
+| `load_history` | CSV loading and validation through `inspect-dataset` |
+| `long_history` | MomentumSMA on the same long history; HTML, summary, ledger and equity |
+| `fifo_partial_sells` | Many thin-liquidity sells of FIFO lots under volume-capped v3; requires at least two partial sells per complete 12-bar cycle |
+| `wide_portfolio` | Independent series, a shared cash account, v2 valuation metrics and all four artifacts |
+| `search` | Full 10×10 grid with the requested workers; heatmap rendering timed separately |
+
+Each case has one warm-up followed by 20 measured repeats by default. It records
+wall time, nearest-rank p95,
+spread, and process CPU and peak RSS where wait4 provides them (Linux/macOS).
+A fresh, small timing process avoids inheriting the dataset generator’s RSS
+before exec; very small commands can still inherit the probe’s baseline.
+The p95 of fewer than 20 repeats is the maximum or close to it; small smokes
+are correctness evidence, not capacity forecasts. CLI timing includes startup,
+I/O and reporting unless a stage is explicitly separate. Fixture preparation,
+standalone history load, and search-report rendering are separate measurements;
+do not estimate internal simulator time by subtracting them. Normalized CPU
+seconds per 1,000 estimated input-bar visits or per trial are **process CPU
+time**, not wall time multiplied by configured worker count, and are not hosted
+worker-seconds.
+
+Reports include host and CPU-affinity information, requested workers, exact CLI
+SHA-256, harness Git revision/dirty status, workload parameters and fixture
+hashes. Record the CLI build commit, toolchain and flags alongside the report
+when benchmarking a separately built binary; the harness Git revision denotes
+the harness only. Freeze the binary, keep fonts and plotting dependencies the
+same and run on a quiet machine. Each run verifies identical raw output across
+repeats and equivalent output across worker counts. An optional candidate
+comparison checks equivalent output across builds, refuses mismatched inputs and
+exits nonzero on changed artifacts. The only omitted field in semantic
+comparison is search JSON's executable fingerprint; the raw hash and
+fingerprint are still retained. Intentional output changes need an explicit
+diff and review, not a silently refreshed baseline.
+
+This is the offline research slice of #276. Before sizing shared-service
+workers, test the actual API/worker stack on a **disposable** PostgreSQL and
+object store with representative retained run history. Collect submission to
+completion p95 for a fixed arrival schedule, queue age, process/container RSS,
+database pool waits/timeouts and connections, stage times and bytes transferred
+for dataset reads and artifact publication. Capture an
+`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of the production queue-metrics
+aggregation against the same seeded run history. Record dataset and deployment
+digests, lease/pool/worker settings, state distribution and warm/cold storage
+conditions; verify the returned artifacts against the single-run reference.
+The research report does not measure those hosted service limits.

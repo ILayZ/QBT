@@ -47,27 +47,27 @@ def total_ram_kib():
     return None
 
 
-def run_timed(cmd, env, work):
+def run_timed(cmd, env, work, *, cwd=REPO):
     stdout_path, stderr_path = work / "stdout.txt", work / "stderr.txt"
-    with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
-        start = time.perf_counter()
-        proc = subprocess.Popen([str(c) for c in cmd], cwd=REPO, env=env, stdout=out, stderr=err)
-        if POSIX_RSS:
-            _, status, usage = os.wait4(proc.pid, 0)
-            returncode = os.waitstatus_to_exitcode(status)
-            proc.returncode = returncode
-            peak = usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
-        else:
-            returncode = proc.wait()
-            peak = None
-        seconds = time.perf_counter() - start
-    return {
-        "returncode": returncode,
-        "seconds": seconds,
-        "peak": peak,
-        "stdout": stdout_path.read_bytes(),
-        "stderr": stderr_path.read_text(errors="replace"),
-    }
+    argv = [str(c) for c in cmd]
+    if POSIX_RSS:
+        # wait4 can include RSS inherited before exec. Measure from a fresh,
+        # small interpreter rather than inheriting the fixture generator's RSS.
+        probe = Path(__file__).with_name("bench_probe.py").resolve()
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(probe), str(stdout_path), str(stderr_path), *argv],
+            cwd=cwd, env=env, capture_output=True, check=True,
+        )
+        result = json.loads(result.stdout)
+    else:
+        with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+            start = time.perf_counter()
+            proc = subprocess.run(argv, cwd=cwd, env=env, stdout=out, stderr=err)
+            seconds = time.perf_counter() - start
+        result = {"returncode": proc.returncode, "seconds": seconds, "peak": None,
+                  "cpu_seconds": None}
+    return {**result, "stdout": stdout_path.read_bytes(),
+            "stderr": stderr_path.read_text(errors="replace")}
 
 
 def trial(scenario, env, work):
