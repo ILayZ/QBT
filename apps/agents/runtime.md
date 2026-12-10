@@ -273,8 +273,9 @@ wait for it to finish.
 For a prepared order, reconcile reports `known_unsent` (exit 3) without
 releasing the reservation; use the separate resolution workflow above.
 After resolution, an explicit reconcile of that same ID checks the pinned
-paper account. Any report about this provably unsent order quarantines the
-session without booking a fill; an unavailable lookup is not confirmation.
+paper account. A report with the exact resolved ID quarantines the session
+without booking a fill, even if its other fields make it unusable as an
+order snapshot. A missing ID or unavailable lookup is not confirmation.
 Polling also checks at most one such ID per tick for 24 hours after
 resolution, with at least 15 minutes between automatic lookups of the same
 ID. These are operational sampling limits: a day covers same-day delayed

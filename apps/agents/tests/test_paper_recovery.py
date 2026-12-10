@@ -14,9 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from apps.agents.alpaca import ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
+from apps.agents.alpaca import AlpacaPaper, ClosedBar, InstrumentRules, PaperCapabilities, QuoteSnapshot
 from apps.agents.deploy.poll_fixture import update_heartbeat
 from apps.agents.deploy.supervisor import healthy
 from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
@@ -191,6 +192,36 @@ class PaperRecoveryTests(TestCase):
         self.assertEqual(self.venue.calls, [])
         with self.assertRaises(GuardError):
             self.rt.set_paused(self.sid, False)
+
+    def test_poll_quarantines_matching_alpaca_id_with_unusable_report(self):
+        cid = self.resolve_preparation("prepared-for-alpaca-watch")
+        account_id = self.venue.paper_account_id
+        requests = []
+
+        def transport(method, url, _headers, body):
+            endpoint = urlsplit(url)
+            self.assertEqual((method, endpoint.scheme, endpoint.netloc, body),
+                             ("GET", "https", "paper-api.alpaca.markets", None))
+            requests.append(endpoint.path)
+            if endpoint.path == "/v2/account":
+                return 200, json.dumps({"id": account_id}).encode()
+            self.assertEqual(endpoint.path, "/v2/orders:by_client_order_id")
+            self.assertEqual(parse_qs(endpoint.query), {"client_order_id": [cid]})
+            return 200, json.dumps({"client_order_id": cid, "symbol": "MSFT"}).encode()
+
+        self.venue = AlpacaPaper("fixture-key", "fixture-secret", transport=transport,
+                                 expected_account_id=account_id)
+        before = self.rt.status(self.sid)
+        hold = Hold()
+        self.assertEqual(self.poll(hold).reason, "venue_mismatch")
+        self.assertEqual(requests, ["/v2/account", "/v2/orders:by_client_order_id"])
+        self.assertEqual(hold.calls, 0)
+        after = self.rt.status(self.sid)
+        self.assertEqual((after["cash"], after["position"], after["orders"]),
+                         (before["cash"], before["position"], before["orders"]))
+        watch = self.rt.journal(self.sid)[-1]
+        self.assertEqual(watch["kind"], "resolved_unsent_watch")
+        self.assertEqual(watch["payload"]["outcome"], "unexpected_venue_report")
 
     def test_tombstone_watch_bounds_lookups_and_ignores_expired(self):
         ancient = self.resolve_preparation("aged")

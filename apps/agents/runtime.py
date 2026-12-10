@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .model_gateway import MAX_RECEIPT_NANO_USD, MAX_RECEIPT_TOKENS, Failure, Receipt
-from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected, VenueSubmissionExpired
+from .venue_contract import (
+    OrderIntent,
+    PaperVenue,
+    VenueError,
+    VenueOrder,
+    VenueOrderReportUnusable,
+    VenueRejected,
+    VenueSubmissionExpired,
+)
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
@@ -1152,12 +1160,16 @@ class PaperRuntime:
             raise GuardError("checking a resolved order requires a paper venue")
         sid, cid = row["session_id"], row["client_id"]
         try:
-            reply = venue.lookup(cid, session["config"]["symbol"])
+            found = venue.lookup(cid, session["config"]["symbol"]) is not None
+        except VenueOrderReportUnusable:
+            # The pinned account returned the watched ID. Its other fields
+            # need not be usable to contradict a never-authorized resolution.
+            found = True
         except VenueError:
             self._fence(db, lease)
             return "lookup_unavailable"
         self._fence(db, lease)
-        if reply is None:
+        if not found:
             return "resolved_unsent_no_report"
         self._pause(db, sid, "venue_mismatch")
         self._audit(db, sid, "venue_result_rejected", client_order_id=cid, reason="resolved_unsent_has_venue_report")
