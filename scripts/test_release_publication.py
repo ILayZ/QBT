@@ -30,6 +30,7 @@ class FakeRelease:
         self.remote_config = LOCAL
         self.manifest_type = "application/vnd.docker.distribution.manifest.v2+json"
         self.push_writes_tag = True
+        self.on_load = None
         self.calls = []
 
     def run(self, args, **kwargs):
@@ -44,8 +45,11 @@ class FakeRelease:
             if args[2] == "--paginate":
                 return reply("\n".join(json.dumps([r.get("tag_name") for r in page])
                                        for page in self.release_pages))
+            assert args == ("gh", "api", f"repos/{REPO}/commits/tags/{VERSION}", "--jq", ".sha")
             return reply(self.actual_source)
         if args[:2] == ("docker", "load"):
+            if self.on_load:
+                self.on_load()
             return reply()
         if args[:3] == ("docker", "image", "inspect"):
             return reply(json.dumps({"Id": LOCAL, "Config": {
@@ -139,6 +143,24 @@ class PublicationTests(unittest.TestCase):
         self.remote.tag_digest = OTHER
         self.assertEqual(self.invoke("verify", "--digest", REMOTE)[0], 1)
         self.assertNotIn(("docker", "push", TAG), self.remote.calls)
+
+    def test_git_state_changed_during_archive_load_never_pushes(self):
+        for state_change, reason in (
+            (lambda: setattr(self.remote, "actual_source", "9" * 40), "queued source commit"),
+            (lambda: self.remote.release_pages[1].append({"tag_name": VERSION, "draft": False}),
+             "release exists"),
+        ):
+            with self.subTest(reason=reason):
+                self.remote.actual_source = SOURCE
+                self.remote.release_pages[1] = []
+                self.remote.calls.clear()
+                self.remote.on_load = state_change
+                code, _, err = self.invoke("image", "--archive", "tested.tar.gz")
+                self.assertEqual(code, 1)
+                self.assertIn(reason, err)
+                self.assertIn(("docker", "load", "--input", "tested.tar.gz"), self.remote.calls)
+                self.assertNotIn(("docker", "push", TAG), self.remote.calls)
+                self.assertFalse(any(call[:2] == ("docker", "buildx") for call in self.remote.calls))
 
     def test_successful_push_without_confirmed_readback_stops(self):
         self.remote.push_writes_tag = False

@@ -48,9 +48,10 @@ gh attestation verify "oci://$(cat platform-image.txt)" --repo ILayZ/QBT
 ## Partial publication and recovery
 
 The tag workflow refuses an existing draft **or** published release before
-writing anything. It checks the current source tag before recording and
-attesting a verified registry digest, and checks both again immediately before
-draft creation. Put the verified digest, source commit, binary checksums and
+writing anything. It resolves the Git tag explicitly, rather than a branch
+with the same name. It rechecks release and tag state after loading the
+tested archive, before the final registry lookup and push, and again
+immediately before draft creation. Put the verified digest, source commit, binary checksums and
 attestation verification in the release evidence. Consumers should pin the
 `IMAGE@sha256:…` reference in `platform-image.txt`, not a mutable version tag.
 

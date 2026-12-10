@@ -26,7 +26,7 @@ from shared import (
     configure_logging,
     connect,
     database_pool,
-    initialize,
+    initialize_runtime,
     option_flags,
 )
 
@@ -462,7 +462,7 @@ def main():
     if os.name == "posix":
         signal.signal(signal.SIGTERM, stop_worker)
     with database_pool(default_max=2, connect_timeout=5, required_capacity=2):
-        initialize()
+        initialize_runtime("qbt_worker")
         build = build_id()
         poller = Poller(settings)
         while stop_status is None:

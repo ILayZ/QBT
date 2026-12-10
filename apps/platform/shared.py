@@ -12,7 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from migrations import apply_migrations
+from migrations import MIGRATIONS, apply_migrations
 
 BINARY = Path(os.environ.get("QBT_BINARY", "target/release/qbt")).resolve()
 LOCAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
@@ -178,6 +178,34 @@ def connect(*, timeout=None, **kwargs):
 def initialize():
     with connect() as db:
         apply_migrations(db)
+
+
+def require_database_role(db, role):
+    row = db.execute("""
+        SELECT current_user = %s AND current_user = session_user
+               AND NOT (rolsuper OR rolcreaterole OR rolcreatedb
+                        OR rolreplication OR rolbypassrls) AS valid
+        FROM pg_catalog.pg_roles WHERE rolname = current_user
+    """, (role,)).fetchone()
+    if not row or not row["valid"]:
+        raise RuntimeError(f"Expected PostgreSQL role {role} without cluster privileges")
+
+
+def initialize_runtime(role):
+    mode = os.environ.get("QBT_DB_SCHEMA_MODE", "auto")
+    if mode == "auto":
+        initialize()
+        return
+    if mode != "verify":
+        raise RuntimeError("Set QBT_DB_SCHEMA_MODE to auto or verify")
+    with connect() as db:
+        require_database_role(db, role)
+        found = db.execute("SELECT to_regclass('public.qbt_schema_migrations') AS ledger").fetchone()
+        if found["ledger"] is None:
+            raise RuntimeError("Platform schema is missing; run the shared database migrator")
+        versions = {row["version"] for row in db.execute("SELECT version FROM public.qbt_schema_migrations")}
+        if versions != {version for version, _, _ in MIGRATIONS}:
+            raise RuntimeError("Platform schema does not match this build; use the matching migrator or image")
 
 
 def option_flags(options, work):

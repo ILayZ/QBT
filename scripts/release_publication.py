@@ -53,7 +53,7 @@ def check_release(repo, version, source):
             raise PublicationError("unexpected GitHub release list")
         if version in tags:
             raise PublicationError("a draft or published release exists; refusing to replace its artifacts")
-    actual = checked("resolve source tag", "gh", "api", f"repos/{repo}/commits/{version}", "--jq", ".sha").strip()
+    actual = checked("resolve source tag", "gh", "api", f"repos/{repo}/commits/tags/{version}", "--jq", ".sha").strip()
     if actual != source:
         raise PublicationError("the tag does not resolve to the queued source commit")
 
@@ -89,7 +89,7 @@ def check_config(image, digest, expected_id):
         raise PublicationError("the version tag identifies a different image; refusing to overwrite it")
 
 
-def publish_or_reuse(image, version, source, archive):
+def publish_or_reuse(repo, image, version, source, archive):
     tag = f"{image}:{version}"
     checked("load tested image", "docker", "load", "--input", archive, deadline=600)
     local = json.loads(checked("inspect tested image", "docker", "image", "inspect", tag, "--format", "{{json .}}"))
@@ -99,6 +99,9 @@ def publish_or_reuse(image, version, source, archive):
     if not isinstance(labels, dict) or labels.get("org.opencontainers.image.revision") != source:
         raise PublicationError("the tested image does not identify the queued source commit")
     image_id = require_digest(local.get("Id"))
+    # Loading the archive can take minutes. Revalidate GitHub only after it
+    # returns, then check registry absence immediately before a first push.
+    check_release(repo, version, source)
     found = remote_digest(tag, allow_missing=True)
     if found is not None:
         check_config(image, found, image_id)
@@ -137,7 +140,7 @@ def main():
         if args.step == "image":
             if not args.archive:
                 parser.error("--archive is required for image publication")
-            print(publish_or_reuse(image, version, source, args.archive))
+            print(publish_or_reuse(repo, image, version, source, args.archive))
         elif args.step == "verify":
             if remote_digest(f"{image}:{version}") != require_digest(args.digest):
                 raise PublicationError("registry tag moved since verification; refusing to create the release")
