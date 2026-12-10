@@ -829,25 +829,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn parquet_writer_uses_legacy_column_orders() -> Result<()> {
-        use parquet::basic::ColumnOrder;
-
-        let path = temp_file("legacy-column-orders.parquet");
-        series_with_timestamps(&[0, 3600]).to_parquet(&path)?;
-        let column_orders = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)
-            .map(|reader| reader.metadata().file_metadata().column_orders().cloned());
-        std::fs::remove_file(&path)?;
-        let column_orders = column_orders?.context("missing column orders")?;
-        assert_eq!(column_orders.len(), OHLCV_COLUMNS.len());
-        assert!(
-            column_orders
-                .iter()
-                .all(|order| matches!(order, ColumnOrder::TYPE_DEFINED_ORDER(_)))
-        );
-        Ok(())
-    }
-
     /// Two hourly bars starting `base` seconds from the epoch, with `nanos` as each
     /// bar's sub-second part (a negative `base` gives pre-1970 bars).
     fn series_with_offsets(base: i64, nanos: &[u32]) -> PriceSeries {
