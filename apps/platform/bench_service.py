@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from statistics import median
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
@@ -216,13 +217,16 @@ def seed_history(db, dataset, count):
             db.execute("SELECT state, count(*) FROM qbt_runs GROUP BY state")}
 
 
-def collect_runs(port, payload, samples, interval):
+def collect_runs(port, payload, samples, interval, *, acknowledged=None):
     start = time.perf_counter()
 
     def submit(expected):
         began = time.perf_counter()
         run_id = json.loads(http(port, "/v1/runs", data=payload, status=202))["id"]
-        return run_id, began - expected, time.perf_counter() - began
+        receipt = run_id, began - expected, time.perf_counter() - began
+        if acknowledged is not None:
+            acknowledged.put(run_id)
+        return receipt
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = []
@@ -236,7 +240,8 @@ def collect_runs(port, payload, samples, interval):
     return result
 
 
-def observe(db, port, count, processes, *, reference_id=None, submissions=None):
+def observe(db, port, count, processes, *, run_ids=(), acknowledged=None, submissions=None):
+    observed_ids = set(run_ids)
     snapshot = {"rss_pid_max_kib": {}, "oldest_queued_seconds_max": 0.0, "client_connections_max": 0,
                 "queued_max": 0}
     deadline = time.monotonic() + 330 + count * 5
@@ -245,14 +250,21 @@ def observe(db, port, count, processes, *, reference_id=None, submissions=None):
             raise RuntimeError("API or worker exited during benchmark")
         if submissions is not None and submissions.done():
             submissions.result()  # Propagate API failures promptly.
+        if acknowledged is not None:
+            while True:
+                try:
+                    observed_ids.add(acknowledged.get_nowait())
+                except Empty:
+                    break
+        # The /metrics probe intentionally measures retained history. Keep
+        # this separate observer on the acknowledged run primary keys only.
         runs = db.execute("""
             SELECT id, state, attempts,
                 EXTRACT(EPOCH FROM (first_started_at - created_at))::float8 AS queue,
                 EXTRACT(EPOCH FROM (finished_at - created_at))::float8 AS complete,
                 EXTRACT(EPOCH FROM (finished_at - first_started_at))::float8 AS processing
-            FROM qbt_runs WHERE build <> 'benchmark-history'
-            AND id IS DISTINCT FROM %s::uuid
-        """, (reference_id,)).fetchall()
+            FROM qbt_runs WHERE id = ANY(%s::uuid[])
+        """, (sorted(observed_ids),)).fetchall() if observed_ids else []
         if any(row["state"] in {"failed", "cancelled"} for row in runs):
             raise RuntimeError("Benchmark run failed or was cancelled")
         metrics = http(port, "/metrics").decode().splitlines()
@@ -360,11 +372,13 @@ def run(args, directory):
             processes = {"api": api, **{name: proc for name, (proc, _) in workers.items()}}
             payload = json.dumps({"dataset": dataset, "options": {"strategy": "DCA", "capital": 1000}}).encode()
             reference_id = collect_runs(api_port, payload, 1, 0)[0][0]
-            observe(db, api_port, 1, processes)
+            observe(db, api_port, 1, processes, run_ids=(reference_id,))
             reference = artifact_hashes(api_port, reference_id)
             with ThreadPoolExecutor(max_workers=1) as scheduler:
-                pending = scheduler.submit(collect_runs, api_port, payload, args.runs, args.interval)
-                rows, sampled = observe(db, api_port, args.runs, processes, reference_id=reference_id,
+                acknowledged = SimpleQueue()
+                pending = scheduler.submit(collect_runs, api_port, payload, args.runs, args.interval,
+                                           acknowledged=acknowledged)
+                rows, sampled = observe(db, api_port, args.runs, processes, acknowledged=acknowledged,
                                         submissions=pending)
                 submitted = pending.result()
             ids = {row[0] for row in submitted}
@@ -428,10 +442,10 @@ def parser():
 def main():
     cli = parser()
     args = cli.parse_args()
-    if (sys.platform != "linux" or not 1 <= args.bars <= 100000 or not 1 <= args.runs <= 100
+    if (sys.platform != "linux" or not 2 <= args.bars <= 100000 or not 1 <= args.runs <= 100
             or not 1 <= args.retained <= 1000000 or not 1 <= args.workers <= 8 or not 2 <= args.pool_max <= 6
             or not 0 <= args.interval <= 5):
-        cli.error("requires Linux; bars 1..100000, runs 1..100, retained 1..1000000, "
+        cli.error("requires Linux; bars 2..100000, runs 1..100, retained 1..1000000, "
                   "workers 1..8, pool-max 2..6 and interval 0..5")
     for field in ("qbt", "pg_bin", "rustfs", "out"):
         setattr(args, field, getattr(args, field).resolve())

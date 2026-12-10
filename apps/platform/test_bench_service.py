@@ -1,5 +1,7 @@
 """Small regressions for the opt-in service benchmark."""
 
+from queue import SimpleQueue
+
 import pytest
 
 import bench_service
@@ -26,6 +28,7 @@ def test_subprocess_environment_excludes_service_configuration(monkeypatch):
         monkeypatch.setenv(env, "not-for-the-benchmark")
         assert env not in clean_environment()
 
+
 def test_postgres_initialization_passes_password_through_stdin(monkeypatch, tmp_path):
     def invoke(command, **kwargs):
         assert "--pwfile=/dev/stdin" in command
@@ -37,3 +40,59 @@ def test_postgres_initialization_passes_password_through_stdin(monkeypatch, tmp_
     monkeypatch.setattr(bench_service.subprocess, "run", invoke)
     bench_service.initialize_postgres(tmp_path, tmp_path, "test-placeholder", {})
     assert list(tmp_path.iterdir()) == []  # No local password file is created by the harness.
+
+
+def test_observer_reads_only_incrementally_acknowledged_run_ids(monkeypatch):
+    acknowledgements = SimpleQueue()
+    first = "00000000-0000-0000-0000-000000000001"
+    second = "00000000-0000-0000-0000-000000000002"
+    expected_reads = iter([[first], [first, second]])
+
+    class DB:
+        def execute(self, query, params=()):
+            if "FROM qbt_runs" in query:
+                assert "WHERE id = ANY(%s::uuid[])" in query
+                assert params == (next(expected_reads),)
+                self.ids = params[0]
+            else:
+                assert "FROM pg_stat_activity" in query
+            return self
+
+        def fetchall(self):
+            return [{"id": run_id, "state": "succeeded", "attempts": 1} for run_id in self.ids]
+
+        def fetchone(self):
+            return {"n": 2}
+
+    def poll(_):
+        acknowledgements.put(next(to_acknowledge))
+
+    to_acknowledge = iter([first, second])
+    monkeypatch.setattr(bench_service.time, "sleep", poll)
+    monkeypatch.setattr(bench_service, "http", lambda *_: b'qbt_queue_oldest_seconds 0\nqbt_runs{state="queued"} 1')
+    rows, _ = bench_service.observe(DB(), 1, 2, {}, acknowledged=acknowledgements)
+    assert [row["id"] for row in rows] == [first, second]
+    assert list(expected_reads) == []
+
+
+@pytest.mark.parametrize(("bars", "valid"), [(1, False), (2, True)])
+def test_cli_validates_minimum_bars_before_starting_stack(monkeypatch, tmp_path, capsys, bars, valid):
+    monkeypatch.setattr(bench_service.sys, "platform", "linux")
+    monkeypatch.setattr(bench_service.sys, "argv", [
+        "bench_service", "--bars", str(bars), "--qbt", "/unused", "--pg-bin", "/unused",
+        "--rustfs", "/unused", "--out", str(tmp_path / "report.json"),
+    ])
+
+    class RunnerReached(Exception):
+        pass
+
+    def stop_after_validation(*_args, **_kwargs):
+        raise RunnerReached
+
+    monkeypatch.setattr(bench_service, "run", stop_after_validation)
+    monkeypatch.setattr(bench_service, "file_digest", lambda _path: "fixture")
+    with pytest.raises(RunnerReached if valid else SystemExit) as exc:
+        bench_service.main()
+    if not valid:
+        assert exc.value.code == 2
+        assert "bars 2..100000" in capsys.readouterr().err
