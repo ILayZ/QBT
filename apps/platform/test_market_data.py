@@ -303,7 +303,7 @@ def verify_cli_validation():
     def fail_if_called(*_args, **_kwargs):
         raise AssertionError("Should have failed validation before DB or Binance call")
 
-    with patch("manage_market_data.initialize", side_effect=fail_if_called), \
+    with patch("manage_market_data.initialize_runtime", side_effect=fail_if_called), \
             patch("manage_market_data.BinanceSpotKlines", side_effect=fail_if_called):
         assert_cli_exit(cli_args(start="2024-01-01T00:30:00Z"), 2, "hour-aligned")
         assert_cli_exit(cli_args(end="2024-01-02T00:00:01Z"), 2, "hour-aligned")
@@ -329,13 +329,13 @@ def verify_cli_validation():
 
         yield FakeDB()
 
-    with patch("manage_market_data.initialize"), \
+    with patch("manage_market_data.initialize_runtime"), \
             patch("manage_market_data.connect", return_value=fake_connect(None)), \
             patch("manage_market_data.BinanceSpotKlines", side_effect=fail_if_called):
         assert_cli_exit(cli_args(), 1, "Unknown project")
 
     adapter = BinanceSpotKlines(FakeTransport(PAGES), lambda _delay: None)
-    with patch("manage_market_data.initialize"), \
+    with patch("manage_market_data.initialize_runtime"), \
             patch("manage_market_data.connect", return_value=fake_connect((1,))), \
             patch("manage_market_data.BinanceSpotKlines", return_value=adapter), \
             patch("manage_market_data.MAX_DATASET_BYTES", 100):

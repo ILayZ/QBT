@@ -52,7 +52,7 @@ from shared import (
     configure_logging,
     connect,
     database_pool,
-    initialize,
+    initialize_runtime,
     max_search_trials,
     option_flags,
     project_quotas,
@@ -370,7 +370,7 @@ def host_name(value):
 async def lifespan(app):
     configure_logging(LOGGER)
     with database_pool(default_max=8, connect_timeout=3):
-        initialize()
+        initialize_runtime("qbt_api")
         app.state.shared_access = access_mode()
         app.state.allowed_hosts = allowed_hosts()
         app.state.project_quotas = project_quotas(app.state.shared_access)

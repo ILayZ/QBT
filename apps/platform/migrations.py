@@ -142,7 +142,7 @@ MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
 )
 
 
-def apply_migrations(db):
+def apply_migrations(db, *, reject_newer=False):
     # Serialize all API and worker starts before reading or changing the schema.
     db.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK,))
     db.execute("""
@@ -153,6 +153,8 @@ def apply_migrations(db):
         )
     """)
     applied = {row["version"] for row in db.execute("SELECT version FROM qbt_schema_migrations")}
+    if reject_newer and not applied.issubset({version for version, _, _ in MIGRATIONS}):
+        raise RuntimeError("Database contains migrations unknown to this build")
     for version, name, step in MIGRATIONS:
         if version in applied:
             continue
