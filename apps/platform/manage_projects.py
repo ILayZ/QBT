@@ -4,7 +4,7 @@ from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 from projects import token_digest
-from shared import LOCAL_PROJECT_ID, connect, initialize
+from shared import LOCAL_PROJECT_ID, connect, initialize_runtime
 
 
 def main():
@@ -23,7 +23,7 @@ def main():
     if args.command == "create-project" and not 1 <= len(args.name.strip()) <= 80:
         parser.error("Project name must contain 1–80 characters")
 
-    initialize()
+    initialize_runtime("qbt_maintenance")
     with connect() as db:
         if args.command == "create-account":
             account_id, token = uuid4(), token_urlsafe(32)
