@@ -9,6 +9,7 @@ on:
       - '.dockerignore'
       - 'Dockerfile'
       - 'compose.yaml'
+      - 'compose.shared.yaml'
       - 'Cargo.*'
       - 'apps/cli/**'
       - 'apps/platform/**'
@@ -52,7 +53,7 @@ jobs:
           # Keep these paths in sync with the push filter above. Disable rename
           # detection so a file moved out of the stack still triggers Compose.
           git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- \
-            .dockerignore Dockerfile compose.yaml ':(top,glob)Cargo.*' \
+            .dockerignore Dockerfile compose.yaml compose.shared.yaml ':(top,glob)Cargo.*' \
             apps/cli apps/platform apps/web crates data/sample_btc_1h.csv \
             .github/workflows/compose.yml || diff_status=$?
 
@@ -148,10 +149,25 @@ jobs:
           curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$QBT_TEST_RESTORE_S3_ENDPOINT/health"
           QBT_BINARY="$work/qbt" python apps/platform/check_paired_restore.py
 
+      # Shared mode needs its own disposable PostgreSQL volume: provisioning creates
+      # cluster-wide roles and must not touch the local-mode project above.
+      - name: Verify shared-mode Compose with separate database roles
+        if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
+        env:
+          COMPOSE_PROJECT_NAME: qbt-shared-smoke
+          QBT_PORT: '8766'
+        run: |
+          docker tag "qbt-compose-smoke-platform:local" "${COMPOSE_PROJECT_NAME}-platform:local"
+          python3 apps/platform/check_shared_compose.py
+
       - name: Show service logs on failure
         if: failure() && (github.event_name != 'pull_request' || steps.stack.outputs.required == 'true')
-        run: docker compose logs --no-color --tail=100
+        run: |
+          docker compose logs --no-color --tail=100
+          COMPOSE_PROJECT_NAME=qbt-shared-smoke docker compose logs --no-color --tail=100
 
       - name: Remove the CI test project and its test volume
         if: always() && (github.event_name != 'pull_request' || steps.stack.outputs.required == 'true')
-        run: docker compose down --volumes
+        run: |
+          docker compose down --volumes
+          COMPOSE_PROJECT_NAME=qbt-shared-smoke docker compose down --volumes
