@@ -156,6 +156,13 @@ timestamp,open,high,low,close,volume
 - Prices must be finite and positive. The low and high must contain both the open and the close. Volume must be finite and nonnegative.
 - Parquet uses the same column names with a datetime `timestamp` column and is limited to 10 million rows per file.
 
+**Parquet compatibility:** Current QBT reads existing Parquet datasets, including
+files written by older QBT versions. Newly written Parquet may use IEEE 754
+floating-point column-order metadata that older, Polars-based QBT binaries
+cannot parse. Upgrade QBT before sharing new Parquet files with those users.
+For older experiment replays, keep the original dataset and the exact binary
+used for the run; do not overwrite the original with a new Parquet export.
+
 The sample at `data/sample_btc_1h.csv` contains 4,320 hourly bars. Run `qbt inspect-dataset --input data/sample_btc_1h.csv` to validate the file and print its schema version, timeframe, row count and UTC coverage as JSON. Inspection defaults to `1h`, accepts the same timeframes as `run`, and also accepts `--timeframe auto` to detect the interval from the first two bars and validate the rest of the dataset.
 
 ## Commands
