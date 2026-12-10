@@ -2,18 +2,23 @@
 
 import json
 import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Barrier, Event
 from unittest import TestCase, skipUnless
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from apps.agents.alpaca import AlpacaMarketData, AlpacaPaper
 from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
-from apps.agents.model_gateway import HttpResponse, ModelConfig, ModelGateway
-from apps.agents.paper import Bar
+from apps.agents.model_gateway import Failure, HttpResponse, ModelConfig, ModelGateway, Receipt
+from apps.agents.paper import Bar, Snapshot
 from apps.agents.paper_poll import poll_once
-from apps.agents.runtime import PaperRuntime, SessionConfig
+from apps.agents.runtime import GuardError, LeaseLost, PaperRuntime, SessionConfig
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -29,6 +34,9 @@ class PaperStackTests(TestCase):
         one = rt.claim(sid, "worker-one")
         max_policy = ("a" * 64, 10, 3, 25)
         self.assertTrue(rt.reserve_model_call(one, "bar-1", *max_policy))
+        preflight = Receipt(1, "openai", "fixture", "a" * 64, None, None, 0, None, None,
+                            Failure.REQUEST_TOO_LARGE)
+        self.assertEqual(rt.record_model_receipt(one, "bar-1", preflight), "not_sent")
         rt.release(one)
         two = rt.claim(sid, "worker-two")
         self.assertFalse(rt.reserve_model_call(two, "bar-1", *max_policy))
@@ -36,6 +44,160 @@ class PaperStackTests(TestCase):
         self.assertTrue(rt.reserve_model_call(two, "bar-2", *max_policy))
         self.assertFalse(rt.reserve_model_call(two, "bar-3", *max_policy))
         self.assertEqual(len([v for v in rt.journal(sid) if v["kind"] == "model_reserved"]), 2)
+
+    def test_model_receipts_are_idempotent_and_never_refund_reservations(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        one = rt.claim(sid, "worker-one")
+        owner = "a" * 64
+        policy = (owner, 10, 5, 40)
+        receipt = Receipt(1, "openai", "fixture", owner, "c" * 64, 1, 10, 1, 1, None, 2)
+        start = Barrier(2, timeout=5)
+
+        def reserve_and_return():
+            start.wait()
+            return PaperRuntime(DSN).reserve_model_call(one, "bar-1", *policy)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(list(pool.map(lambda _: reserve_and_return(), range(2))), [True, False])
+        start = Barrier(2, timeout=5)
+
+        def settle():
+            start.wait()
+            return PaperRuntime(DSN).record_model_receipt(one, "bar-1", receipt)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(lambda _: settle(), range(2))), ["reported", "reported"])
+        with self.assertRaisesRegex(GuardError, "different receipt"):
+            rt.record_model_receipt(one, "bar-1", replace(receipt, estimated_nano_usd=3))
+        self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
+        self.assertEqual(rt.record_model_receipt(one, "bar-2", replace(
+            receipt, input_tokens=None, output_tokens=None, estimated_nano_usd=None, failure=Failure.PROVIDER_ERROR,
+        )), "usage_unknown")
+        self.assertTrue(rt.reserve_model_call(one, "bar-3", *policy))
+        self.assertEqual(rt.record_model_receipt(one, "bar-3", replace(receipt, config_sha256="b" * 64)), "unmatched")
+        self.assertTrue(rt.reserve_model_call(one, "bar-4", *policy))
+        self.assertFalse(rt.reserve_model_call(one, "bar-5", *policy))  # No refund within the same epoch.
+        rt.release(one)
+
+        # A separate runtime and lease cannot settle a predecessor's orphan.
+        restarted = PaperRuntime(DSN)
+        two = restarted.claim(sid, "worker-two")
+        with self.assertRaises(LeaseLost):
+            restarted.record_model_receipt(one, "bar-4", receipt)
+        with self.assertRaisesRegex(GuardError, "lease epoch"):
+            restarted.record_model_receipt(two, "bar-4", receipt)
+        self.assertFalse(restarted.reserve_model_call(two, "bar-4", *policy))
+        self.assertFalse(restarted.reserve_model_call(two, "bar-5", *policy))
+        report = subprocess.check_output(
+            [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", "model-budget"],
+            env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+        )
+        self.assertEqual(json.loads(report), {
+            "reservations": 4, "receipts": 3, "priced_receipts": 1, "usage_unknown": 1,
+            "unmatched_receipts": 1, "overages": 0, "reservations_without_receipt": 1,
+            "reserved_nano_usd": 40, "estimated_nano_usd": 2, "not_sent": 0, "timeouts": 0,
+            "unresolved_prior_epoch": 3,
+        })
+
+    def test_receipt_overage_is_latched_before_the_decision_is_written(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        one = rt.claim(sid, "worker-one")
+        owner = "a" * 64
+        policy = (owner, 10, 5, 50)
+        self.assertTrue(rt.reserve_model_call(one, "bar-1", *policy))
+        receipt = Receipt(1, "openai", "fixture", owner, "c" * 64, 1, 10, 5, 2, Failure.USAGE_EXCEEDED, 11)
+        self.assertEqual(rt.record_model_receipt(one, "bar-1", receipt), "overage")
+        self.assertEqual(rt.status(sid)["pause_reason"], "model_usage_exceeded")
+        self.assertFalse(rt.observation_seen(sid, "bar-1"))
+        rt.release(one)  # Simulate exit before run_cycle can record the HOLD.
+        rt.set_paused(sid, False)  # Operator resume does not clear spend evidence.
+        two = rt.claim(sid, "worker-two")
+        self.assertFalse(rt.reserve_model_call(two, "bar-2", *policy))
+        self.assertEqual(rt.model_budget_status(sid)["overages"], 1)
+
+    def test_known_overage_cannot_cross_the_lease_but_stops_replacement_calls(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        one = rt.claim(sid, "worker-one")
+        owner = "a" * 64
+        policy = (owner, 10, 5, 50)
+        self.assertTrue(rt.reserve_model_call(one, "bar-1", *policy))
+        overage = Receipt(1, "openai", "fixture", owner, "c" * 64, 1, 10, 5, 2, Failure.USAGE_EXCEEDED, 11)
+        rt.release(one)
+        two = rt.claim(sid, "worker-two")
+        with self.assertRaises(LeaseLost):
+            rt.record_model_receipt(one, "bar-1", overage)
+        with self.assertRaisesRegex(GuardError, "lease epoch"):
+            rt.record_model_receipt(two, "bar-1", overage)
+        self.assertFalse(rt.reserve_model_call(two, "bar-2", *policy))
+        report = rt.model_budget_status(sid)
+        self.assertEqual((report["reserved_nano_usd"], report["overages"],
+                          report["unresolved_prior_epoch"]), (10, 0, 1))
+
+    def test_timeout_remains_unknown_after_late_provider_response_and_blocks_same_lease(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, account = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300), paper_account_id=account))
+        now = datetime.now(timezone.utc)
+        release, finished = Event(), Event()
+        calls = []
+        model = "gpt-4o-mini-2024-07-18"
+
+        def transport(*_args):
+            calls.append(1)
+            release.wait(5)
+            finished.set()
+            return HttpResponse(200, json.dumps({
+                "model": model, "usage": {"prompt_tokens": 4000, "completion_tokens": 80},
+                "choices": [{"finish_reason": "stop",
+                             "message": {"content": '{"action":"target_weight","weight":"0.25"}'}}],
+            }).encode())
+
+        gateway = ModelGateway(ModelConfig("openai", model, 2048, 64, 10, 10, 3, 100000,
+                                           timeout_seconds=0.05), "fixture", transport=transport)
+        bar = Bar(now - timedelta(seconds=2), D(100), D(100))
+        market = DecisionInput("AAPL", bar, 0, D(100), D(99), now, True)
+        lease = rt.claim(sid, "worker-one")
+        try:
+            result = run_cycle(rt, lease, object(), gateway, market, PaperBalances(account, D(1000), D(0)),
+                               RiskLimits(D("0.5"), D(1), D("0.01")), now=now)
+            self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(5))
+        self.assertFalse(rt.reserve_model_call(lease, "later", *gateway.persistent_budget))
+        receipt, = (r["payload"] for r in rt.journal(sid) if r["kind"] == "model_receipt")
+        self.assertEqual((receipt["status"], receipt["failure"], receipt["estimated_nano_usd"]),
+                         ("usage_unknown", "timeout", None))
+        self.assertEqual(calls, [1])
+        self.assertEqual(rt.model_budget_status(sid)["timeouts"], 1)
+        self.assertFalse(rt.status(sid)["orders"])
+
+    def test_gateway_preflight_is_counted_as_not_sent(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        lease = rt.claim(sid, "worker-one")
+        now = datetime.now(timezone.utc)
+        gateway = ModelGateway(ModelConfig("openai", "gpt-4o-mini-2024-07-18", 2048, 64, 10, 10, 3, 100000,
+                                           max_request_bytes=32), "fixture", transport=self.fail)
+        self.assertTrue(rt.reserve_model_call(lease, "bar-1", *gateway.persistent_budget))
+        response = gateway.decide(Snapshot("AAPL", 0, Bar(now, D(100), D(100)), D(1000), D(0), D(1000)))
+        self.assertEqual(response.receipt.failure, Failure.REQUEST_TOO_LARGE)
+        self.assertEqual(rt.record_model_receipt(lease, "bar-1", response.receipt), "not_sent")
+        report = rt.model_budget_status(sid)
+        self.assertEqual((report["not_sent"], report["unmatched_receipts"], report["priced_receipts"]), (1, 0, 0))
+        self.assertEqual(report["reserved_nano_usd"], gateway.persistent_budget[1])
 
     def test_preflight_expiry_cancels_but_attempted_post_stays_uncertain(self):
         rt = PaperRuntime(DSN)
@@ -185,3 +347,6 @@ class PaperStackTests(TestCase):
         self.assertNotIn("fixture-model-key", repr(journal))
         self.assertNotIn("fixture-paper-secret", repr(journal))
         self.assertTrue(any("provider_request_sha256" in str(row) for row in journal))
+        receipt, = (r["payload"] for r in journal if r["kind"] == "model_receipt")
+        self.assertEqual((receipt["status"], receipt["input_tokens"], receipt["output_tokens"],
+                          receipt["estimated_nano_usd"]), ("reported", 130, 15, 28500))

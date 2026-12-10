@@ -11,6 +11,10 @@ from enum import StrEnum
 
 from .paper import SYMBOL, Proposal, Snapshot, hash_bytes, json_bytes, load_json
 
+# A sanitized receipt never persists unbounded provider counters.
+MAX_RECEIPT_TOKENS = 10**9
+MAX_RECEIPT_NANO_USD = 2 * MAX_RECEIPT_TOKENS * 10**9
+
 PROTOCOL_VERSION = 1
 INSTRUCTION = (
     "Propose only hold or a long-only target allocation for this observation. "
@@ -111,6 +115,7 @@ class Receipt:
     input_tokens: int | None
     output_tokens: int | None
     failure: Failure | None
+    estimated_nano_usd: int | None = None
 
 
 @dataclass(frozen=True)
@@ -280,9 +285,14 @@ class ModelGateway:
         request_hash = index = in_tokens = out_tokens = None
 
         def result(failure: Failure | None, proposal: Proposal | None = None) -> ModelDecision:
+            known = (in_tokens is not None and out_tokens is not None
+                     and max(in_tokens, out_tokens) <= MAX_RECEIPT_TOKENS)
+            estimated = (in_tokens * cfg.input_nano_usd_per_token + out_tokens * cfg.output_nano_usd_per_token
+                         if known else None)
             return ModelDecision(proposal if proposal is not None else Proposal(None), Receipt(
                 PROTOCOL_VERSION, cfg.provider, cfg.model, self._config_hash, request_hash, index,
-                cfg.reservation if index is not None else 0, in_tokens, out_tokens, failure,
+                cfg.reservation if index is not None else 0, in_tokens if known else None,
+                out_tokens if known else None, failure, estimated,
             ))
 
         try:

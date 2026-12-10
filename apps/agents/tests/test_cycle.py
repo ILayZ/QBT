@@ -3,10 +3,11 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
+from types import SimpleNamespace
 from unittest import TestCase
 
 from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
-from apps.agents.paper import Bar
+from apps.agents.paper import Bar, Proposal
 from apps.agents.runtime import GuardError, Lease, LeaseLost
 from apps.agents.venue_contract import OrderIntent
 
@@ -191,6 +192,41 @@ class CycleTests(TestCase):
         with self.assertRaises(LeaseLost):
             self.run_with(Gateway())
         self.assertFalse(self.runtime.decisions)
+
+    def test_guarded_receipt_failure_always_records_hold_instead_of_proposal(self):
+        class Gateway:
+            persistent_budget = ("a" * 64, 10, 10, 100)
+
+            def decide(self, snapshot):
+                return SimpleNamespace(
+                    proposal=Proposal(D("0.25")),
+                    receipt=SimpleNamespace(failure=None),
+                )
+
+        for status, reason in (("overage", "model_usage_exceeded"), ("unmatched", "provider_failure"),
+                               ("usage_unknown", "provider_failure"), ("not_sent", "provider_failure")):
+            with self.subTest(status=status):
+                self.runtime = FakeRuntime()
+                self.runtime.reserve_model_call = lambda *args: True
+                self.runtime.record_model_receipt = lambda *args, status=status: status
+                result = self.run_with(Gateway())
+                self.assertEqual((result.state, result.reason), ("hold", reason))
+                _, _, intent = next(iter(self.runtime.decisions.values()))
+                self.assertEqual((intent["action"], intent["provider_receipt_status"]), ("hold", status))
+                self.assertFalse(self.runtime.sent)
+
+    def test_guarded_decide_error_keeps_unsettled_reservation(self):
+        class Gateway:
+            persistent_budget = ("a" * 64, 10, 10, 100)
+
+            def decide(self, snapshot):
+                raise ValueError("private")
+
+        self.runtime.reserve_model_call = lambda *args: True
+        self.runtime.record_model_receipt = self.fail
+        result = self.run_with(Gateway())
+        self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))
+        self.assertNotIn("private", repr(self.runtime.decisions))
 
     def test_price_shock_does_not_increase_allowed_weight(self):
         p = Policy({"action": "target_weight", "weight": "0.5"})
