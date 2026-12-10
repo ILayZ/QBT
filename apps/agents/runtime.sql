@@ -74,3 +74,11 @@ CREATE INDEX IF NOT EXISTS agents_order_active ON agents_order(session_id, clien
 -- One immutable settlement per reserved model observation.
 CREATE UNIQUE INDEX IF NOT EXISTS agents_journal_model_receipt
     ON agents_journal(session_id, (payload->>'observation_id')) WHERE kind='model_receipt';
+
+-- Bounded, read-only broker observation of recently resolved pre-authorization IDs.
+CREATE INDEX IF NOT EXISTS agents_journal_resolved_unsent_window
+    ON agents_journal(session_id, recorded_at)
+    WHERE kind='dispatch_unmarked' AND payload->>'reason'='never_authorized';
+CREATE INDEX IF NOT EXISTS agents_journal_resolved_unsent_watch
+    ON agents_journal(session_id, (payload->>'client_order_id'), recorded_at DESC)
+    WHERE kind='resolved_unsent_watch';

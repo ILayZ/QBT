@@ -275,7 +275,25 @@ releasing the reservation; use the separate resolution workflow above.
 After resolution, an explicit reconcile of that same ID checks the pinned
 paper account. Any report about this provably unsent order quarantines the
 session without booking a fill; an unavailable lookup is not confirmation.
-The normal polling loop does not monitor these canceled IDs.
+Polling also checks at most one such ID per tick for 24 hours after
+resolution, with at least 15 minutes between automatic lookups of the same
+ID. These are operational sampling limits: a day covers same-day delayed
+reports, and the per-ID cooldown avoids a broker lookup every tick.
+Expiration is not evidence that no report exists. New resolutions come
+first, then the least recently checked; outages or a backlog can leave
+IDs unchecked. The cadence and check outcomes
+(`resolved_unsent_watch`) are recorded in PostgreSQL and survive restart.
+Active orders reconcile first. The bounded paper lookup holds the session
+lock like normal reconciliation, but status remains a nonlocking read,
+and lookup failures are journaled without aborting the tick.
+An unexpected report returns a `venue_mismatch` pause in poll output, before
+the policy or a new order can run. Once hard quarantined, the automatic
+watch stops; explicit reconciliation remains available outside the watch
+window. Missing and unavailable responses are not proof, do not
+clear any quarantine, and never trigger a resubmit. This is supplementary
+to dedicated-account balance checks, not a way to resolve ambiguous or
+previously authorized submissions. On upgraded databases rerun
+`PaperRuntime.initialize()` to install the watch's journal indexes.
 
 **Quarantine runbook.** An unexpected report on a resolved ID trips
 `venue_mismatch`. Missing or contradictory local preparation evidence
