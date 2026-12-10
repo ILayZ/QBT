@@ -36,7 +36,7 @@ On Debian or Ubuntu, install the native build dependencies and make sure Rust st
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libfontconfig1-dev
+sudo apt-get install -y build-essential pkg-config libfontconfig-dev
 git clone https://github.com/ILayZ/QBT.git qbt
 cd qbt
 cargo build --release
