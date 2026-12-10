@@ -449,3 +449,85 @@ fn assert_volume_capped_replay(version: u32) -> Result<()> {
     assert_eq!(dir.read("replay.csv")?, ledger);
     Ok(())
 }
+
+#[test]
+fn min_notional_scope_is_saved_and_replayed_for_the_issue_265_reproduction() -> Result<()> {
+    let dir = TestDir::new()?;
+    let mut bars = String::from("timestamp,open,high,low,close,volume\n");
+    for (hour, open, close) in [(0, 99, 100), (1, 100, 100), (2, 200, 200)] {
+        bars.push_str(&format!(
+            "2024-01-01T{hour:02}:00:00Z,{open},{close},{open},{close},0.1\n"
+        ));
+    }
+    fs::write(dir.0.join("bars.csv"), bars)?;
+    fs::write(
+        dir.0.join("rule.json"),
+        include_str!("../../../examples/close-above-open.json"),
+    )?;
+    let header = "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash\n";
+    for (scope, rows, fills) in [
+        (
+            None,
+            concat!(
+                "CloseAboveOpen,2024-01-01T00:00:00+00:00,2024-01-01T01:00:00+00:00,buy,partial,100,0.1,0,90\n",
+                "CloseAboveOpen,2024-01-01T00:00:00+00:00,2024-01-01T02:00:00+00:00,buy,partial,200,0.1,0,70\n",
+            ),
+            2,
+        ),
+        (Some("fill"), "", 0),
+    ] {
+        let mut policy = json!({"model":"volume_capped","version":1,"participation":1,"remainder":{"policy":"carry","max_bars":2}});
+        if let Some(scope) = scope {
+            policy["min_notional_scope"] = json!(scope);
+        }
+        let name = scope.unwrap_or("order");
+        let [orders, summary, manifest, replay] =
+            ["orders.csv", "summary.json", "run.json", "replay.csv"].map(|f| format!("{name}-{f}"));
+        dir.successful(&[
+            "run",
+            "--strategy",
+            "@rule.json",
+            "--input",
+            "bars.csv",
+            "--capital",
+            "100",
+            "--fee",
+            "0",
+            "--slippage",
+            "0",
+            "--min-notional",
+            "25",
+            "--execution",
+            &policy.to_string(),
+            "--ledger",
+            &orders,
+            "--summary",
+            &summary,
+            "--save-manifest",
+            &manifest,
+        ])?;
+        let ledger = dir.read(&orders)?;
+        assert_eq!(ledger, format!("{header}{rows}"), "{scope:?}");
+        let totals: Value = serde_json::from_str(&dir.read(&summary)?)?;
+        assert_eq!(totals["portfolios"][0]["executed_orders"], json!(fills));
+        assert_eq!(totals["portfolios"][0]["below_minimum_buys"], json!(0));
+        let saved: Value = serde_json::from_str(&dir.read(&manifest)?)?;
+        let saved = &saved["spec"]["config"]["execution"];
+        // The legacy order scope is implied by omission, so older manifests stay valid.
+        assert_eq!(
+            saved.get("min_notional_scope").and_then(Value::as_str),
+            scope
+        );
+        dir.successful(&[
+            "replay",
+            "--input",
+            "bars.csv",
+            "--manifest",
+            &manifest,
+            "--ledger",
+            &replay,
+        ])?;
+        assert_eq!(dir.read(&replay)?, ledger, "{scope:?}");
+    }
+    Ok(())
+}

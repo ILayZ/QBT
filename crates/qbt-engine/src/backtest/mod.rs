@@ -6,7 +6,7 @@ mod walk_forward;
 use crate::data::{Bar, PriceSeries};
 use crate::strategy::{BarContext, PortfolioView, Strategy};
 use anyhow::{Result, ensure};
-pub use execution::{ExecutionPolicy, Remainder};
+pub use execution::{ExecutionPolicy, MinNotionalScope, Remainder};
 use rayon::prelude::*;
 pub(crate) use simulation::{Portfolio, Simulation, StrategyRun, calculate_metrics};
 use tracing::{info, instrument};

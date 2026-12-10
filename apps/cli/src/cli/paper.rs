@@ -68,7 +68,7 @@ pub struct PaperArgs {
     /// maximum buy notional per strategy per UTC execution day
     #[argh(option)]
     daily_limit: Option<f64>,
-    /// minimum executed order value before fees
+    /// minimum order value before fees; volume-capped fills may be smaller unless the execution sets "min_notional_scope":"fill"
     #[argh(option)]
     min_notional: Option<f64>,
     /// count buy fees towards the daily limit
