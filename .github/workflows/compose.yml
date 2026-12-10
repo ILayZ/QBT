@@ -71,7 +71,7 @@ jobs:
 
       - name: Build Compose API image
         if: github.event_name != 'pull_request' || steps.stack.outputs.required == 'true'
-        uses: docker/bake-action@v6
+        uses: docker/bake-action@v7
         with:
           source: .
           files: compose.yaml
