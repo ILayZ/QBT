@@ -18,12 +18,13 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, Request
-from psycopg.errors import IntegrityError
+from psycopg import OperationalError
+from psycopg.errors import IntegrityError, QueryCanceled
 from psycopg.types.json import Jsonb
 
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from shared import STANDARD_ARTIFACTS as ARTIFACTS
-from worker import MAX_ATTEMPTS, Settings, claim, finish, process, read_progress, renew, run_once
+from worker import MAX_ATTEMPTS, AttemptTimeout, Settings, claim, finish, process, read_progress, renew, run_once
 from worker import main as worker_main
 
 LEASE = 2
@@ -53,19 +54,14 @@ if mode != "partial":
 """
 
 
-
 @contextmanager
 def stalled_object_server(method, body):
     """Send bytes inside each SDK inactivity limit, but exceed the attempt budget."""
     started, stop = Event(), Event()
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            assert method == "GET"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            for byte in body:
+        def trickle(self, response):
+            for byte in response:
                 try:
                     self.wfile.write(bytes([byte]))
                     self.wfile.flush()
@@ -75,13 +71,19 @@ def stalled_object_server(method, body):
                 if stop.wait(0.1):
                     break
 
+        def do_GET(self):
+            assert method == "GET"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.trickle(body)
+
         def do_PUT(self):
             assert method == "PUT"
             self.rfile.read(int(self.headers["Content-Length"]))
-            started.set()
-            stop.wait(30)
-            self.send_response(200)
-            self.end_headers()
+            # Trickling an unfinished response header keeps the SDK's inactivity
+            # timer from racing the longer whole-attempt budget.
+            self.trickle(b"HTTP/1.1 200 OK\r\nX-Test-Stall: " + b"x" * 256)
 
         def log_message(self, *_):
             pass
@@ -96,8 +98,9 @@ def stalled_object_server(method, body):
             server.shutdown()
             thread.join()
 
-def wait_until(check):
-    deadline = time.monotonic() + 15
+
+def wait_until(check, *, timeout=15):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = check()
         if result:
@@ -466,24 +469,44 @@ class WorkerRecoveryTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "hard synchronous I/O deadline requires Linux service")
     def test_attempt_deadline_includes_artifact_upload(self):
-        self.assert_object_timeout("PUT", "publishing")
+        self.assert_object_timeout("PUT", "publishing", timeout=8)
         self.assertTrue((self.work / "replacement.pid").exists())
 
-    def assert_object_timeout(self, method, stage):
+    def assert_object_timeout(self, method, stage, *, timeout=3):
         with stalled_object_server(method, self.dataset_content) as (endpoint, started):
-            begin = time.monotonic()
             worker = self.launch_worker(
-                "replacement", timeout=3, QBT_OBJECT_ENDPOINT=endpoint, QBT_OBJECT_BUCKET="isolated",
+                "replacement", timeout=timeout, QBT_OBJECT_ENDPOINT=endpoint, QBT_OBJECT_BUCKET="isolated",
                 AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
                 AWS_DEFAULT_REGION="us-east-1", AWS_EC2_METADATA_DISABLED="true",
-                QBT_WORKER_LEASE_SECONDS="12", NO_PROXY="127.0.0.1",
+                QBT_WORKER_LEASE_SECONDS="20", NO_PROXY="127.0.0.1",
             )
-            self.assertTrue(started.wait(3), f"Worker never reached {stage}")
-            wait_until(lambda: self.run_state()["state"] == "failed")
-            self.assertLess(time.monotonic() - begin, 6)
+            self.assertTrue(started.wait(timeout + 5), f"Worker never reached {stage}")
+            # Worker startup/CLI scheduling is not part of this assertion. The
+            # blocked response must end within the attempt budget plus cleanup.
+            wait_until(lambda: self.run_state()["state"] == "failed", timeout=timeout + 2.5)
             self.assertEqual(self.run_status()["error_class"], "execution_timeout")
             self.assertEqual(self.artifacts(), {})
             self.assertIsNone(worker.poll())
+
+    def test_failure_write_unavailable_leaves_attempt_to_expire(self):
+        run = claim(self.build, 30)
+        self.assertIsNotNone(run)
+        original = self.run_state()
+        for error in (AttemptTimeout, OperationalError, QueryCanceled):
+            with self.subTest(error=error.__name__):
+                with patch("worker.simulate", side_effect=AttemptTimeout("Worker attempt timed out")), \
+                        patch("worker.finish", side_effect=error) as failure_write, \
+                        self.assertLogs("qbt.worker", level="WARNING") as logs:
+                    process(run, Settings())
+                failure_write.assert_called_once()
+                self.assertEqual(failure_write.call_args.kwargs["error_class"], "execution_timeout")
+                [record] = logs.records
+                self.assertEqual(record.getMessage(), "failure_write_unavailable")
+                self.assertEqual(record.error_class, "execution_timeout")
+                state = self.run_state()
+                for key in ("state", "attempt", "attempts", "expires_at", "error"):
+                    self.assertEqual(state[key], original[key])
+                self.assertEqual(self.artifacts(), {})
 
     def test_unexpected_iteration_error_is_logged_and_loop_continues(self):
         settings = Settings(lease=20, heartbeat=HEARTBEAT, timeout=20)
