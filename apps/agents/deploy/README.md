@@ -85,8 +85,14 @@ limit (default five), or a bounded run ending with a transient failure,
 and 4 for unexpected software errors. Fatal software diagnostics omit
 exception text and tracebacks. PostgreSQL connection establishment defaults
 to five seconds per target; explicitly configured `connect_timeout` values
-must be 1–30 seconds (libpq enforces a two-second minimum). This does not
-replace a database-side query deadline. The runner never retries an already
+must be 1–30 seconds (libpq enforces a two-second minimum). Control-path
+transactions (claim, status, reconciliation, balance checks and cancellation)
+also carry a 10-second lock timeout and a 15-second statement timeout; an
+expired wait is reported as a transient tick failure with `error_class`
+`DatabaseLockTimeout`, `DatabaseStatementTimeout` or `DatabaseUnavailable`
+(see `runtime.md`, "Bounded control-path database waits"). A lock timeout
+counts as contention, like lease contention, and does not trip the restart
+brake. The runner never retries an already
 submitted order or replays a failed tick immediately; durable runtime
 reconciliation still controls ambiguous submissions.
 

@@ -14,7 +14,15 @@ from threading import Event
 from urllib.parse import quote
 from uuid import uuid4
 
-from ..runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig, restart_braked
+from ..runtime import (
+    ControlPathUnavailable,
+    GuardError,
+    LeaseLost,
+    Observation,
+    PaperRuntime,
+    SessionConfig,
+    restart_braked,
+)
 from .fake_venue import FakeVenue
 
 CONFIG = SessionConfig("TEST", Decimal("100"), Decimal("10"))
@@ -113,6 +121,10 @@ def _supervise_worker(runtime, directory, session, worker):
                 beat(marker, current["paused"], braked=restart_braked(current))
             except LeaseLost:
                 lease = None
+                marker.unlink(missing_ok=True)
+            except ControlPathUnavailable:
+                # A bounded database wait expired (#277). Report unhealthy and
+                # retry on the next poll; the lease, if held, still fences work.
                 marker.unlink(missing_ok=True)
             stopped.wait(POLL_SECONDS)
     finally:

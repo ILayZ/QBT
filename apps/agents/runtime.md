@@ -22,7 +22,8 @@ lease = runtime.claim("btc-demo", "worker-a", ttl_seconds=30)
 try:
     # Drive a trusted paper adapter with reconcile(), queue(), dispatch_one()
     # and renew the lease with heartbeat() before doing more work.
-    print(runtime.status("btc-demo")["paused"])
+    # active_status() reads only queued, uncertain and open orders.
+    print(runtime.active_status("btc-demo")["paused"])
 finally:
     runtime.release(lease)
 ```
@@ -97,6 +98,63 @@ QBT_AGENTS_TEST_DSN=postgresql://qbt_agent@127.0.0.1/qbt_agents_test \
 Without a DSN, only pure policy tests run. No real venue or paper credentials
 are used by this test suite.
 
+## Bounded control-path database waits
+
+Polling, status and cancellation never wait on PostgreSQL without a bound
+(#277). They reuse the operator pause/resume pattern: each transaction sets
+a local `lock_timeout` of 10 seconds and `statement_timeout` of 15 seconds,
+and connects with a 5-second `connect_timeout` unless the DSN sets its own.
+
+| Path | Transaction | Row lock |
+| --- | --- | --- |
+| `status`, `active_status`, `order` | read-only `REPEATABLE READ` snapshot | none |
+| `claim`, `reconcile` (including the TTL cancel), `reconcile_balances` | bounded | session row |
+| `operator_cancel_order` / `cancel_order` (both transactions) | bounded | session row |
+| `operator_set_paused` (unchanged bounds) | bounded | session row |
+
+Status reads take no row lock any more: one snapshot gives a consistent view
+of the session and its orders, so status never queues behind a dispatch that
+holds the session row across its venue request. Fenced writes still lock the
+session row exactly as before, so lease fencing, pause/dispatch
+serialization and monotonic reconciliation are unchanged. Dispatch, queueing,
+decisions, model reservations, heartbeat, release and operator
+reconcile/resolve keep their existing transactions.
+
+A wait that runs out raises a `ControlPathUnavailable` subclass from
+`apps.agents.runtime`, chained to the psycopg error:
+
+| Exception | `reason` | `error_class` | Cause |
+| --- | --- | --- | --- |
+| `LockWaitTimeout` | `lock_timeout` | `DatabaseLockTimeout` | another transaction held the row past `lock_timeout` (`55P03`) |
+| `StatementWaitTimeout` | `statement_timeout` | `DatabaseStatementTimeout` | a statement ran or waited past `statement_timeout` (`57014`) |
+| `DatabaseUnavailable` | `connection_failed` | `DatabaseUnavailable` | connect failed, or the connection was lost or terminated mid-transaction |
+
+All are `retryable`, and none is a `GuardError`: the request was not
+declined, and the failed transaction rolled back without confirming
+anything. For cancellation, a failure in the second transaction can leave
+the committed `cancel_marked` intent with `reconcile_needed` set and no
+request sent; ordinary reconciliation resolves it, as after a crash at that
+point. `paper_poll` reports them as transient tick failures and retries on
+the next tick (a lock timeout counts as contention and does not trip the
+restart brake); the operator CLI exits 3 (`no successful action confirmed`,
+retry) instead of 2; the fake staging supervisor reports unhealthy and
+retries on its next poll.
+
+### Active orders and paged order history
+
+Polling (`paper_poll.poll_once` and `cycle.run_cycle`) reads
+`active_status()`, whose `active_orders` holds only queued, uncertain and open
+orders in the `status()["orders"]` row shape, and looks up its own order with
+`order(session_id, client_id)`. The partial index `agents_order_active`
+(applied by `initialize()`) serves those reads, the oldest-active-order age,
+reservation checks and the reconciliation scan, so their cost does not grow
+with terminal history. `status()` without arguments still returns every order.
+For long histories, page with `status(session_id, limit=N, after=cursor)`
+(1–1000 orders by client ID); the result adds `next_after`, the cursor for
+the next page, or null on the last page. The operator command exposes it as
+`op status --limit N [--after CLIENT_ORDER_ID]`. `op journal --through-seq`
+now reads only events up to that sequence.
+
 ## Recover an order that was durably prepared but never authorized
 
 Dispatch now commits a prepared order and its `dispatch_prepared` audit
@@ -141,7 +199,10 @@ Without that journal timestamp the age is unknown. It does not require broker
 credentials. Pause and resume are audited and serialize with the session
 transaction without claiming the worker lease. They may wait for one in-flight
 venue request. The operator transaction has a 10-second lock timeout and
-15-second statement timeout; a timeout is not confirmation of a pause.
+15-second statement timeout; a timeout is not confirmation of a pause and
+exits 3 with `DatabaseLockTimeout`, `DatabaseStatementTimeout` or
+`DatabaseUnavailable`. Status, dry run and cancellation are bounded the same
+way (see "Bounded control-path database waits"); status takes no row lock.
 Confirmed cancellation still requires the order-execution lease;
 wait for a bounded poll to release it, or stop a continuously leased staging
 worker. Dry run needs neither a lease nor broker credentials. Status derives
@@ -161,6 +222,7 @@ cancellation time or send another cancel.
 ```sh
 op() { python -m apps.agents.operator --session btc-demo --confirm-paper-only "$@"; }
 op status
+op status --limit 100   # page long histories; pass next_after as --after
 op pause --operator incident-owner
 op cancel CLIENT_ORDER_ID --operator incident-owner --dry-run
 op cancel CLIENT_ORDER_ID --operator incident-owner --confirm-cancel CLIENT_ORDER_ID
@@ -285,5 +347,7 @@ python -c 'import os; from apps.agents.runtime import PaperRuntime; PaperRuntime
 
 Staging startup already applies the schema. Without the new cancellation
 index, the status result is unchanged but the journal query may cost more.
+Without the `agents_order_active` index (#277), active-order reads return the
+same rows but scan the session's whole order history.
 For checkpoint verification, use the exact sequence returned when recording
 the digest, not a nearby number or an event sequence from another session.
