@@ -27,6 +27,16 @@ class FakeRuntime:
     def status(self, sid):
         return self.snapshot
 
+    def active_status(self, sid):
+        active = [o for o in self.snapshot["orders"] if o.get("state") in ("queued", "uncertain", "open")]
+        return {**self.snapshot, "active_orders": active}
+
+    def order(self, sid, cid):
+        return next((o for o in self.snapshot["orders"] if o.get("client_id") == cid), None)
+
+    def order_status(self, sid, cid):
+        return {**self.snapshot, "order": self.order(sid, cid)}
+
     def reconcile(self, lease, venue):
         pass
 

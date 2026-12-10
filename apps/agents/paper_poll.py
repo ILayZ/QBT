@@ -15,7 +15,15 @@ from .alpaca import AlpacaMarketData, AlpacaPaper
 from .cycle import ACTIVE, CycleResult, DecisionInput, InvalidObservation, PaperBalances, RiskLimits, run_cycle
 from .model_gateway import ModelConfig, ModelGateway
 from .paper import Bar, DecisionProvider, load_json
-from .runtime import GuardError, Lease, LeaseLost, PaperRuntime, restart_braked
+from .runtime import (
+    ControlPathUnavailable,
+    GuardError,
+    Lease,
+    LeaseLost,
+    LockWaitTimeout,
+    PaperRuntime,
+    restart_braked,
+)
 from .venue_contract import VenueRejected, VenueUnavailable
 
 EXIT_CONFIG = 2
@@ -29,7 +37,8 @@ def poll_once(
 ) -> CycleResult:
     """Pull one trusted closed bar and quote, then run one guarded paper cycle."""
     clock = datetime.now(timezone.utc) if now is None else now
-    session = runtime.status(lease.session_id)
+    # Active orders only: a poll must not read the session's full order history.
+    session = runtime.active_status(lease.session_id)
     cfg = session["config"]
     if not cfg.get("paper_account_id") or venue.paper_account_id != cfg["paper_account_id"]:
         raise GuardError("operator must pin the paper account to the session")
@@ -38,8 +47,8 @@ def poll_once(
     # Finish venue reconciliation before reading account balances; do it even
     # when the market-data or exchange-clock endpoints are temporarily down.
     runtime.reconcile(lease, venue)
-    session = runtime.status(lease.session_id)
-    pending = any(order["state"] in ACTIVE for order in session["orders"])
+    session = runtime.active_status(lease.session_id)
+    pending = any(order["state"] in ACTIVE for order in session["active_orders"])
     if session["paused"]:
         if session["pause_reason"] == "balance_mismatch" and not pending:
             try:
@@ -77,6 +86,14 @@ def poll_once(
     )
     return run_cycle(runtime, lease, venue, provider, market,
                      PaperBalances(cap.account_id, cap.cash, position), limits)
+
+
+_BOUNDED_WAIT_MESSAGES = {
+    "lock_timeout": "Paper session row stayed locked past the wait bound; next tick will retry.",
+    "statement_timeout": "Database statement exceeded its time bound; next tick will retry.",
+    "connection_failed": "Database connection failed; next tick will retry.",
+    "database_unavailable": "Database unavailable; next tick will retry.",
+}
 
 
 def _unavailable() -> CycleResult:
@@ -121,7 +138,7 @@ def run_polls(runtime, session_id, venue, source, provider, *, max_weight, ticks
                 max_weight, ticks, interval_seconds, max_consecutive_failures, sleeper, emit,
                 OperationalError,
             )
-    except (LeaseLost, OperationalError):
+    except (LeaseLost, OperationalError, ControlPathUnavailable):
         emit(json.dumps(_problem(0, "WorkerUnavailable", "Paper worker ownership unavailable.")))
         return EXIT_UNHEALTHY
     except GuardError:
@@ -139,8 +156,14 @@ def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_
     only_contention = True
     for tick in range(1, ticks + 1):
         worker.check()
+        contention = False
         try:
             result = _tick(runtime, session_id, owner, venue, source, provider, max_weight, operational_error)
+        except ControlPathUnavailable as error:
+            # Bounded lock, statement or connection wait (#277): transient,
+            # retried by the next tick. Nothing was confirmed by the failed step.
+            problem = (error.error_class, _BOUNDED_WAIT_MESSAGES[error.reason])
+            contention = isinstance(error, LockWaitTimeout)
         except operational_error:
             problem = ("OperationalError", "Database connection interrupted; next tick will claim a new lease.")
         except LeaseLost:
@@ -172,7 +195,8 @@ def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_
 
         if problem:
             failures += 1
-            only_contention &= problem[0] == "LeaseLost"
+            # A lock held by an operator or another worker is contention, not a crash.
+            only_contention &= problem[0] == "LeaseLost" or contention
             emit(json.dumps(_problem(tick, *problem, failures=failures)))
             if failures >= max_consecutive_failures:
                 break
@@ -273,7 +297,7 @@ def main() -> None:
         if not account:
             raise GuardError
         venue, source, gateway = _build_clients(args.model_config, account)
-    except OperationalError:
+    except (OperationalError, ControlPathUnavailable):
         parser.exit(EXIT_UNHEALTHY, "Unable to read the paper session from PostgreSQL.\n")
     except GuardError:
         parser.exit(
