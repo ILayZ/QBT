@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"page the order history: at most this many orders (1..{MAX_HISTORY_PAGE})")
     status.add_argument("--after", metavar="CLIENT_ORDER_ID",
                         help="continue history after this client order ID (the previous next_after)")
+    commands.add_parser("model-budget", help="read durable model reservation and receipt totals")
     journal = commands.add_parser("journal", help="fingerprint the durable journal through a sequence number")
     journal.add_argument("--through-seq", type=int)
     journal.add_argument("--expected-sha256")
@@ -83,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise GuardError("--after requires --limit")
             page = {} if args.limit is None else {"limit": args.limit, "after": args.after}
             print(json.dumps(runtime.status(args.session, **page), default=str, sort_keys=True))
+            return 0
+        if args.action == "model-budget":
+            print(json.dumps(runtime.model_budget_status(args.session), sort_keys=True))
             return 0
         if args.action == "journal":
             if args.expected_sha256 is not None and args.through_seq is None:

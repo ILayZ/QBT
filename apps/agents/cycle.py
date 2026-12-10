@@ -96,20 +96,34 @@ def _receipt(
     if budget is not None and not runtime.reserve_model_call(lease, obs_id, *budget):
         return Proposal(None), {"provider_failed": True, "provider_budget_denied": True}
 
+    if not callable(decide):
+        try:
+            return Proposal.from_value(provider.propose(snapshot)), {}
+        except Exception as exc:
+            return provider_failure(exc)
+
     try:
-        if callable(decide):
-            record = decide(snapshot)
-            proposal = Proposal.from_value(record.proposal.as_record())
-            receipt = record.receipt
-            failure = getattr(receipt, "failure", None)
-            meta = {
-                "provider_request_sha256": safe_hash(getattr(receipt, "request_sha256", None)),
-                "provider_config_sha256": safe_hash(getattr(receipt, "config_sha256", None)),
-                "provider_failed": failure not in (None, "", "none"),
-                "provider_failure_reason": failure.value if isinstance(failure, Failure) else None,
-            }
-            return proposal, meta
-        return Proposal.from_value(provider.propose(snapshot)), {}
+        record = decide(snapshot)
+        receipt = record.receipt
+    except Exception as exc:
+        # A committed reservation without a receipt stays charged and visible.
+        return provider_failure(exc)
+    status = runtime.record_model_receipt(lease, obs_id, receipt) if budget is not None else None
+    try:
+        failure = getattr(receipt, "failure", None)
+        if status == "overage":
+            failure = Failure.USAGE_EXCEEDED
+        meta = {
+            "provider_request_sha256": safe_hash(getattr(receipt, "request_sha256", None)),
+            "provider_config_sha256": safe_hash(getattr(receipt, "config_sha256", None)),
+            "provider_failed": failure not in (None, "", "none") or status in ("unmatched", "usage_unknown"),
+            "provider_failure_reason": failure.value if isinstance(failure, Failure) else None,
+        }
+        if status is not None:
+            meta["provider_receipt_status"] = status
+        if meta["provider_failed"]:
+            return Proposal(None), meta
+        return Proposal.from_value(record.proposal.as_record()), meta
     except Exception as exc:
         return provider_failure(exc)
 

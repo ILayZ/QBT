@@ -70,3 +70,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS agents_journal_dispatch_preparation
 -- much terminal order history a session accumulates.
 CREATE INDEX IF NOT EXISTS agents_order_active ON agents_order(session_id, client_id)
     WHERE state IN ('queued', 'uncertain', 'open') OR reconcile_needed;
+
+
+CREATE UNIQUE INDEX IF NOT EXISTS agents_journal_model_receipt
+    ON agents_journal(session_id, (payload->>'observation_id')) WHERE kind='model_receipt';

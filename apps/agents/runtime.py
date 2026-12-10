@@ -14,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
+from .model_gateway import MAX_RECEIPT_NANO_USD, MAX_RECEIPT_TOKENS, Failure, Receipt
 from .venue_contract import OrderIntent, PaperVenue, VenueError, VenueOrder, VenueRejected, VenueSubmissionExpired
 
 OPEN = ("queued", "uncertain", "open")
@@ -663,14 +664,14 @@ class PaperRuntime:
             "observation": observation.data, "intent": intent, "risk": outcome, "reason": reason,
         }
         with self._transaction() as db:
-            self._fence(db, lease)
+            session = self._fence(db, lease)
             previous = self._decision(db, sid, oid)
             if previous:
                 if previous["kind"] == "decision" and previous["payload"] == {"version": 1, **payload}:
                     return
                 raise GuardError("observation identifier already has a different decision")
             self._audit(db, sid, "decision", **payload)
-            if reason == "model_usage_exceeded":
+            if reason == "model_usage_exceeded" and not session["paused"]:
                 # Commit the declined decision and durable circuit breaker
                 # together. A replacement gateway must not silently retry.
                 self._pause(db, sid, "model_usage_exceeded")
@@ -700,6 +701,12 @@ class PaperRuntime:
             session = self._fence(db, lease)
             if session["paused"] or self._uncertain(db, sid) or self._decision(db, sid, oid):
                 return False
+            stopped = db.execute(
+                "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='model_receipt' "
+                "AND payload->>'status'='overage' LIMIT 1", (sid,),
+            ).fetchone()
+            if stopped:
+                return False
             total = db.execute(
                 "SELECT count(*) AS calls, coalesce(sum((payload->>'amount')::numeric),0) AS spent, "
                 "bool_or(payload->>'config'<>%s) AS different, "
@@ -712,8 +719,91 @@ class PaperRuntime:
                 or total["spent"] + amount_nano_usd > max_nano_usd
             ):
                 return False
-            self._audit(db, sid, "model_reserved", observation_id=oid, config=config_sha256, amount=amount_nano_usd)
+            self._audit(db, sid, "model_reserved", observation_id=oid, config=config_sha256,
+                        amount=amount_nano_usd, lease_epoch=lease.epoch)
             return True
+
+    def record_model_receipt(
+        self, lease: Lease, observation_id: str, receipt: object,
+    ) -> Literal["reported", "usage_unknown", "unmatched", "overage"]:
+        """Settle a reserved observation once, without returning budget to the session."""
+        oid, sid = _identifier(observation_id), lease.session_id
+        with self._transaction() as db:
+            session = self._fence(db, lease)
+            reservation = db.execute(
+                "SELECT payload FROM agents_journal WHERE session_id=%s AND kind='model_reserved' "
+                "AND payload->>'observation_id'=%s", (sid, oid),
+            ).fetchone()
+            if not reservation or reservation["payload"].get("lease_epoch") != lease.epoch:
+                raise GuardError("no model reservation for this observation and lease epoch")
+            pinned = reservation["payload"]
+            fields: dict[str, Any] = {"observation_id": oid, "config": pinned["config"], "status": "unmatched"}
+            if (
+                isinstance(receipt, Receipt)
+                and receipt.config_sha256 == pinned["config"]
+                and type(receipt.reserved_nano_usd) is int
+                and receipt.reserved_nano_usd == pinned["amount"]
+                and type(receipt.call_index) is int and receipt.call_index > 0
+                and isinstance(receipt.request_sha256, str)
+                and re.fullmatch(r"[a-f0-9]{64}", receipt.request_sha256)
+                and (receipt.failure is None or isinstance(receipt.failure, Failure))
+            ):
+                tokens = (receipt.input_tokens, receipt.output_tokens)
+                estimated = receipt.estimated_nano_usd
+                known = (
+                    all(type(n) is int and 0 <= n <= MAX_RECEIPT_TOKENS for n in tokens)
+                    and type(estimated) is int and 0 <= estimated <= MAX_RECEIPT_NANO_USD
+                )
+                if known or (tokens == (None, None) and estimated is None):
+                    overage = receipt.failure is Failure.USAGE_EXCEEDED or (known and estimated > pinned["amount"])
+                    fields.update(
+                        status="overage" if overage else "reported" if known else "usage_unknown",
+                        request_sha256=receipt.request_sha256,
+                        input_tokens=receipt.input_tokens, output_tokens=receipt.output_tokens,
+                        estimated_nano_usd=estimated,
+                        failure=receipt.failure.value if receipt.failure is not None else None,
+                    )
+            previous = db.execute(
+                "SELECT payload FROM agents_journal WHERE session_id=%s AND kind='model_receipt' "
+                "AND payload->>'observation_id'=%s", (sid, oid),
+            ).fetchone()
+            if previous:
+                if previous["payload"] != {"version": 1, **fields}:
+                    raise GuardError("model reservation already has a different receipt")
+            else:
+                self._audit(db, sid, "model_receipt", **fields)
+                # Record the pause with the receipt, before a separate decision
+                # transaction, and preserve a pre-existing operator/venue pause.
+                if fields["status"] == "overage" and not session["paused"]:
+                    self._pause(db, sid, "model_usage_exceeded")
+            return fields["status"]
+
+    def model_budget_status(self, session_id: str) -> dict:
+        """Read one snapshot of reservations and sanitized receipt evidence."""
+        sid = _identifier(session_id)
+        with self._bounded(snapshot=True) as db:
+            self._session_snapshot(db, sid)
+            counts = db.execute(
+                """
+                SELECT count(*) FILTER (WHERE kind='model_reserved') AS reservations,
+                       count(*) FILTER (WHERE kind='model_receipt') AS receipts,
+                       count(*) FILTER (WHERE payload->>'status'='usage_unknown') AS usage_unknown,
+                       count(*) FILTER (WHERE payload->>'status'='unmatched') AS unmatched_receipts,
+                       count(*) FILTER (WHERE payload->>'status'='overage') AS overages,
+                       count(payload->>'estimated_nano_usd') AS priced_receipts,
+                       coalesce(sum((payload->>'amount')::numeric)
+                           FILTER (WHERE kind='model_reserved'),0) AS reserved_nano_usd,
+                       sum((payload->>'estimated_nano_usd')::numeric)
+                           FILTER (WHERE kind='model_receipt') AS estimated_nano_usd
+                FROM agents_journal
+                WHERE session_id=%s AND kind IN ('model_reserved', 'model_receipt')
+                """, (sid,),
+            ).fetchone()
+        counts["reservations_without_receipt"] = counts["reservations"] - counts["receipts"]
+        for key in ("reserved_nano_usd", "estimated_nano_usd"):
+            if counts[key] is not None:
+                counts[key] = int(counts[key])
+        return counts
 
     def observation_seen(self, session_id: str, observation_id: str) -> bool:
         with self._bounded(snapshot=True) as db:
