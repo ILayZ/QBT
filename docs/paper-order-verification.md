@@ -80,7 +80,9 @@ bash verification/paper-order/check.sh /tmp/qbt-tla2tools.jar /tmp/qbt-paper-tlc
 
 The runner validates the pinned SHA-256 before invoking TLC. The asset also
 matches the upstream [v1.7.4 release checksum](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
-CI downloads it in a separate step, then runs the model checker without network
+CI downloads it in a separate step from the pinned release URL and checks the same
+SHA-256 there before use, deleting the jar and failing on a mismatch. It then
+runs the model checker without network
 access, credentials, services or broker calls. The PR job has a 110-second
 checking budget. It is intentionally not required by branch protection yet.
 

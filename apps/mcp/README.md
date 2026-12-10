@@ -3,8 +3,32 @@
 Start the [QBT API and worker](../platform/README.md), then install the MCP server dependencies from the repository root using Python 3.10 or later (MCP Python SDK 2.x).
 
 ```bash
-python -m pip install -r apps/mcp/requirements.txt
+python -m pip install --require-hashes -r apps/mcp/requirements.lock
 ```
+
+`requirements.lock` pins every package with hashes for Linux and Python 3.12, the
+configuration CI tests against the live API and audits with `pip-audit`. On other
+platforms or Python versions, install the supported version ranges instead with
+`python -m pip install -r apps/mcp/requirements.txt`; CI checks those ranges on
+Python 3.10 and 3.12 with the unit tests (`python apps/mcp/test_mcp.py --unit`).
+
+To change a dependency, edit `requirements.txt`, then regenerate the lock on Linux
+with Python 3.12:
+
+```bash
+docker run --rm -v "$PWD/apps/mcp:/w" -w /w python:3.12-slim-bookworm \
+  sh -c 'pip install pip-tools && pip-compile --generate-hashes --no-emit-index-url --strip-extras \
+    --output-file=requirements.lock requirements.txt'
+```
+
+Dependabot proposes weekly updates to the ranges in `requirements.txt` only; it
+does not regenerate `requirements.lock`. Whoever changes `requirements.txt`,
+including by merging a Dependabot pull request, regenerates the lock in the same
+pull request with the command above. `python scripts/check_ci_pins.py` fails
+when the lock misses a package from `requirements.txt` or pins a version outside
+its range, so a raised minimum cannot merge with a stale lock. Locked versions
+that are still inside the ranges change only when the lock is regenerated, for
+example when `pip-audit` in CI reports an advisory.
 
 The MCP client launches the server over stdio. Configure a client that accepts `mcpServers` with the following entry.
 

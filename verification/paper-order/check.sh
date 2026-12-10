@@ -12,7 +12,9 @@ logs=$(realpath "$2")
 cd -- "$(dirname -- "$0")"
 
 # Upstream v1.7.4 asset; see docs/paper-order-verification.md.
-printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' "$jar" \
+# scripts/check_ci_pins.py reads this line; keep it equal to TLC_SHA256 in CI.
+tlc_sha256='936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
+printf '%s  %s\n' "$tlc_sha256" "$jar" \
     | sha256sum --strict --check -
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
