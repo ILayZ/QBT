@@ -350,6 +350,8 @@ docker compose exec -T postgres psql -U qbt -d qbt \
 
 Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. In local mode, both services apply the numbered schema migrations on startup in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore. In shared Compose, run the matching new image’s one-off `migrate_shared_db.py` against the backup rehearsal, then against the stopped deployment, before starting the new API and worker. Do not rerun role provisioning on an in-place upgrade.
 
+For shared service, follow the [recovery rehearsal and digest rollback runbook](../../docs/shared-recovery.md).
+
 ## Dependencies
 
 The image installs `requirements.lock`, which pins every package with hashes. Edit `requirements.txt`, then regenerate the lock on Linux with Python 3.12 so platform markers match the image:
