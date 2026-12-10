@@ -420,7 +420,7 @@ above (Python 3.12), or set `PYTHON` to its interpreter. For profiles that need
 the host CLI, build it with `cargo build --locked --release --bin qbt` or set
 `QBT_BINARY` to an executable from this checkout. Report tests need working
 Fontconfig and a sans-serif font; on Debian/Ubuntu install
-`libfontconfig1-dev` and `fonts-dejavu-core` for local builds.
+`libfontconfig-dev` and `fonts-dejavu-core` for local builds.
 
 | Profile | Command | Prerequisites |
 | --- | --- | --- |

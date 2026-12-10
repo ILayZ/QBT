@@ -116,7 +116,7 @@ jobs:
       - name: Install system dependencies (fontconfig for plotters SVG backend)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libfontconfig1-dev > /dev/null
+          sudo apt-get install -y -qq libfontconfig-dev > /dev/null
 
       - name: Install Rust toolchain
         id: rust
@@ -182,7 +182,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libfontconfig1-dev > /dev/null
+          sudo apt-get install -y -qq libfontconfig-dev > /dev/null
 
       - name: Download CLI from Build & Test
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
