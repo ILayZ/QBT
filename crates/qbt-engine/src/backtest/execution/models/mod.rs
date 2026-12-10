@@ -20,6 +20,10 @@ pub(super) fn build(
     let mut next_open = NextOpenExecution::new(fee, slippage, allocation, initial_cash, first_day);
     match *policy {
         ExecutionPolicy::NextOpen => Box::new(next_open),
+        ExecutionPolicy::NextOpenV2 => {
+            next_open.reconcile_fifo = true;
+            Box::new(next_open)
+        }
         ExecutionPolicy::VolumeCapped {
             version,
             participation,
@@ -27,9 +31,10 @@ pub(super) fn build(
             min_notional_scope,
         } => {
             next_open.min_notional_scope = min_notional_scope;
+            next_open.reconcile_fifo = version == 3;
             Box::new(volume_capped::VolumeCappedExecution::new(
                 next_open,
-                version,
+                if version == 3 { 2 } else { version },
                 participation,
                 remainder,
             ))
@@ -60,6 +65,7 @@ struct NextOpenExecution {
     opening: Option<Opening>,
     /// Next-open fills are never split, so only volume-capped execution sets `Fill`.
     min_notional_scope: MinNotionalScope,
+    reconcile_fifo: bool,
 }
 
 struct BuyQuote {
@@ -101,6 +107,7 @@ impl NextOpenExecution {
             day: first_day,
             opening: None,
             min_notional_scope: MinNotionalScope::Order,
+            reconcile_fifo: false,
         }
     }
 
@@ -258,7 +265,8 @@ impl NextOpenExecution {
     }
 
     fn sell_decision(&self, open: f64, position: f64, amount: f64, minimum: f64) -> SellDecision {
-        if position <= 1e-9 {
+        let position_floor = if self.reconcile_fifo { 0.0 } else { 1e-9 };
+        if position <= position_floor {
             return SellDecision::NoPosition;
         }
         let price = self.sell_price(open);
@@ -268,7 +276,11 @@ impl NextOpenExecution {
         } else {
             SellDecision::Filled {
                 price,
-                quantity: self.sell_quantity(notional, price),
+                quantity: if self.reconcile_fifo && notional == position * price {
+                    position
+                } else {
+                    self.sell_quantity(notional, price)
+                },
             }
         }
     }
@@ -404,24 +416,38 @@ impl<'a, 'b> TradingOpen<'a, 'b> {
                 Ok(Attempt::Rejected)
             }
             SellDecision::Filled { price, quantity } => {
-                let qty = quantity.min(self.capacity);
+                let available = quantity.min(self.capacity);
+                let sale = model
+                    .reconcile_fifo
+                    .then(|| self.portfolio.plan_fifo_sale(available));
+                let qty = sale.as_ref().map_or(available, |plan| plan.quantity);
                 let partial = qty < quantity;
                 // A fresh notional sell already met the minimum as a whole order.
                 let checked = partial || matches!(order, Order::SellQuantity(_));
                 if quantity > 0.0 && checked && model.blocks_fill(qty * price, self.ctx.minimum) {
                     return Ok(Attempt::Remaining(Order::SellQuantity(quantity)));
                 }
-                if qty > 0.0 || self.capacity.is_infinite() {
+                if qty > 0.0 || (!model.reconcile_fifo && self.capacity.is_infinite()) {
                     self.capacity -= qty;
-                    let fee = self.portfolio.sell(
-                        qty,
-                        price,
-                        model.trading_fee,
-                        self.ctx.exec_bar.timestamp,
-                        self.trades,
-                        // Volume-capped fills can be smaller than the legacy lot tolerance.
-                        if self.capacity.is_finite() { 0.0 } else { 1e-9 },
-                    );
+                    let fee = if let Some(plan) = sale {
+                        self.portfolio.apply_fifo_sale(
+                            plan,
+                            price,
+                            model.trading_fee,
+                            self.ctx.exec_bar.timestamp,
+                            self.trades,
+                        )
+                    } else {
+                        self.portfolio.sell(
+                            qty,
+                            price,
+                            model.trading_fee,
+                            self.ctx.exec_bar.timestamp,
+                            self.trades,
+                            // Volume-capped fills can be smaller than the legacy lot tolerance.
+                            if self.capacity.is_finite() { 0.0 } else { 1e-9 },
+                        )
+                    };
                     self.event(
                         order,
                         if partial { "partial" } else { "filled" },

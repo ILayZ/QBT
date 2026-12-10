@@ -388,7 +388,7 @@ fn cli_rejects_other_exports_and_reports_the_export_command() -> Result<()> {
 
 #[test]
 fn volume_capped_run_saves_policy_and_replays_partial_fills() -> Result<()> {
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         assert_volume_capped_replay(version)?;
     }
     Ok(())
@@ -528,6 +528,108 @@ fn min_notional_scope_is_saved_and_replayed_for_the_issue_265_reproduction() -> 
             &replay,
         ])?;
         assert_eq!(dir.read(&replay)?, ledger, "{scope:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn next_open_fifo_v2_sells_tiny_positions_and_replays_its_ledger_and_report_data() -> Result<()> {
+    let dir = TestDir::new()?;
+    fs::write(
+        dir.0.join("tiny.csv"),
+        concat!(
+            "timestamp,open,high,low,close,volume\n",
+            "2024-01-01T00:00:00Z,4294967296,4294967297,4294967296,4294967297,1\n",
+            "2024-01-01T01:00:00Z,4294967296,4294967296,4294967295,4294967295,1\n",
+            "2024-01-01T02:00:00Z,8589934592,8589934592,8589934592,8589934592,1\n",
+            "2024-01-01T03:00:00Z,8589934592,8589934592,8589934592,8589934592,1\n",
+        ),
+    )?;
+    fs::write(
+        dir.0.join("tiny-rule.json"),
+        serde_json::to_string(&json!({
+            "schema": "qbt.rule/1", "name": "Tiny", "revision": 1, "position": "single",
+            "entry": {
+                "when": {"op": "gt", "left": {"op": "field", "field": "close"},
+                         "right": {"op": "field", "field": "open"}},
+                "amount": 2
+            },
+            "exit": {
+                "when": {"op": "lt", "left": {"op": "field", "field": "close"},
+                         "right": {"op": "field", "field": "open"}}
+            }
+        }))?,
+    )?;
+    let header = "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash";
+    for (model, expected) in [("next_open", 1_usize), ("next_open_v2", 2)] {
+        let policy = json!({"model": model});
+        dir.successful(&[
+            "run",
+            "--input",
+            "tiny.csv",
+            "--strategy",
+            "@tiny-rule.json",
+            "--capital",
+            "100",
+            "--fee",
+            "0",
+            "--slippage",
+            "0",
+            "--execution",
+            &policy.to_string(),
+            "--ledger",
+            "orders.csv",
+            "--report-data",
+            "results.json",
+            "--save-manifest",
+            "run.json",
+        ])?;
+        let manifest: Value = serde_json::from_str(&dir.read("run.json")?)?;
+        if model == "next_open" {
+            // Historical default has no explicit policy in the manifest.
+            assert!(manifest["spec"]["config"]["execution"].is_null());
+        } else {
+            assert_eq!(manifest["spec"]["config"]["execution"], policy);
+        }
+        let ledger = dir.read("orders.csv")?;
+        assert_eq!(ledger.lines().next(), Some(header));
+        let legs: Vec<_> = ledger
+            .lines()
+            .skip(1)
+            .map(|row| row.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(legs.len(), expected);
+        let bought = legs[0][6].parse::<f64>()?;
+        assert_eq!(bought, 2.0 / 4294967296.0);
+        assert_eq!(&legs[0][3..6], &["buy", "filled", "4294967296"]);
+        assert_eq!(legs[0][8].parse::<f64>()?, 98.0);
+        if expected == 2 {
+            assert_eq!(&legs[1][3..6], &["sell", "filled", "8589934592"]);
+            assert_eq!(legs[1][6].parse::<f64>()?, bought);
+            assert_eq!(legs[1][8].parse::<f64>()?, 102.0);
+        }
+        dir.successful(&[
+            "replay",
+            "--input",
+            "tiny.csv",
+            "--manifest",
+            "run.json",
+            "--ledger",
+            "replay.csv",
+            "--report-data",
+            "replay.json",
+        ])?;
+        assert_eq!(dir.read("replay.csv")?, ledger);
+        assert_eq!(dir.read("replay.json")?, dir.read("results.json")?);
+        for generated in [
+            "orders.csv",
+            "results.json",
+            "run.json",
+            "replay.csv",
+            "replay.json",
+        ] {
+            fs::remove_file(dir.0.join(generated))?;
+        }
     }
     Ok(())
 }
