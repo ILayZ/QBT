@@ -10,12 +10,23 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from apps.agents import operator
-from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
+from apps.agents.runtime import (
+    ControlPathUnavailable,
+    DatabaseUnavailable,
+    GuardError,
+    LeaseLost,
+    LockWaitTimeout,
+    Observation,
+    PaperRuntime,
+    SessionConfig,
+    StatementWaitTimeout,
+)
 from apps.agents.venue_contract import VenueOrder, VenueUnavailable
 
 D = Decimal
@@ -560,13 +571,14 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
         cid = self.ttl_session()
         self.runtime.dispatch_one(self.lease, self.venue)
         self.mark_old(cid)
-        transaction = self.runtime._transaction
+        # Cancellation runs in bounded control-path transactions (#277).
+        transaction = self.runtime._bounded
         intercepted = False
 
         @contextmanager
-        def interleave():
+        def interleave(**bounds):
             nonlocal intercepted
-            with transaction() as db:
+            with transaction(**bounds) as db:
                 yield db
             if not intercepted:
                 with transaction() as db:
@@ -578,7 +590,7 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
                     intercepted = True
                     self.runtime.set_paused(self.sid, True)
 
-        with patch.object(self.runtime, "_transaction", interleave):
+        with patch.object(self.runtime, "_bounded", interleave):
             self.runtime.reconcile(self.lease, self.venue)
         self.assertTrue(intercepted)
         self.assertEqual(self.venue.cancellations, [])
@@ -757,9 +769,10 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
             self.runtime._session(blocker, self.sid)
             with (
                 patch("apps.agents.runtime._OPERATOR_LOCK_TIMEOUT", "30ms"),
-                self.assertRaises(LockNotAvailable),
+                self.assertRaises(LockWaitTimeout) as caught,
             ):
                 self.runtime.operator_set_paused(self.sid, True, operator="ops")
+        self.assertIsInstance(caught.exception.__cause__, LockNotAvailable)
         self.assertFalse(self.runtime.status(self.sid)["paused"])
         self.assertNotIn("operator_action", [event["kind"] for event in self.runtime.journal(self.sid)])
 
@@ -1060,6 +1073,460 @@ runtime.dispatch_one(Lease(sys.argv[2], sys.argv[3], int(sys.argv[4])), venue=No
         self.assertIsNone(self.runtime.dispatch_one(self.lease, self.venue))
         self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "canceled")
         self.assertEqual(self.venue.submissions, [])
+
+
+def _plan_nodes(plan):
+    yield plan
+    for child in plan.get("Plans", ()):
+        yield from _plan_nodes(child)
+
+
+@unittest.skipUnless(DSN, "set QBT_AGENTS_TEST_DSN to an isolated disposable PostgreSQL database")
+class ControlPathBoundsTests(unittest.TestCase):
+    """#277: bounded, classified control-path waits and history-independent polling."""
+
+    HISTORY = 5000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.runtime = PaperRuntime(DSN)
+        cls.runtime.initialize()
+
+    def setUp(self):
+        self.sid = uuid4().hex
+        self.runtime.create_session(self.sid, SessionConfig("BTC/USD", D("100"), D("100")))
+        self.lease = self.runtime.claim(self.sid, "worker-one")
+        self.venue = FakeVenue()
+
+    def queue(self, qty="1", name="closed-1"):
+        observation = Observation(name, datetime.now(timezone.utc), {"close": "20"})
+        return self.runtime.queue(self.lease, observation, "buy", D(qty), D("20"))
+
+    def open_order(self):
+        cid = self.queue()
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), cid)
+        return cid
+
+    def add_history(self, sid, count):
+        # Terminal orders straight into the table: the shape a long-running
+        # session accumulates, without thousands of fenced round trips.
+        with self.runtime._transaction() as db:
+            db.execute(
+                "INSERT INTO agents_order (client_id,session_id,observation_id,observed_at,side,quantity,"
+                "limit_price,filled,notional,state) SELECT %s||'-h'||lpad(g::text,6,'0'),%s,'hist-'||g,"
+                "clock_timestamp()-make_interval(mins=>g),'buy',1,20,1,20,'filled' "
+                "FROM generate_series(1,%s) g",
+                (sid, sid, count),
+            )
+            db.execute("ANALYZE agents_order")
+
+    @contextmanager
+    def row_locked(self):
+        with self.runtime._transaction() as blocker:
+            self.runtime._session(blocker, self.sid)
+            yield blocker
+
+    def kinds(self):
+        return [event["kind"] for event in self.runtime.journal(self.sid)]
+
+    def explain(self, sql, params):
+        with self.runtime._transaction() as db:
+            return db.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params).fetchone()[
+                "QUERY PLAN"][0]["Plan"]
+
+    def explain_generic(self, sql, params):
+        # A server-side prepared statement under force_generic_plan: the
+        # planner must prove the partial-index predicate without seeing
+        # parameter values, as for any reused prepared statement.
+        numbered, n = sql, 0
+        while "%s" in numbered:
+            n += 1
+            numbered = numbered.replace("%s", f"${n}", 1)
+        from psycopg import sql as pgsql
+
+        with self.runtime._transaction() as db:
+            db.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            db.execute("PREPARE plan_probe AS " + numbered)
+            execute = pgsql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE plan_probe({})").format(
+                pgsql.SQL(",").join(pgsql.Literal(value) for value in params))
+            return db.execute(execute).fetchone()["QUERY PLAN"][0]["Plan"]
+
+    # Contended locks ---------------------------------------------------
+
+    def test_status_reads_do_not_wait_for_the_session_row_lock(self):
+        cid = self.open_order()
+        with (
+            patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"),
+            patch("apps.agents.runtime._CONTROL_STATEMENT_TIMEOUT", "2s"),
+            self.row_locked(),
+        ):
+            # A second connection holds the row (as dispatch does across a
+            # venue request); snapshot reads still answer immediately.
+            self.assertEqual(self.runtime.status(self.sid)["orders"][0]["client_id"], cid)
+            self.assertEqual([o["client_id"] for o in self.runtime.active_status(self.sid)["active_orders"]], [cid])
+            self.assertEqual(self.runtime.order(self.sid, cid)["state"], "open")
+
+    def test_cancel_lock_timeout_is_classified_and_commits_nothing(self):
+        from psycopg.errors import LockNotAvailable
+
+        cid = self.open_order()
+        before = self.kinds()
+        with patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"), self.row_locked():
+            with self.assertRaises(LockWaitTimeout) as caught:
+                self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="ops")
+        error = caught.exception
+        self.assertIsInstance(error.__cause__, LockNotAvailable)
+        self.assertIsInstance(error, ControlPathUnavailable)
+        self.assertNotIsInstance(error, GuardError)
+        self.assertEqual((error.reason, error.error_class, error.retryable),
+                         ("lock_timeout", "DatabaseLockTimeout", True))
+        order = self.runtime.order(self.sid, cid)
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", False))
+        self.assertEqual(self.kinds(), before)
+        self.assertEqual(self.venue.cancellations, [])
+        # Once the lock is released the same request succeeds normally.
+        self.assertTrue(self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="ops").canceled)
+
+    def test_claim_reconcile_and_balance_check_lock_waits_are_bounded(self):
+        self.open_order()
+        self.runtime.release(self.lease)
+        with patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"), self.row_locked():
+            with self.assertRaises(LockWaitTimeout):
+                self.runtime.claim(self.sid, "worker-two")
+        lease = self.runtime.claim(self.sid, "worker-two")
+        with patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"), self.row_locked():
+            with self.assertRaises(LockWaitTimeout):
+                self.runtime.reconcile(lease, self.venue)
+            with self.assertRaises(LockWaitTimeout):
+                self.runtime.reconcile_balances(lease, D("80"), D("0"))
+        self.assertNotIn("balance_check", self.kinds())
+        self.assertEqual(self.runtime.reconcile(lease, self.venue), 1)
+
+    def test_statement_timeout_is_classified_separately_from_lock_timeout(self):
+        from psycopg.errors import QueryCanceled
+
+        self.open_order()
+        with self.runtime._transaction() as blocker:
+            blocker.execute("LOCK TABLE agents_order IN ACCESS EXCLUSIVE MODE")
+            with (
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "5s"),
+                patch("apps.agents.runtime._CONTROL_STATEMENT_TIMEOUT", "50ms"),
+                self.assertRaises(StatementWaitTimeout) as caught,
+            ):
+                self.runtime.active_status(self.sid)
+        self.assertIsInstance(caught.exception.__cause__, QueryCanceled)
+        self.assertEqual(caught.exception.reason, "statement_timeout")
+
+    def test_journal_reads_are_bounded_and_classified(self):
+        from psycopg.errors import QueryCanceled
+
+        self.open_order()
+        with self.runtime._transaction() as blocker:
+            blocker.execute("LOCK TABLE agents_journal IN ACCESS EXCLUSIVE MODE")
+            with (
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "5s"),
+                patch("apps.agents.runtime._CONTROL_STATEMENT_TIMEOUT", "50ms"),
+                self.assertRaises(StatementWaitTimeout) as caught,
+            ):
+                self.runtime.journal(self.sid)
+            with (
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"),
+                patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+            ):
+                self.assertEqual(operator.main(["--session", self.sid, "--confirm-paper-only", "journal"]), 3)
+        self.assertIsInstance(caught.exception.__cause__, QueryCanceled)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("DatabaseLockTimeout (lock_timeout, retryable)", err.getvalue())
+        # Once the table is free the same read succeeds.
+        self.assertIn("dispatch_marked", self.kinds())
+
+    def test_operator_cli_reports_bounded_waits_as_retryable_exit_3(self):
+        cid = self.queue()
+        self.runtime.release(self.lease)
+        base = ["--session", self.sid, "--confirm-paper-only"]
+        for argv in (["pause", "--operator", "ops"],
+                     ["cancel", cid, "--operator", "ops", "--confirm-cancel", cid]):
+            with (
+                self.subTest(argv=argv[0]),
+                patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
+                patch("apps.agents.runtime._OPERATOR_LOCK_TIMEOUT", "50ms"),
+                patch("apps.agents.runtime._CONTROL_LOCK_TIMEOUT", "50ms"),
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+                self.row_locked(),
+            ):
+                self.assertEqual(operator.main([*base, *argv]), 3)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("DatabaseLockTimeout (lock_timeout, retryable)", err.getvalue())
+        status = self.runtime.status(self.sid)
+        self.assertFalse(status["paused"])
+        self.assertEqual(status["orders"][0]["state"], "queued")
+        self.assertNotIn("operator_action", self.kinds())
+
+    # Failed connections -----------------------------------------------
+
+    def test_unreachable_database_is_classified_on_every_control_path(self):
+        from psycopg.conninfo import make_conninfo
+
+        # Nothing listens on port 1; connection is refused without waiting.
+        dead = PaperRuntime(make_conninfo(DSN, host="127.0.0.1", port=1, connect_timeout=2))
+        calls = {
+            "status": lambda: dead.status(self.sid),
+            "active_status": lambda: dead.active_status(self.sid),
+            "order": lambda: dead.order(self.sid, "missing"),
+            "order_status": lambda: dead.order_status(self.sid, "missing"),
+            "observation_seen": lambda: dead.observation_seen(self.sid, "missing"),
+            "journal": lambda: dead.journal(self.sid),
+            "claim": lambda: dead.claim(self.sid, "worker-two"),
+            "cancel": lambda: dead.operator_cancel_order(self.lease, "missing", operator="ops"),
+            "reconcile": lambda: dead.reconcile(self.lease, self.venue),
+            "pause": lambda: dead.operator_set_paused(self.sid, True, operator="ops"),
+        }
+        for name, call in calls.items():
+            with self.subTest(path=name), self.assertRaises(DatabaseUnavailable) as caught:
+                call()
+            self.assertEqual(caught.exception.reason, "connection_failed")
+        with (
+            patch.dict(os.environ, {"QBT_AGENTS_DSN": make_conninfo(DSN, host="127.0.0.1", port=1)}),
+            redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err,
+        ):
+            self.assertEqual(operator.main(["--session", self.sid, "--confirm-paper-only", "status"]), 3)
+        self.assertIn("DatabaseUnavailable (connection_failed, retryable)", err.getvalue())
+
+    def test_connection_lost_while_waiting_for_lock_is_classified(self):
+        import threading
+
+        cid = self.open_order()
+        outcome = {}
+
+        def cancel():
+            try:
+                self.runtime.operator_cancel_order(self.lease, cid, self.venue, operator="ops")
+            except BaseException as error:  # noqa: BLE001 - recorded for the assertion below
+                outcome["error"] = error
+
+        with self.row_locked() as blocker:
+            worker = threading.Thread(target=cancel)
+            worker.start()
+            waiting = None
+            for _ in range(200):
+                waiting = blocker.execute(
+                    "SELECT pid FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple') "
+                    "AND pid<>pg_backend_pid() LIMIT 1").fetchone()
+                if waiting:
+                    break
+                worker.join(0.025)
+            self.assertIsNotNone(waiting, "cancel never waited for the row lock")
+            blocker.execute("SELECT pg_terminate_backend(%s)", (waiting["pid"],))
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(outcome.get("error"), DatabaseUnavailable)
+        order = self.runtime.order(self.sid, cid)
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", False))
+        self.assertEqual(self.venue.cancellations, [])
+
+    def test_poll_loop_treats_bounded_waits_as_transient_tick_failures(self):
+        from apps.agents.paper_poll import EXIT_UNHEALTHY, run_polls
+        from psycopg.conninfo import make_conninfo
+
+        dead_dsn = make_conninfo(DSN, host="127.0.0.1", port=1, connect_timeout=2)
+        runtime = self.runtime
+        self.runtime.release(self.lease)
+
+        class Unreachable(PaperRuntime):
+            # The worker lock connection is healthy; every bounded control
+            # transaction (claim, status, cancel) hits a refused connection.
+            def _bounded(self, **bounds):
+                return PaperRuntime(dead_dsn)._bounded(**bounds)
+
+        class Locked(PaperRuntime):
+            def claim(self, *args, **kwargs):
+                raise LockWaitTimeout("database lock wait timed out")
+
+        for cls, error_class, failures in ((Locked, "DatabaseLockTimeout", 0), (Unreachable, "DatabaseUnavailable", 1)):
+            lines = []
+            with self.subTest(error_class=error_class):
+                code = run_polls(cls(DSN), self.sid, object(), object(), object(), max_weight=D("0.5"), ticks=2,
+                                 interval_seconds=30, max_consecutive_failures=5, sleeper=lambda _: None,
+                                 emit=lines.append)
+                self.assertEqual(code, EXIT_UNHEALTHY)
+                events = [json.loads(line) for line in lines]
+                self.assertEqual([(e["event"], e["error_class"]) for e in events], [("tick_error", error_class)] * 2)
+                self.assertNotIn("fatal", events[-1])
+                # A refused connection is a worker failure; lock contention is not.
+                self.assertEqual(runtime.status(self.sid)["consecutive_failures"], failures)
+
+    # Growth -----------------------------------------------------------
+
+    def test_active_order_reads_do_not_grow_with_order_history(self):
+        from apps.agents import runtime as module
+
+        small, large = self.sid, uuid4().hex
+        self.runtime.create_session(large, SessionConfig("BTC/USD", D("100"), D("100")))
+        large_lease = self.runtime.claim(large, "worker-large")
+        self.add_history(large, self.HISTORY)
+        cids = {}
+        for sid, lease in ((small, self.lease), (large, large_lease)):
+            cids[sid] = self.runtime.queue(lease, Observation("live", datetime.now(timezone.utc), {"close": "20"}),
+                                           "buy", D(1), D(20))
+        status = self.runtime.active_status(large)
+        self.assertEqual([o["client_id"] for o in status["active_orders"]], [cids[large]])
+        self.assertEqual(status["oldest_active_order"]["client_id"], cids[large])
+        self.assertNotIn("orders", status)
+
+        cost = {}
+        for sid in (small, large):
+            plan = self.explain(module._ACTIVE_ORDERS_SQL, (sid,))
+            nodes = list(_plan_nodes(plan))
+            self.assertNotIn(("Seq Scan", "agents_order"), [(n["Node Type"], n.get("Relation Name")) for n in nodes])
+            self.assertIn("agents_order_active", [n.get("Index Name") for n in nodes])
+            scans = [n for n in nodes if n.get("Relation Name") == "agents_order"]
+            self.assertTrue(scans)
+            for scan in scans:
+                self.assertLessEqual(scan["Actual Rows"], 1)
+                self.assertEqual(scan.get("Rows Removed by Filter", 0), 0)
+            cost[sid] = plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+            oldest = list(_plan_nodes(self.explain(module._OLDEST_ACTIVE_SQL,
+                                                   (datetime.now(timezone.utc), sid))))
+            self.assertIn("agents_order_active", [n.get("Index Name") for n in oldest])
+            # queue()'s active-order and reservation checks use the same
+            # literal states, so the partial index serves them too.
+            for name in ("_ACTIVE_EXISTS_SQL", "_RESERVATIONS_SQL"):
+                for explain in (self.explain, self.explain_generic):
+                    with self.subTest(query=name, plan=explain.__name__, history=sid == large):
+                        check = list(_plan_nodes(explain(getattr(module, name), (sid,))))
+                        self.assertIn("agents_order_active", [n.get("Index Name") for n in check])
+                        self.assertNotIn(("Seq Scan", "agents_order"),
+                                         [(n["Node Type"], n.get("Relation Name")) for n in check])
+                        for scan in (n for n in check if n.get("Relation Name") == "agents_order"):
+                            self.assertLessEqual(scan["Actual Rows"], 1)
+                            self.assertEqual(scan.get("Rows Removed by Filter", 0), 0)
+            for sql in (module._ACTIVE_ORDERS_SQL, module._OLDEST_ACTIVE_SQL):
+                params = (sid,) if sql is module._ACTIVE_ORDERS_SQL else (datetime.now(timezone.utc), sid)
+                generic = list(_plan_nodes(self.explain_generic(sql, params)))
+                self.assertIn("agents_order_active", [n.get("Index Name") for n in generic])
+        # Control: the parameterized state=ANY(%s) form these checks used to
+        # have cannot use the partial index once the plan is generic.
+        old = list(_plan_nodes(self.explain_generic(
+            "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
+            (large, list(module.OPEN)))))
+        self.assertNotIn("agents_order_active", [n.get("Index Name") for n in old])
+        # Buffers touched stay flat while history grows by HISTORY rows.
+        self.assertLessEqual(cost[large], cost[small] + 4, cost)
+
+    def test_operator_history_pages_are_bounded_and_complete(self):
+        from apps.agents import runtime as module
+
+        self.add_history(self.sid, self.HISTORY)
+        live = self.queue()
+        expected = [o["client_id"] for o in self.runtime.status(self.sid)["orders"]]
+        self.assertEqual(len(expected), self.HISTORY + 1)
+        seen, after, pages = [], None, 0
+        while True:
+            page = self.runtime.status(self.sid, limit=1000, after=after)
+            pages += 1
+            self.assertLessEqual(len(page["orders"]), 1000)
+            self.assertEqual(page["oldest_active_order"]["client_id"], live)
+            seen += [o["client_id"] for o in page["orders"]]
+            after = page["next_after"]
+            if after is None:
+                break
+        self.assertEqual(seen, expected)
+        self.assertEqual(pages, 6)
+        plan = self.explain(module._HISTORY_PAGE_SQL, (self.sid, "", 100))
+        scans = [n for n in _plan_nodes(plan) if n.get("Relation Name") == "agents_order"]
+        self.assertEqual(plan["Node Type"], "Limit")
+        self.assertLessEqual(max(scan["Actual Rows"] for scan in scans), 100)
+        for bad in ({"limit": 0}, {"limit": module.MAX_HISTORY_PAGE + 1}, {"limit": True}, {"after": live},
+                    {"limit": 10, "after": "bad id"}):
+            with self.subTest(bad=bad), self.assertRaises(GuardError):
+                self.runtime.status(self.sid, **bad)
+
+        base = ["--session", self.sid, "--confirm-paper-only", "status"]
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(operator.main([*base, "--limit", "2"]), 0)
+        first = json.loads(out.getvalue())
+        self.assertEqual([o["client_id"] for o in first["orders"]], expected[:2])
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(operator.main([*base, "--limit", "2", "--after", first["next_after"]]), 0)
+        self.assertEqual([o["client_id"] for o in json.loads(out.getvalue())["orders"]], expected[2:4])
+        with patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(operator.main(base), 0)
+        unpaged = json.loads(out.getvalue())
+        self.assertEqual(len(unpaged["orders"]), self.HISTORY + 1)
+        self.assertNotIn("next_after", unpaged)
+
+    def test_exactly_full_last_history_page_has_no_cursor(self):
+        self.add_history(self.sid, 4)
+        expected = [o["client_id"] for o in self.runtime.status(self.sid)["orders"]]
+        self.assertEqual(len(expected), 4)
+        whole = self.runtime.status(self.sid, limit=4)
+        self.assertEqual([o["client_id"] for o in whole["orders"]], expected)
+        self.assertIsNone(whole["next_after"])
+        first = self.runtime.status(self.sid, limit=2)
+        self.assertEqual(first["next_after"], expected[1])
+        last = self.runtime.status(self.sid, limit=2, after=first["next_after"])
+        self.assertEqual([o["client_id"] for o in last["orders"]], expected[2:])
+        self.assertIsNone(last["next_after"])
+        short = self.runtime.status(self.sid, limit=3, after=expected[0])
+        self.assertEqual(([o["client_id"] for o in short["orders"]], short["next_after"]), (expected[1:], None))
+        self.assertEqual(self.runtime.status(self.sid, limit=5)["next_after"], None)
+
+    def test_staging_supervisor_poll_never_reads_full_order_history(self):
+        import tempfile
+
+        from apps.agents.deploy import supervisor
+
+        session = uuid4().hex
+        supervisor.prepare(self.runtime, session)
+        self.add_history(session, self.HISTORY)
+
+        class ThreePolls:
+            def __init__(self):
+                self.polls = 0
+
+            def is_set(self):
+                return self.polls >= 3
+
+            def set(self):
+                self.polls = 3
+
+            def wait(self, _seconds):
+                self.polls += 1
+
+        beats = []
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(supervisor, "Event", ThreePolls),
+            patch.object(supervisor.signal, "signal"),
+            patch.object(supervisor, "beat", side_effect=lambda _path, paused, braked: beats.append((paused, braked))),
+            patch.object(self.runtime, "status", side_effect=AssertionError("supervisor read full order history")),
+        ):
+            supervisor.supervise(self.runtime, Path(directory), session)
+        # Every poll reported healthy; the one synthetic order was queued and
+        # filled once and not re-queued after it left the active set.
+        self.assertEqual(beats, [(False, False)] * 3)
+        queued = [e for e in self.runtime.journal(session) if e["kind"] == "queued"]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["payload"]["observation_id"], supervisor.FIRST_BAR)
+        self.assertEqual(self.runtime.order(session, queued[0]["payload"]["client_order_id"])["state"], "filled")
+        self.assertEqual(self.runtime.active_status(session)["active_orders"], [])
+
+    def test_poll_and_cycle_never_read_full_order_history(self):
+        from apps.agents.paper_poll import poll_once
+        from apps.agents.tests.test_paper_recovery import Hold, SimulatedVenue, Source
+
+        venue = SimulatedVenue(uuid4().hex)
+        self.sid = uuid4().hex
+        self.runtime.create_session(self.sid, SessionConfig("AAPL", D(1000), D(300),
+                                                           paper_account_id=venue.paper_account_id))
+        lease = self.runtime.claim(self.sid, "paper-poll")
+        self.add_history(self.sid, self.HISTORY)
+        policy = Hold()
+        with patch.object(self.runtime, "status", side_effect=AssertionError("poll read full order history")):
+            result = poll_once(self.runtime, lease, venue, Source(), policy, max_weight=D("0.5"))
+        self.assertEqual((result.state, result.reason), ("hold", "policy_hold"))
+        self.assertEqual(policy.calls, 1)
 
 
 if __name__ == "__main__":
