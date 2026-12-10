@@ -129,6 +129,29 @@ SYNTHETIC_ORIGIN = """
     ALTER TABLE qbt_runs VALIDATE CONSTRAINT qbt_runs_origin_kind_check;
 """
 
+RULE_DRAFT_SPEND = """
+    CREATE TABLE IF NOT EXISTS qbt_rule_draft_calls (
+        id uuid PRIMARY KEY,
+        project_id uuid NOT NULL REFERENCES qbt_projects(id),
+        reserved_at timestamptz NOT NULL,
+        reserved_nano_usd bigint NOT NULL CHECK (reserved_nano_usd > 0),
+        daily_limit_nano_usd bigint NOT NULL CHECK (daily_limit_nano_usd >= reserved_nano_usd),
+        state text NOT NULL DEFAULT 'reserved'
+            CHECK (state IN ('reserved', 'observed', 'failed', 'usage_unknown', 'overage')),
+        estimated_nano_usd bigint CHECK (estimated_nano_usd >= 0),
+        input_tokens bigint CHECK (input_tokens >= 0),
+        output_tokens bigint CHECK (output_tokens >= 0),
+        finished_at timestamptz,
+        CHECK ((state = 'reserved') = (finished_at IS NULL)),
+        CHECK ((state IN ('observed', 'overage')) = (estimated_nano_usd IS NOT NULL)),
+        CHECK ((estimated_nano_usd IS NULL) = (input_tokens IS NULL)),
+        CHECK ((estimated_nano_usd IS NULL) = (output_tokens IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS qbt_rule_draft_calls_project_time
+        ON qbt_rule_draft_calls (project_id, reserved_at);
+"""
+
+
 MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (1, "catalog", CATALOG),
     (2, "runs", RUNS),
@@ -139,6 +162,7 @@ MIGRATIONS: tuple[tuple[int, str, str | Callable], ...] = (
     (7, "dataset_source", DATASET_SOURCE),
     (8, "run_state_and_claim_index", RUN_STATE_AND_CLAIM_INDEX),
     (9, "synthetic_origin", SYNTHETIC_ORIGIN),
+    (10, "rule_draft_spend", RULE_DRAFT_SPEND),
 )
 
 

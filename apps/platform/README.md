@@ -493,8 +493,48 @@ run history or account credentials. Do not put secrets in your request.
 The response is bounded, parsed as JSON and checked by QBT's rule validator.
 A draft does not start a run. Review or edit it and use the normal backtest
 form to submit; exact repeats use the saved rules without contacting the
-provider. The API allows ten requests per project per minute per API process,
-and applies one 30-second deadline across the entire provider exchange.
+provider. One 30-second deadline bounds the entire provider exchange.
+
+For a shared deployment with a network provider, set these five positive
+integers on **every API replica**. Migrate the shared database to schema 10
+before deploying; mismatched schema versions are refused. Configure the same
+provider, model, quota and bounds on every replica pointed at that database.
+
+| Setting | Meaning |
+| --- | --- |
+| `QBT_LLM_DRAFT_DAILY_BUDGET_NANO_USD` | Per-project UTC-day ceiling, in billionths of a US dollar |
+| `QBT_LLM_DRAFT_INPUT_TOKEN_LIMIT` | Input tokens reserved per call; must cover prompt/catalog UTF-8 bytes plus 256 for framing |
+| `QBT_LLM_DRAFT_OUTPUT_TOKEN_LIMIT` | Output tokens reserved per call and requested as `max_completion_tokens` |
+| `QBT_LLM_DRAFT_INPUT_NANO_USD_PER_TOKEN` | Conservative upper-bound input rate for the configured model |
+| `QBT_LLM_DRAFT_OUTPUT_NANO_USD_PER_TOKEN` | Conservative upper-bound output rate, including any billed reasoning |
+
+The provider must obey the output cap and report integer `usage.prompt_tokens`
+and `usage.completion_tokens`, including any billed reasoning. Use a
+provider-side spend cap: the byte estimate, configured rates, and reported
+tokens are not a guarantee of billed cost. Ten attempts per rolling minute and
+the estimated daily quota are enforced together per project across replicas.
+The API commits the whole per-call reservation before requesting an answer.
+It never refunds that reservation, including after a timeout, restart, or
+missing receipt. Missing usage or overage discards the draft, and a recorded
+overage stops new reservations for that project for the remainder of the
+reservation's UTC day. An already admitted call may be in flight.
+
+Quota exhaustion returns 429. Missing quota configuration in shared mode or
+unavailable quota storage prevents a provider call. To audit, a database
+operator may group `qbt_rule_draft_calls` by project and UTC reservation day:
+sum `reserved_nano_usd`, sum observed `estimated_nano_usd` separately, and
+count `reserved`, `usage_unknown`, `failed` and `overage` without treating
+them as zero-cost successes. The table does not store prompts, responses,
+keys or provider error strings. For retention, archive and remove only old
+days (allow at least one full intervening UTC day), as the migrator, never
+delete the active window to refill quota.
+
+Private local mode without all five settings retains the existing no-spend-
+accounting behavior only if **none** of the settings is set: ten requests per
+project per minute per process. Configure all five to opt in locally. A
+half-configured quota is refused, not bypassed. Do not mix unmetered local and
+metered replicas or roll back to an older unmetered build with a paid network
+provider enabled.
 
 `QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
 selects a local JSON completion fixture rather than contacting a provider;

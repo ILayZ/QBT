@@ -19,6 +19,7 @@ from psycopg.conninfo import make_conninfo
 import api
 import object_storage as storage
 from migrate_shared_db import migrate
+from rule_draft_budget import DraftBudget, finish, reserve
 from shared import LOCAL_PROJECT_ID, connect, initialize_runtime
 from test_migrations import scratch_database
 
@@ -145,8 +146,17 @@ def test_shared_database_role_lifecycle(old_fixture):
                 cannot_run(db, "DELETE FROM qbt_runs")
                 cannot_run(db, "UPDATE qbt_accounts SET token_digest = token_digest")
                 cannot_run(db, "UPDATE qbt_datasets SET csv = csv")
+                cannot_run(db, "UPDATE qbt_rule_draft_calls SET reserved_nano_usd = 1")
+                cannot_run(db, "DELETE FROM qbt_rule_draft_calls")
+            with postgres_as(dsns["qbt_api"]):
+                draft_id = reserve(LOCAL_PROJECT_ID, DraftBudget(1000, 500, 100, 1, 1))
+                finish(LOCAL_PROJECT_ID, draft_id, "observed", 30, 20, 10)
+                with connect() as db:
+                    row = db.execute("SELECT state, estimated_nano_usd FROM qbt_rule_draft_calls").fetchone()
+                    assert row == {"state": "observed", "estimated_nano_usd": 30}
             with postgres_as(dsns["qbt_worker"]), connect() as db:
                 cannot_run(db, "SELECT token_digest FROM qbt_accounts")
+                cannot_run(db, "SELECT id FROM qbt_rule_draft_calls")
                 cannot_run(db, "DELETE FROM qbt_artifacts")
                 cannot_run(db, "UPDATE qbt_runs SET options = options")
             owner = account(dsns["qbt_maintenance"], owner=True)
