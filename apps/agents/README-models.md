@@ -41,15 +41,25 @@ Use the read-only operator command against the paper session's database:
 python -m apps.agents.operator --session SESSION --confirm-paper-only model-budget
 ```
 
-The report separates reserved nano-USD, locally priced usage, receipts without
-usable usage, receipts that could not be matched, and reservations without a
-receipt (including older journal entries). A missing or unmatched receipt is
-not evidence of no charge. The estimate uses the pinned local token rates, not
-a vendor invoice. No token, prompt, or provider body is persisted by receipt
-settlement. A reported over-cap response produces HOLD; its receipt and the pause
-are written together before any trade decision transaction. An operator resume
-does not clear that session's model-spend latch. Investigate provider usage and
-pricing before independently provisioning a new session.
+The report separates reserved nano-USD, locally priced usage, explicitly
+`not_sent` preflight failures, unknown-usage and unmatched receipts, and
+reservations without a receipt. Known preflight failures still consume their
+local reservation. A missing or unmatched receipt is not evidence of no charge.
+The estimate uses the pinned local token rates, not a vendor invoice. No API
+key, prompt or provider body is persisted by receipt settlement.
+
+A recorded over-cap reply produces HOLD, and its receipt and pause commit
+together. A reply received after lease loss cannot commit under either lease:
+a new epoch refuses new model reservations if a predecessor's reservation
+has no matched local settlement (`reported`, `not_sent` or `overage`).
+This includes old journal reservations that predate the lease-epoch receipts.
+The `unresolved_prior_epoch` count shows these conservatively blocked entries.
+A recorded timeout also stops further model authorizations, even in the current
+epoch. A reply arriving after the gateway's deadline isn't consumed or treated
+as a receipt; QBT does not claim to know its usage or provider charge.
+The session still permits independent operator actions, but resume does not
+erase the spend stop. Investigate provider usage and pricing before independently
+provisioning a new session.
 
 These counters are for one guarded paper session. They do not enforce a project
 quota across replicas of the separate platform rule-draft endpoint. Replicated

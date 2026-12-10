@@ -150,32 +150,37 @@ impl Drop for RemoveDirOnDrop {
 }
 
 #[test]
-#[ignore = "requires QBT_LEGACY_BIN pointing to a pre-migration QBT CLI"]
-fn legacy_cli_reads_arrow_output() -> Result<()> {
-    let old = std::env::var_os("QBT_LEGACY_BIN").expect("set QBT_LEGACY_BIN");
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let series = PriceSeries::from_path(&fixtures.join("legacy-polars.parquet"), "BTC".into())?;
-    let dir = std::env::temp_dir().join(format!("qbt-compat-{}", std::process::id()));
+fn current_cli_reads_existing_and_rewritten_parquet() -> Result<()> {
+    let source = repo().join("apps/cli/tests/fixtures/legacy-polars.parquet");
+    let series = PriceSeries::from_path(&source, "BTC".into())?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("qbt-compat-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    let result = (|| {
-        let parquet = dir.join("arrow.parquet");
-        let manifest = dir.join("manifest.json");
-        series.to_parquet(&parquet)?;
-        let output = std::process::Command::new(old)
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let rewritten = dir.join("arrow.parquet");
+    series.to_parquet(&rewritten)?;
+
+    let expected_hash = manifest::bars_hash(&series);
+    for (input, manifest_path) in [
+        (source, dir.join("legacy.json")),
+        (rewritten, dir.join("rewritten.json")),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_qbt"))
             .args(["run", "--strategy", "dca", "--manifest-only", "--input"])
-            .arg(&parquet)
+            .arg(&input)
             .arg("--save-manifest")
-            .arg(&manifest)
+            .arg(&manifest_path)
             .output()?;
         ensure!(
             output.status.success(),
-            "old CLI rejected Arrow output: {}",
+            "current CLI rejected {}: {}",
+            input.display(),
             String::from_utf8_lossy(&output.stderr)
         );
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
-        assert_eq!(value["bars_xxh3_128"], manifest::bars_hash(&series));
-        Ok(())
-    })();
-    std::fs::remove_dir_all(dir)?;
-    result
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+        assert_eq!(value["bars_xxh3_128"], expected_hash, "{}", input.display());
+    }
+    Ok(())
 }

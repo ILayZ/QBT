@@ -116,7 +116,9 @@ def _receipt(
         meta = {
             "provider_request_sha256": safe_hash(getattr(receipt, "request_sha256", None)),
             "provider_config_sha256": safe_hash(getattr(receipt, "config_sha256", None)),
-            "provider_failed": failure not in (None, "", "none") or status in ("unmatched", "usage_unknown"),
+            "provider_failed": (
+                failure not in (None, "", "none") or status in ("unmatched", "usage_unknown", "not_sent")
+            ),
             "provider_failure_reason": failure.value if isinstance(failure, Failure) else None,
         }
         if status is not None:

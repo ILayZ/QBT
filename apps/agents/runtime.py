@@ -42,6 +42,9 @@ ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
 _HARD_QUARANTINES = {"venue_mismatch", "dispatch_evidence_mismatch"}
+_MODEL_PREFLIGHT_FAILURES = {
+    Failure.INVALID_OBSERVATION, Failure.REQUEST_TOO_LARGE, Failure.BUDGET_EXHAUSTED, Failure.BUSY,
+}
 # Literal so the planner can prove the agents_order_active partial index applies.
 _ACTIVE_STATES_SQL = "('queued','uncertain','open')"
 
@@ -703,9 +706,9 @@ class PaperRuntime:
                 return False
             stopped = db.execute(
                 "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='model_receipt' "
-                "AND payload->>'status'='overage' LIMIT 1", (sid,),
+                "AND (payload->>'status'='overage' OR payload->>'failure'='timeout') LIMIT 1", (sid,),
             ).fetchone()
-            if stopped:
+            if stopped or self._unresolved_prior_model_calls(db, sid, lease.epoch):
                 return False
             total = db.execute(
                 "SELECT count(*) AS calls, coalesce(sum((payload->>'amount')::numeric),0) AS spent, "
@@ -723,9 +726,27 @@ class PaperRuntime:
                         amount=amount_nano_usd, lease_epoch=lease.epoch)
             return True
 
+    @staticmethod
+    def _unresolved_prior_model_calls(db, sid: str, epoch: int) -> int:
+        # Legacy reservations have no epoch and no trustworthy settlement.
+        return db.execute(
+            """
+            SELECT count(*) AS unresolved
+            FROM agents_journal AS r
+            WHERE r.session_id=%s AND r.kind='model_reserved'
+              AND r.payload->>'lease_epoch' IS DISTINCT FROM %s::text
+              AND NOT EXISTS (
+                  SELECT 1 FROM agents_journal AS s
+                  WHERE s.session_id=r.session_id AND s.kind='model_receipt'
+                    AND s.payload->>'observation_id'=r.payload->>'observation_id'
+                    AND s.payload->>'status' IN ('reported', 'not_sent', 'overage')
+              )
+            """, (sid, epoch),
+        ).fetchone()["unresolved"]
+
     def record_model_receipt(
         self, lease: Lease, observation_id: str, receipt: object,
-    ) -> Literal["reported", "usage_unknown", "unmatched", "overage"]:
+    ) -> Literal["reported", "usage_unknown", "unmatched", "not_sent", "overage"]:
         """Settle a reserved observation once, without returning budget to the session."""
         oid, sid = _identifier(observation_id), lease.session_id
         with self._transaction() as db:
@@ -738,11 +759,18 @@ class PaperRuntime:
                 raise GuardError("no model reservation for this observation and lease epoch")
             pinned = reservation["payload"]
             fields: dict[str, Any] = {"observation_id": oid, "config": pinned["config"], "status": "unmatched"}
-            if (
-                isinstance(receipt, Receipt)
-                and receipt.config_sha256 == pinned["config"]
+            identity_matches = (
+                isinstance(receipt, Receipt) and receipt.config_sha256 == pinned["config"]
                 and type(receipt.reserved_nano_usd) is int
-                and receipt.reserved_nano_usd == pinned["amount"]
+            )
+            if (
+                identity_matches and receipt.reserved_nano_usd == 0 and receipt.call_index is None
+                and (receipt.input_tokens, receipt.output_tokens, receipt.estimated_nano_usd) == (None, None, None)
+                and isinstance(receipt.failure, Failure) and receipt.failure in _MODEL_PREFLIGHT_FAILURES
+            ):
+                fields.update(status="not_sent", failure=receipt.failure.value)
+            elif (
+                identity_matches and receipt.reserved_nano_usd == pinned["amount"]
                 and type(receipt.call_index) is int and receipt.call_index > 0
                 and isinstance(receipt.request_sha256, str)
                 and re.fullmatch(r"[a-f0-9]{64}", receipt.request_sha256)
@@ -782,15 +810,19 @@ class PaperRuntime:
         """Read one snapshot of reservations and sanitized receipt evidence."""
         sid = _identifier(session_id)
         with self._bounded(snapshot=True) as db:
-            self._session_snapshot(db, sid)
+            session = self._session_snapshot(db, sid)
             counts = db.execute(
                 """
                 SELECT count(*) FILTER (WHERE kind='model_reserved') AS reservations,
                        count(*) FILTER (WHERE kind='model_receipt') AS receipts,
-                       count(*) FILTER (WHERE payload->>'status'='usage_unknown') AS usage_unknown,
-                       count(*) FILTER (WHERE payload->>'status'='unmatched') AS unmatched_receipts,
-                       count(*) FILTER (WHERE payload->>'status'='overage') AS overages,
-                       count(payload->>'estimated_nano_usd') AS priced_receipts,
+                       count(*) FILTER (WHERE kind='model_receipt' AND payload->>'status'='usage_unknown')
+                           AS usage_unknown,
+                       count(*) FILTER (WHERE kind='model_receipt' AND payload->>'status'='unmatched')
+                           AS unmatched_receipts,
+                       count(*) FILTER (WHERE kind='model_receipt' AND payload->>'status'='not_sent') AS not_sent,
+                       count(*) FILTER (WHERE kind='model_receipt' AND payload->>'status'='overage') AS overages,
+                       count(*) FILTER (WHERE kind='model_receipt' AND payload->>'failure'='timeout') AS timeouts,
+                       count(payload->>'estimated_nano_usd') FILTER (WHERE kind='model_receipt') AS priced_receipts,
                        coalesce(sum((payload->>'amount')::numeric)
                            FILTER (WHERE kind='model_reserved'),0) AS reserved_nano_usd,
                        sum((payload->>'estimated_nano_usd')::numeric)
@@ -799,6 +831,7 @@ class PaperRuntime:
                 WHERE session_id=%s AND kind IN ('model_reserved', 'model_receipt')
                 """, (sid,),
             ).fetchone()
+            counts["unresolved_prior_epoch"] = self._unresolved_prior_model_calls(db, sid, session["lease_epoch"])
         counts["reservations_without_receipt"] = counts["reservations"] - counts["receipts"]
         for key in ("reserved_nano_usd", "estimated_nano_usd"):
             if counts[key] is not None:
