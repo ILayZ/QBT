@@ -293,6 +293,13 @@ def clean_environment():
     }}
 
 
+def initialize_postgres(pg, directory, password, env):
+    # Linux initdb reads the single password line from a pipe, not a credential file or argv.
+    subprocess.run([pg / "initdb", "-D", directory / "db", "-U", "qbt", "--auth-local=trust",
+                    "--auth-host=scram-sha-256", "--no-locale", "--encoding=UTF8", "--pwfile=/dev/stdin"],
+                   input=password + "\n", text=True, stdout=subprocess.DEVNULL, env=env, check=True, timeout=60)
+
+
 def run(args, directory):
     sys.path.insert(0, str(ROOT / "scripts"))
     from gen_fixture import generate
@@ -300,30 +307,26 @@ def run(args, directory):
     fixture = directory / "fixture.csv"
     dataset_sha = generate(args.bars, args.seed, fixture)
     pg_port, s3_port, console_port, api_port = unused_ports(4)
-    secret = secrets.token_hex(24)
+    postgres_password = secrets.token_hex(24)
+    storage_secret = secrets.token_hex(24)
     pg, rustfs = args.pg_bin, args.rustfs
     env = clean_environment()
     endpoint = f"http://{LOOPBACK}:{s3_port}"
-    dsn = f"postgresql://qbt:{secret}@{LOOPBACK}:{pg_port}/postgres?connect_timeout=2"
+    dsn = f"postgresql://qbt:{postgres_password}@{LOOPBACK}:{pg_port}/postgres?connect_timeout=2"
     storage = directory / "storage"
     storage.mkdir()
-    password_file = directory / "pg-password"
-    password_file.write_text(secret + "\n")
-    subprocess.run([pg / "initdb", "-D", directory / "db", "-U", "qbt", "--auth-local=trust",
-                    "--auth-host=scram-sha-256", "--no-locale", "--encoding=UTF8", "--pwfile", password_file],
-                   stdout=subprocess.DEVNULL, env=env, check=True, timeout=60)
-    password_file.unlink()
+    initialize_postgres(pg, directory, postgres_password, env)
     with ExitStack() as stack:
         postgres = spawn(stack, [pg / "postgres", "-D", directory / "db", "-h", LOOPBACK, "-p", str(pg_port),
                                  "-k", "", "-c", "max_connections=64"], env, directory, "postgres")
-        aws = {"AWS_ACCESS_KEY_ID": "qbt-benchmark", "AWS_SECRET_ACCESS_KEY": secret,
+        aws = {"AWS_ACCESS_KEY_ID": "qbt-benchmark", "AWS_SECRET_ACCESS_KEY": storage_secret,
                "AWS_DEFAULT_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
                "NO_PROXY": LOOPBACK, "AWS_CONFIG_FILE": os.devnull,
                "AWS_SHARED_CREDENTIALS_FILE": os.devnull}
         rustfs_process = spawn(stack, [rustfs, "server", "--address", f"{LOOPBACK}:{s3_port}",
                                       "--console-address", f"{LOOPBACK}:{console_port}", storage],
                                {**env, "RUSTFS_ACCESS_KEY": aws["AWS_ACCESS_KEY_ID"],
-                                "RUSTFS_SECRET_KEY": secret}, directory, "rustfs")
+                                "RUSTFS_SECRET_KEY": storage_secret}, directory, "rustfs")
 
         def pg_ready():
             with psycopg.connect(dsn) as conn:
@@ -334,7 +337,7 @@ def run(args, directory):
         import boto3
 
         client = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
-                              aws_access_key_id=aws["AWS_ACCESS_KEY_ID"], aws_secret_access_key=secret,
+                              aws_access_key_id=aws["AWS_ACCESS_KEY_ID"], aws_secret_access_key=storage_secret,
                               aws_session_token=None, config=Config(proxies={}, s3={"addressing_style": "path"},
                                                                    connect_timeout=3, read_timeout=5))
         client.create_bucket(Bucket=BUCKET)
