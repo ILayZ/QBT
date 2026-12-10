@@ -25,11 +25,24 @@ TERMINAL = ("filled", "canceled", "rejected")
 MAX_RESTART_FAILURES = 5
 _OPERATOR_LOCK_TIMEOUT = "10s"
 _OPERATOR_STATEMENT_TIMEOUT = "15s"
+# Control paths (#277): status reads, claim, reconciliation, balance checks
+# and cancellation reuse the operator pause/resume bounds. A wait that runs
+# out raises a classified, retryable ControlPathUnavailable instead of
+# blocking a poll or an operator indefinitely. Dispatch, queueing and model
+# reservations keep their existing transactions.
+_CONTROL_LOCK_TIMEOUT = "10s"
+_CONTROL_STATEMENT_TIMEOUT = "15s"
+# Applied only when the DSN does not set its own connect_timeout.
+_CONTROL_CONNECT_TIMEOUT = 5
+# Largest page of operator order history returned by one status call.
+MAX_HISTORY_PAGE = 1000
 SAFE_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
 _HARD_QUARANTINES = {"venue_mismatch", "dispatch_evidence_mismatch"}
+# Literal so the planner can prove the agents_order_active partial index applies.
+_ACTIVE_STATES_SQL = "('queued','uncertain','open')"
 
 # Use the same durable journal point for displayed ages and TTL enforcement.
 # Missing evidence leaves the age unknown; a market bar timestamp is not an
@@ -56,6 +69,40 @@ _TTL_ATTEMPT_AVAILABLE = """
 """
 
 
+# One order row as status reports it. Cancellation fields come from terminal
+# evidence only (agents_journal_cancel_evidence index); missing evidence is null.
+_ORDER_SELECT = (
+    "SELECT o.client_id,o.state,o.side,o.quantity,o.limit_price,o.filled,o.venue_id,o.reconcile_needed,"
+    "c.recorded_at AS canceled_at,c.reason AS cancel_reason FROM agents_order o "
+    "LEFT JOIN LATERAL (SELECT j.recorded_at,coalesce(j.payload->>'reason','venue_reported') AS reason "
+    "FROM agents_journal j WHERE j.session_id=o.session_id AND j.payload->>'client_order_id'=o.client_id "
+    "AND (j.kind IN ('unsent_canceled','dispatch_unmarked') "
+    "OR (j.kind='venue_update' AND j.payload->>'state'='canceled')) "
+    "ORDER BY j.seq DESC LIMIT 1) c ON o.state='canceled' "
+)
+# Polling reads only active orders; this never scans terminal history.
+_ACTIVE_ORDERS_SQL = (
+    _ORDER_SELECT + "WHERE o.session_id=%s AND o.state IN " + _ACTIVE_STATES_SQL + " ORDER BY o.client_id"
+)
+_OLDEST_ACTIVE_SQL = (
+    "SELECT o.client_id,o.state,j.kind AS age_since,"
+    "extract(epoch FROM (%s-j.recorded_at)) AS age_seconds "
+    "FROM agents_order o " + _ORDER_AGE_JOIN +
+    "WHERE o.session_id=%s AND o.state IN " + _ACTIVE_STATES_SQL +
+    " ORDER BY age_seconds DESC NULLS LAST,o.client_id LIMIT 1"
+)
+_HISTORY_SQL = _ORDER_SELECT + "WHERE o.session_id=%s ORDER BY o.client_id"
+_HISTORY_PAGE_SQL = _ORDER_SELECT + "WHERE o.session_id=%s AND o.client_id>%s ORDER BY o.client_id LIMIT %s"
+_ORDER_SQL = _ORDER_SELECT + "WHERE o.session_id=%s AND o.client_id=%s"
+# Reservation checks in queue(): literal states so agents_order_active serves them.
+_ACTIVE_EXISTS_SQL = "SELECT 1 FROM agents_order WHERE session_id=%s AND state IN " + _ACTIVE_STATES_SQL + " LIMIT 1"
+_RESERVATIONS_SQL = (
+    "SELECT coalesce(sum((quantity-filled)*limit_price) FILTER (WHERE side='buy'),0) AS buy, "
+    "coalesce(sum(quantity-filled) FILTER (WHERE side='sell'),0) AS sell "
+    "FROM agents_order WHERE session_id=%s AND state IN " + _ACTIVE_STATES_SQL
+)
+
+
 @dataclass(frozen=True)
 class CancelResult:
     state: str
@@ -76,6 +123,60 @@ class GuardError(RuntimeError):
 
 class LeaseLost(GuardError):
     """A worker no longer owns the session."""
+
+
+class ControlPathUnavailable(RuntimeError):
+    """A bounded control-path database wait failed; retry later.
+
+    The failing transaction rolled back, so it confirmed nothing. Steps that
+    an operation committed earlier (for example a durable cancel marker)
+    still stand and are resolved by ordinary reconciliation. This is not a
+    GuardError: the request was not declined, the database was unavailable.
+    """
+
+    retryable = True
+    reason = "database_unavailable"
+    error_class = "DatabaseUnavailable"
+
+
+class LockWaitTimeout(ControlPathUnavailable):
+    """Another transaction held the session or order lock past lock_timeout."""
+
+    reason = "lock_timeout"
+    error_class = "DatabaseLockTimeout"
+
+
+class StatementWaitTimeout(ControlPathUnavailable):
+    """A statement ran or waited past statement_timeout."""
+
+    reason = "statement_timeout"
+    error_class = "DatabaseStatementTimeout"
+
+
+class DatabaseUnavailable(ControlPathUnavailable):
+    """The connection could not be opened or was lost mid-transaction."""
+
+    reason = "connection_failed"
+    error_class = "DatabaseUnavailable"
+
+
+def classify_database_error(error: BaseException) -> ControlPathUnavailable | None:
+    """Map a psycopg wait or connection failure to a retryable class, else None."""
+    if isinstance(error, ControlPathUnavailable):
+        return error
+    try:
+        from psycopg import OperationalError, errors
+    except ImportError:
+        return None
+    if isinstance(error, errors.LockNotAvailable):
+        return LockWaitTimeout("database lock wait timed out")
+    if isinstance(error, errors.QueryCanceled):
+        return StatementWaitTimeout("database statement timed out")
+    if isinstance(error, OperationalError):
+        state = getattr(error, "sqlstate", None)
+        if state is None or state.startswith("08") or state in ("57P01", "57P02", "57P03"):
+            return DatabaseUnavailable("database connection failed")
+    return None
 
 
 def _identifier(value: object) -> str:
@@ -188,6 +289,43 @@ class PaperRuntime:
         with psycopg.connect(self._dsn, row_factory=dict_row) as conn:
             yield conn
 
+    @contextmanager
+    def _bounded(self, *, snapshot: bool = False, lock_timeout: str | None = None,
+                 statement_timeout: str | None = None):
+        """One transaction whose connect, lock and statement waits are bounded.
+
+        A failed wait is re-raised as a classified ControlPathUnavailable.
+        ``snapshot`` makes it a read-only REPEATABLE READ transaction: every
+        query sees one consistent committed state without taking row locks,
+        so a status read never queues behind dispatch or an operator.
+        """
+        import psycopg
+        from psycopg import IsolationLevel
+        from psycopg.conninfo import conninfo_to_dict
+        from psycopg.rows import dict_row
+
+        extra = {}
+        try:
+            if "connect_timeout" not in conninfo_to_dict(self._dsn):
+                extra["connect_timeout"] = _CONTROL_CONNECT_TIMEOUT
+        except psycopg.ProgrammingError:
+            pass  # Let connect report an invalid DSN exactly as before.
+        try:
+            with psycopg.connect(self._dsn, row_factory=dict_row, **extra) as conn:
+                if snapshot:
+                    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+                    conn.read_only = True
+                conn.execute(
+                    "SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                    (lock_timeout or _CONTROL_LOCK_TIMEOUT, statement_timeout or _CONTROL_STATEMENT_TIMEOUT),
+                )
+                yield conn
+        except psycopg.OperationalError as error:
+            classified = classify_database_error(error)
+            if classified is None:
+                raise
+            raise classified from error
+
     def initialize(self) -> None:
         with self._transaction() as db:
             db.execute(Path(__file__).with_suffix(".sql").read_text())
@@ -236,7 +374,7 @@ class PaperRuntime:
     def claim(self, session_id: str, owner: str, ttl_seconds: int = 30) -> Lease:
         sid, owner = _identifier(session_id), _identifier(owner)
         ttl = _ttl(ttl_seconds)
-        with self._transaction() as db:
+        with self._bounded() as db:
             self._session(db, sid)
             r = db.execute(
                 "UPDATE agents_session SET lease_owner=%s, lease_epoch=lease_epoch+1, "
@@ -342,34 +480,89 @@ class PaperRuntime:
                 (reset, sid),
             )
 
-    def status(self, session_id: str) -> dict:
-        with self._transaction() as db:
-            session = self._session(db, _identifier(session_id))
-            orders = db.execute(
-                "SELECT o.client_id,o.state,o.side,o.quantity,o.limit_price,o.filled,o.venue_id,o.reconcile_needed,"
-                "c.recorded_at AS canceled_at,c.reason AS cancel_reason FROM agents_order o "
-                "LEFT JOIN LATERAL (SELECT j.recorded_at,coalesce(j.payload->>'reason','venue_reported') AS reason "
-                "FROM agents_journal j WHERE j.session_id=o.session_id AND j.payload->>'client_order_id'=o.client_id "
-                "AND (j.kind IN ('unsent_canceled','dispatch_unmarked') "
-                "OR (j.kind='venue_update' AND j.payload->>'state'='canceled')) "
-                "ORDER BY j.seq DESC LIMIT 1) c ON o.state='canceled' "
-                "WHERE o.session_id=%s ORDER BY o.client_id",
-                (session_id,),
-            ).fetchall()
-            active = db.execute(
-                "SELECT o.client_id,o.state,j.kind AS age_since,"
-                "extract(epoch FROM (%s-j.recorded_at)) AS age_seconds "
-                "FROM agents_order o " + _ORDER_AGE_JOIN +
-                "WHERE o.session_id=%s AND o.state=ANY(%s) ORDER BY age_seconds DESC NULLS LAST,o.client_id LIMIT 1",
-                (session["db_now"], session_id, list(OPEN)),
-            ).fetchone()
-            return {**session, "orders": orders, "oldest_active_order": active}
+    @staticmethod
+    def _session_snapshot(db, sid: str):
+        # No FOR UPDATE: the REPEATABLE READ snapshot already gives one
+        # consistent view of the session and its orders without waiting for
+        # an in-flight dispatch or operator transaction to release the row.
+        row = db.execute(
+            "SELECT *, clock_timestamp() AS db_now FROM agents_session WHERE session_id = %s", (sid,),
+        ).fetchone()
+        if row is None:
+            raise GuardError("unknown session")
+        return row
 
-    def journal(self, session_id: str) -> list[dict]:
-        with self._transaction() as db:
+    def status(self, session_id: str, *, limit: int | None = None, after: str | None = None) -> dict:
+        """Session state, its order history ordered by client ID and the oldest active order.
+
+        Without ``limit`` every order is returned, as before. With ``limit``
+        (1..MAX_HISTORY_PAGE) at most that many orders after client ID
+        ``after`` are returned, plus ``next_after``: the cursor for the next
+        page, or None on the last one. Reads one snapshot and takes no lock.
+        """
+        sid = _identifier(session_id)
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= MAX_HISTORY_PAGE):
+            raise GuardError(f"history page size must be 1..{MAX_HISTORY_PAGE}")
+        cursor = _identifier(after) if after is not None else None
+        if cursor is not None and limit is None:
+            raise GuardError("a history cursor requires a page size")
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            if limit is None:
+                orders = db.execute(_HISTORY_SQL, (sid,)).fetchall()
+                page = {}
+            else:
+                # One extra row proves another page exists, so an exactly
+                # full last page still reports next_after=None.
+                orders = db.execute(_HISTORY_PAGE_SQL, (sid, cursor or "", limit + 1)).fetchall()
+                more = len(orders) > limit
+                orders = orders[:limit]
+                page = {"next_after": orders[-1]["client_id"] if more else None}
+            active = db.execute(_OLDEST_ACTIVE_SQL, (session["db_now"], sid)).fetchone()
+            return {**session, "orders": orders, "oldest_active_order": active, **page}
+
+    def active_status(self, session_id: str) -> dict:
+        """Session state and only its active (queued, uncertain, open) orders.
+
+        The polling loop uses this instead of status(): its cost does not
+        grow with terminal order history. ``active_orders`` has the same row
+        shape as status()["orders"]. Reads one snapshot and takes no lock.
+        """
+        sid = _identifier(session_id)
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            orders = db.execute(_ACTIVE_ORDERS_SQL, (sid,)).fetchall()
+            active = db.execute(_OLDEST_ACTIVE_SQL, (session["db_now"], sid)).fetchone()
+            return {**session, "active_orders": orders, "oldest_active_order": active}
+
+    def order(self, session_id: str, client_id: str) -> dict | None:
+        """One order in the status row shape, or None. Takes no lock."""
+        return self.order_status(session_id, client_id)["order"]
+
+    def order_status(self, session_id: str, client_id: str) -> dict:
+        """Session state plus one order (``order``, or None) from one snapshot.
+
+        Lets a caller judge an order and the session's pause state from the
+        same consistent view, as status() did. Takes no lock.
+        """
+        sid, cid = _identifier(session_id), _identifier(client_id)
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            return {**session, "order": db.execute(_ORDER_SQL, (sid, cid)).fetchone()}
+
+    def journal(self, session_id: str, *, through_seq: int | None = None) -> list[dict]:
+        """Journal events in sequence order, optionally only up to ``through_seq``.
+
+        Bounded like status(): one read-only snapshot, no row lock, and a
+        classified ControlPathUnavailable if a wait runs out.
+        """
+        if through_seq is not None and type(through_seq) is not int:
+            raise GuardError("journal sequence must be an integer")
+        with self._bounded(snapshot=True) as db:
             return db.execute(
-                "SELECT seq,recorded_at,kind,payload FROM agents_journal WHERE session_id=%s ORDER BY seq",
-                (_identifier(session_id),),
+                "SELECT seq,recorded_at,kind,payload FROM agents_journal WHERE session_id=%s "
+                "AND (%s::bigint IS NULL OR seq<=%s) ORDER BY seq",
+                (_identifier(session_id), through_seq, through_seq),
             ).fetchall()
 
     def _pause(self, db, sid: str, reason: str) -> None:
@@ -406,9 +599,7 @@ class PaperRuntime:
     def operator_set_paused(self, session_id: str, paused: bool, *, operator: str) -> None:
         """Serialize emergency controls with dispatch without requiring the worker lease."""
         sid, actor = _identifier(session_id), _identifier(operator)
-        with self._transaction() as db:
-            db.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
-                       (_OPERATOR_LOCK_TIMEOUT, _OPERATOR_STATEMENT_TIMEOUT))
+        with self._bounded(lock_timeout=_OPERATOR_LOCK_TIMEOUT, statement_timeout=_OPERATOR_STATEMENT_TIMEOUT) as db:
             session = self._session(db, sid)
             self._set_paused(db, session, sid, paused)
             self._audit(db, sid, "operator_action", action="pause" if paused else "resume", operator=actor)
@@ -525,7 +716,7 @@ class PaperRuntime:
             return True
 
     def observation_seen(self, session_id: str, observation_id: str) -> bool:
-        with self._transaction() as db:
+        with self._bounded(snapshot=True) as db:
             return self._decision(db, _identifier(session_id), _identifier(observation_id)) is not None
 
     @_exact
@@ -582,10 +773,7 @@ class PaperRuntime:
                 raise GuardError("observation identifier already has a non-executable decision")
             if session["paused"] or self._uncertain(db, sid):
                 raise GuardError("session paused or reconciliation required")
-            if db.execute(
-                "SELECT 1 FROM agents_order WHERE session_id=%s AND state=ANY(%s) LIMIT 1",
-                (sid, list(OPEN)),
-            ).fetchone():
+            if db.execute(_ACTIVE_EXISTS_SQL, (sid,)).fetchone():
                 raise GuardError("an active order already exists")
             if not self._fresh(session, observation.observed_at):
                 raise GuardError("observation is stale or future-dated")
@@ -614,12 +802,7 @@ class PaperRuntime:
 
     @staticmethod
     def _reservations(db, sid):
-        row = db.execute(
-            "SELECT coalesce(sum((quantity-filled)*limit_price) FILTER (WHERE side='buy'),0) AS buy, "
-            "coalesce(sum(quantity-filled) FILTER (WHERE side='sell'),0) AS sell "
-            "FROM agents_order WHERE session_id=%s AND state=ANY(%s)",
-            (sid, list(OPEN)),
-        ).fetchone()
+        row = db.execute(_RESERVATIONS_SQL, (sid,)).fetchone()
         return row["buy"], row["sell"]
 
     def dispatch_one(self, lease: Lease, venue: PaperVenue, *, only_client_id: str | None = None) -> str | None:
@@ -749,7 +932,7 @@ class PaperRuntime:
     def reconcile(self, lease: Lease, venue: PaperVenue) -> int:
         """Resolve ambiguous and active orders using their stable client IDs."""
         sid = lease.session_id
-        with self._transaction() as db:
+        with self._bounded() as db:
             session = self._fence(db, lease)
             max_age = session["config"].get("max_open_order_age_seconds")
             ids = [
@@ -761,7 +944,7 @@ class PaperRuntime:
             ]
         accepted = 0
         for cid in ids:
-            with self._transaction() as db:
+            with self._bounded() as db:
                 session = self._fence(db, lease)
                 row = self._find(db, sid, cid)
                 if row["state"] not in ("uncertain", "open"):
@@ -883,7 +1066,7 @@ class PaperRuntime:
         # Age starts at the durable dispatch marker, not the market bar time.
         # Only one automatic attempt is allowed per order, even after restart.
         sid = lease.session_id
-        with self._transaction() as db:
+        with self._bounded() as db:
             session = self._fence(db, lease)
             if session["paused"]:
                 return
@@ -914,7 +1097,7 @@ class PaperRuntime:
         self, lease: Lease, cid: str, venue: PaperVenue | None, *, operator: str | None, automatic: bool,
     ) -> CancelResult:
         sid = lease.session_id
-        with self._transaction() as db:
+        with self._bounded() as db:
             session = self._fence(db, lease)
             row = self._find(db, sid, cid)
             if row is None:
@@ -947,7 +1130,9 @@ class PaperRuntime:
             db.execute("UPDATE agents_order SET reconcile_needed=true WHERE client_id=%s", (cid,))
             self._audit(db, sid, "ttl_cancel" if automatic else "cancel_marked",
                         client_order_id=cid, operator=operator)
-        with self._transaction() as db:
+        # A bounded wait failing here leaves the committed cancel marker with
+        # reconcile_needed set and no request sent; reconciliation resolves it.
+        with self._bounded() as db:
             session = self._fence(db, lease)
             row = self._find(db, sid, cid)
             if row["state"] in TERMINAL:
@@ -984,7 +1169,7 @@ class PaperRuntime:
         """Verify account state supplied by a trusted dedicated paper-account poll."""
         cash, position = _amount(cash), _amount(position)
         sid = lease.session_id
-        with self._transaction() as db:
+        with self._bounded() as db:
             current = self._fence(db, lease)
             matched = (cash, position) == (current["cash"], current["position"])
             self._audit(db, sid, "balance_check", matched=matched, cash=str(cash), position=str(position))

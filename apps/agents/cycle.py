@@ -149,7 +149,7 @@ def run_cycle(
     ):
         raise InvalidObservation("invalid closed observation, account snapshot or risk limits")
     session_id = lease.session_id
-    sess = runtime.status(session_id)
+    sess = runtime.active_status(session_id)
     cfg = sess["config"]
     if (
         market.symbol != cfg["symbol"]
@@ -173,7 +173,7 @@ def run_cycle(
     if quote_time < bar_time or market.sell_limit > market.buy_limit:
         return CycleResult("waiting", "inconsistent_quote")
 
-    states = {x["state"] for x in sess["orders"]}
+    states = {x["state"] for x in sess["active_orders"]}
     if states & ACTIVE:
         # Restart recovery reconciles external orders but does not silently send
         # a queued order sized against an earlier quote. An operator can cancel
@@ -244,8 +244,9 @@ def run_cycle(
     dispatched = runtime.dispatch_one(lease, venue, only_client_id=cid)
     if dispatched is not None and dispatched != cid:
         raise GuardError("dispatch returned a different client order ID")
-    after = runtime.status(session_id)
-    order = next((order for order in after["orders"] if order["client_id"] == cid), None)
+    # One snapshot for the order and the pause flag, as status() gave before.
+    view = runtime.order_status(session_id, cid)
+    order = view["order"]
     if order is None:
         raise GuardError("order missing after queue")
     state = order["state"]
@@ -261,4 +262,4 @@ def run_cycle(
         return CycleResult("skipped", f"already_{state}", cid)
     if state != "queued" or dispatched is not None:
         raise GuardError("unexpected order state after dispatch")
-    return CycleResult("waiting", "paused" if after["paused"] else "not_submitted", cid)
+    return CycleResult("waiting", "paused" if view["paused"] else "not_submitted", cid)
