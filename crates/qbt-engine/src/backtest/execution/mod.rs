@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum ExecutionPolicy {
     #[default]
     NextOpen,
+    /// Next-open execution with reconciled FIFO sell quantities (opt-in).
+    NextOpenV2,
     VolumeCapped {
         version: u32,
         participation: f64,
@@ -64,7 +66,7 @@ impl ExecutionPolicy {
         } = self
         {
             ensure!(
-                matches!(version, 1 | 2),
+                matches!(version, 1..=3),
                 "Unsupported volume_capped version {version}"
             );
             ensure!(

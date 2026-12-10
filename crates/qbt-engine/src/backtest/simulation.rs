@@ -47,6 +47,13 @@ struct Lot {
     entry_time: chrono::DateTime<chrono::Utc>,
 }
 
+/// A preview of representable lot changes, used before any fill or cash is booked.
+pub(super) struct FifoSale {
+    pub(super) quantity: f64,
+    full_lots: usize,
+    retained: Option<f64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Portfolio {
     pub(crate) cash: f64,
@@ -124,6 +131,98 @@ impl Portfolio {
         self.position_quantity = self.lots.iter().map(|lot| lot.quantity).sum();
 
         let proceeds = quantity * sell_price;
+        let fee = proceeds * fee_rate;
+        self.cash += proceeds - fee;
+        fee
+    }
+
+    pub(super) fn plan_fifo_sale(&self, requested: f64) -> FifoSale {
+        // A whole-position sale can exhaust all lots directly. Computing successive
+        // remainders from the rounded position can otherwise strand the last lot.
+        // The account and fill ledger use the rounded f64 position total; FIFO
+        // trade rows still record each lot's full quantity, including smaller lots
+        // whose quantities rounded away in that aggregate.
+        if requested > 0.0 && requested >= self.position_quantity {
+            return FifoSale {
+                quantity: self.position_quantity,
+                full_lots: self.lots.len(),
+                retained: None,
+            };
+        }
+        let mut plan = FifoSale {
+            quantity: 0.0,
+            full_lots: 0,
+            retained: None,
+        };
+        for lot in &self.lots {
+            let remaining = requested - plan.quantity;
+            if remaining <= 0.0 {
+                break;
+            }
+            if lot.quantity <= remaining {
+                let total = plan.quantity + lot.quantity;
+                if total > requested {
+                    break;
+                }
+                plan.quantity = total;
+                plan.full_lots += 1;
+                continue;
+            }
+
+            // Work in this lot's asset units. If rounding lowered the retained
+            // quantity too far, keep the next representable value instead. A
+            // request below the lot's precision makes no sale rather than
+            // crediting cash for an unchanged lot or skipping ahead in FIFO.
+            let mut retained = lot.quantity - remaining;
+            if lot.quantity - retained > remaining {
+                retained = retained.next_up();
+            }
+            let consumed = lot.quantity - retained;
+            let total = plan.quantity + consumed;
+            if consumed > 0.0 && total > plan.quantity && total <= requested {
+                plan.quantity = total;
+                plan.retained = Some(retained);
+            }
+            break;
+        }
+        plan
+    }
+
+    pub(super) fn apply_fifo_sale(
+        &mut self,
+        plan: FifoSale,
+        sell_price: f64,
+        fee_rate: f64,
+        exit_time: DateTime<Utc>,
+        trades: &mut Vec<Trade>,
+    ) -> f64 {
+        let net_sell_per_unit = sell_price - sell_price * fee_rate;
+        let mut record = |lot: &Lot, take: f64| {
+            if take > 0.0 {
+                trades.push(Trade {
+                    entry_time: lot.entry_time,
+                    exit_time: Some(exit_time),
+                    entry_price: lot.cost_per_unit,
+                    exit_price: Some(net_sell_per_unit),
+                    quantity: take,
+                    pnl: Some((net_sell_per_unit - lot.cost_per_unit) * take),
+                });
+            }
+        };
+        for lot in self.lots.drain(..plan.full_lots) {
+            record(&lot, lot.quantity);
+        }
+        if let Some(retained) = plan.retained {
+            let lot = self
+                .lots
+                .first_mut()
+                .expect("a planned partial FIFO sale leaves a retained lot");
+            debug_assert!(retained > 0.0 && retained < lot.quantity);
+            record(lot, lot.quantity - retained);
+            lot.quantity = retained;
+        }
+        self.position_quantity = self.lots.iter().map(|lot| lot.quantity).sum();
+        let proceeds = plan.quantity * sell_price;
         let fee = proceeds * fee_rate;
         self.cash += proceeds - fee;
         fee
@@ -531,5 +630,112 @@ pub(crate) fn calculate_metrics(
         equity_curve: equity.to_vec(),
         trade_log: trades.to_vec(),
         cash_flow_metrics: None,
+    }
+}
+
+#[cfg(test)]
+mod fifo_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn fifo_fills_match_an_integer_conservation_oracle(
+            a in 1_u32..100_000,
+            b in 1_u32..100_000,
+            requested in 1_u32..220_000,
+            exponent in -130_i32..130,
+        ) {
+            // Fixed-point quantities across 78 orders of magnitude, with reciprocal
+            // exact binary prices so the integer oracle remains independent and exact.
+            let unit = 2_f64.powi(exponent);
+            let price = 16.0 / unit;
+            let tick = DateTime::from_timestamp(0, 0).unwrap();
+            let next = DateTime::from_timestamp(1, 0).unwrap();
+            let mut account = Portfolio::new(0.0);
+            account.buy(f64::from(a) * unit, 8.0 / unit, tick);
+            account.buy(f64::from(b) * unit, 4.0 / unit, next);
+            let sold_a = a.min(requested);
+            let sold_b = b.min(requested - sold_a);
+            let sold = sold_a + sold_b;
+
+            let plan = account.plan_fifo_sale(f64::from(requested) * unit);
+            prop_assert_eq!(plan.quantity, f64::from(sold) * unit);
+            let mut trades = Vec::new();
+            let fee = account.apply_fifo_sale(plan, price, 0.125, next, &mut trades);
+
+            prop_assert_eq!(account.position_quantity, f64::from(a + b - sold) * unit);
+            prop_assert_eq!(account.cash, f64::from(sold) * 14.0);
+            prop_assert_eq!(fee, f64::from(sold) * 2.0);
+            prop_assert_eq!(
+                trades.iter().map(|t| (t.entry_time, t.quantity, t.pnl.unwrap())).collect::<Vec<_>>(),
+                [(tick, sold_a, 6.0), (next, sold_b, 10.0)]
+                    .into_iter().filter(|(_, n, _)| *n > 0)
+                    .map(|(time, n, per_unit)| (time, f64::from(n) * unit, f64::from(n) * per_unit))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn fifo_rounds_up_the_retained_lot_without_losing_a_positive_partial_take() {
+        let first = DateTime::from_timestamp(0, 0).unwrap();
+        let second = DateTime::from_timestamp(1, 0).unwrap();
+        let mut account = Portfolio::new(0.0);
+        let oldest = 1.0_f64;
+        let requested = 0.3_f64;
+        account.buy(oldest, 4.0, first);
+        account.buy(2.0, 5.0, second);
+
+        let rounded_retained = oldest - requested;
+        assert!(oldest - rounded_retained > requested);
+        let expected_retained = 0.7000000000000001;
+        let actual = oldest - expected_retained;
+        assert!(actual > 0.0 && actual < requested);
+        let plan = account.plan_fifo_sale(requested);
+        assert_eq!(plan.quantity, actual);
+        assert_eq!(plan.full_lots, 0);
+        assert_eq!(plan.retained, Some(expected_retained));
+
+        let mut trades = Vec::new();
+        let fee = account.apply_fifo_sale(plan, 16.0, 0.125, second, &mut trades);
+        assert_eq!(fee, actual * 2.0);
+        assert_eq!(account.cash, actual * 14.0);
+        assert_eq!(account.lots[0].quantity, expected_retained);
+        assert_eq!(account.lots[1].quantity, 2.0);
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].entry_time, first);
+        assert_eq!(trades[0].quantity, actual);
+    }
+
+    #[test]
+    fn fifo_cannot_sell_a_quantity_too_small_to_decrement_the_first_lot() {
+        let tick = DateTime::from_timestamp(0, 0).unwrap();
+        let mut account = Portfolio::new(100.0);
+        account.buy(2_f64.powi(30), 1.0, tick);
+        account.buy(2_f64.powi(-30), 2.0, tick);
+        let plan = account.plan_fifo_sale(2_f64.powi(-30));
+        assert_eq!(plan.quantity, 0.0);
+        let mut trades = Vec::new();
+        assert_eq!(
+            account.apply_fifo_sale(plan, 1.0, 0.0, tick, &mut trades),
+            0.0
+        );
+        assert!(trades.is_empty());
+        assert_eq!(account.cash, 100.0);
+        assert_eq!(account.lots.len(), 2);
+
+        // A whole-position exit still removes both lots even when the small one
+        // is not separately representable in the rounded aggregate quantity.
+        let plan = account.plan_fifo_sale(account.position_quantity);
+        let rounded_position = 2_f64.powi(30);
+        assert_eq!(plan.quantity, rounded_position);
+        account.apply_fifo_sale(plan, 1.0, 0.0, tick, &mut trades);
+        assert_eq!(account.cash, 100.0 + rounded_position);
+        assert!(!account.has_lots());
+        assert_eq!(account.position_quantity, 0.0);
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].quantity, rounded_position);
+        assert_eq!(trades[1].quantity, 2_f64.powi(-30));
     }
 }
