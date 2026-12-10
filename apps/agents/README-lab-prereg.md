@@ -48,11 +48,11 @@ Requires Python 3.11+ and OpenSSL 3 with Ed25519. The test generates throwaway
 keys. For real runs, the witness and custodian independently hold their
 respective private keys outside QBT and the evidence bundle. Configure each
 public key and its independently verified fingerprint (the DER public key
-SHA-256, not the PEM hash):
+SHA-256 as bare lowercase hex, not the PEM hash):
 
 ~~~sh
-openssl pkey -pubin -in witness.pub -outform DER | openssl dgst -sha256
-openssl pkey -pubin -in custodian.pub -outform DER | openssl dgst -sha256
+openssl pkey -pubin -in witness.pub -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1
+openssl pkey -pubin -in custodian.pub -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1
 ~~~
 
 First the custodian generates the hash-only commitment and obtains its
@@ -67,7 +67,9 @@ python -m apps.agents.lab_prereg subject --commitment commitment.json
 ~~~
 
 The witness takes SUBJECT from the latter output, sets its independently
-observed UTC time, and signs the exact receipt bytes. Assume the receipts
+observed UTC time, and signs the exact receipt bytes. Keep tool-generated
+commitment and receipt JSON unchanged: reformatting the canonical bytes will
+fail verification. Assume the receipts
 directory exists. The following time is an example, not provided by QBT:
 
 ~~~sh
@@ -125,4 +127,6 @@ a signature proves only what its key holder asserted. The tool cannot prove
 independent clocks or people, nonoverlapping information, absence of peeking or
 hidden retries, or correctness of report computations. Long-lived key custody,
 receipt retention, and acceptance of a real team run are operational decisions.
+The verifier prints the run ID and verified receipt digests for registry checks.
+Receipt digests hash the exact signed JSON, not the detached signature file.
 Nothing is uploaded by QBT.

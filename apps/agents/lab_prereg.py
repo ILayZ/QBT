@@ -81,6 +81,8 @@ def validate_commitment(doc: dict[str, Any]) -> None:
         raise ValueError("invalid preregistration commitment")
     if doc["files"]["dataset"] == doc["files"]["final-dataset"]:
         raise ValueError("screen and final datasets must not be identical")
+    if len({doc["files"][name] for name in SCREEN}) != len(SCREEN):
+        raise ValueError("screen artifact roles must have distinct digests")
 
 
 def receipt(args: argparse.Namespace) -> dict[str, Any]:
@@ -126,7 +128,19 @@ def verify_receipt(directory: Path, event: str, subject: str, key: bytes) -> tup
     return at, digest(raw)
 
 
+def format_utc(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
 def verify(args: argparse.Namespace) -> dict[str, Any]:
+    provided = {name for name in ("screen-report", "final-report", *SEALED)
+                if getattr(args, name.replace("-", "_"), None) is not None}
+    needed = {"screen": set(), "unlock": {"screen-report"}, "final": {"screen-report", "final-report", *SEALED}}
+    if args.phase not in needed:
+        raise ValueError("invalid verification phase")
+    if provided != needed[args.phase]:
+        names = ", ".join(sorted(needed[args.phase])) or "none"
+        raise ValueError(f"{args.phase} requires exactly these phase-specific files: {names}")
     doc, raw = read_document(args.commitment)
     validate_commitment(doc)
     subject = digest(raw)
@@ -135,34 +149,45 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
         key = openssl("pkey", "-pubin", "-outform", "DER", data=getattr(args, f"{role}_key").read_bytes())
         pin = getattr(args, f"{role}_pin")
         # Ed25519 SubjectPublicKeyInfo, RFC 8410: algorithm OID + 32-byte key.
+        if not hex_digest(pin):
+            raise ValueError(f"{role}: expected a bare lowercase 64-hex SHA-256 pin")
         if len(key) != 44 or not key.startswith(bytes.fromhex("302a300506032b6570032100")) or digest(key) != pin:
             raise ValueError(f"{role}: expected an Ed25519 public key matching the independently configured pin")
         keys[role] = key
     if keys["anchor"] == keys["custodian"]:
         raise ValueError("anchor and custodian must have distinct trusted keys")
-    at, _ = verify_receipt(args.receipts, "anchor", subject, keys["anchor"])
+    at, anchor_digest = verify_receipt(args.receipts, "anchor", subject, keys["anchor"])
     files = paths(args, SCREEN)
     if any(doc["files"][name] != value for name, value in files.items()):
         raise ValueError("screen input digest mismatch")
-    summary = {"state": "anchor_verified", "commitment_sha256": subject,
-               "outcome": doc["outcome"], "anchor_at": at.isoformat()}
+    summary = {
+        "state": "anchor_verified", "run": doc["run"], "commitment_sha256": subject,
+        "outcome": doc["outcome"], "anchor_at": format_utc(at), "anchor_receipt_sha256": anchor_digest,
+    }
     if args.phase != "screen":
-        unlock_subject = digest(canonical({"commitment": subject, "screen_report": file_digest(args.screen_report)}))
+        screen = file_digest(args.screen_report)
+        unlock_subject = digest(canonical({"commitment": subject, "screen_report": screen}))
         unlock, unlock_digest = verify_receipt(args.receipts, "unlock", unlock_subject, keys["custodian"])
         if at >= unlock:
             raise ValueError("anchor must precede human unlock")
-        summary.update(state="unlock_verified", unlock_at=unlock.isoformat())
+        summary.update(
+            state="unlock_verified", unlock_at=format_utc(unlock), unlock_receipt_sha256=unlock_digest,
+            screen_report_sha256=screen,
+        )
         if args.phase == "final":
             if any(doc["files"][name] != value for name, value in paths(args, SEALED).items()):
                 raise ValueError("final input digest mismatch")
             final = file_digest(args.final_report)
-            if final == file_digest(args.screen_report):
+            if final == screen:
                 raise ValueError("screen and final reports must not be identical")
             report_subject = digest(canonical({"unlock_receipt": unlock_digest, "final_report": final}))
-            reported, _ = verify_receipt(args.receipts, "report", report_subject, keys["custodian"])
+            reported, report_digest = verify_receipt(args.receipts, "report", report_subject, keys["custodian"])
             if unlock >= reported:
                 raise ValueError("human unlock must precede final report receipt")
-            summary.update(state="ready_for_human_review", report_at=reported.isoformat(), final_report_sha256=final)
+            summary.update(
+                state="ready_for_human_review", report_at=format_utc(reported), final_report_sha256=final,
+                report_receipt_sha256=report_digest,
+            )
     return summary
 
 
@@ -211,13 +236,6 @@ def main() -> int:
     for name in ("screen-report", "final-report", *SEALED):
         verifier.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
-    if args.command == "verify":
-        provided = {name for name in ("screen-report", "final-report", *SEALED)
-                    if getattr(args, name.replace("-", "_")) is not None}
-        needed = {"screen": set(), "unlock": {"screen-report"}, "final": {"screen-report", "final-report", *SEALED}}
-        if provided != needed[args.phase]:
-            names = ", ".join(sorted(needed[args.phase])) or "none"
-            parser.error(f"{args.phase} requires exactly these phase-specific files: {names}")
     commands_by_name = {"commit": commitment, "receipt": receipt, "subject": subject_for, "verify": verify}
     try:
         sys.stdout.buffer.write(canonical(commands_by_name[args.command](args)))
