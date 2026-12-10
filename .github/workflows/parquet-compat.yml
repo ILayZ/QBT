@@ -24,13 +24,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       # v0.1.0-alpha's CLI does not have a Parquet input or manifest command.
       - name: Check out the last pre-migration develop baseline
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: 60f8fd270be80da76f0dea0380d3d458f7cd6108
           path: legacy
