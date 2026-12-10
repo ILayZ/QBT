@@ -293,8 +293,8 @@ watch stops; explicit reconciliation remains available outside the watch
 window. Missing and unavailable responses are not proof, do not
 clear any quarantine, and never trigger a resubmit. This is supplementary
 to dedicated-account balance checks, not a way to resolve ambiguous or
-previously authorized submissions. On upgraded databases rerun
-`PaperRuntime.initialize()` to install the watch's journal indexes.
+previously authorized submissions. On upgrades, install the watch's journal
+indexes with the stopped-worker procedure below before restarting polling.
 
 **Quarantine runbook.** An unexpected report on a resolved ID trips
 `venue_mismatch`. Missing or contradictory local preparation evidence
@@ -370,8 +370,11 @@ event. It does not certify later events, reconstruct a broker account, or
 protect against tampering before the checkpoint was recorded.
 
 
-On an existing dedicated database, rerun `PaperRuntime.initialize()` in a
-maintenance window to apply idempotent indexes without changing session data:
+On an existing dedicated database, schedule a maintenance window and stop
+all paper workers and other journal writers for that database. Rerun
+`PaperRuntime.initialize()` to apply the idempotent indexes without changing
+session data. The non-concurrent index builds can block journal writes until
+they finish; restart the workers only after initialization succeeds:
 
 ```sh
 python -c 'import os; from apps.agents.runtime import PaperRuntime; PaperRuntime(os.environ["QBT_AGENTS_DSN"]).initialize()'
