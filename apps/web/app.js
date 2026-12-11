@@ -14,7 +14,7 @@ let timer;
 let generation = 0;
 let selectedRun;
 let copySource;
-let copiedSearchFixed;
+let copiedParams;
 const defaultSearch = {space: [], method: {grid: {}}, objective: {metric: "sharpe_ratio", direction: "maximize"}};
 el("search-request").value = JSON.stringify(defaultSearch, null, 2);
 let cleanDraft;
@@ -437,6 +437,15 @@ function draftValues() {
   return values;
 }
 
+function runToDraft(options) {
+  return {
+    evaluation: options.search ? "search" : options.windows ? "windows" : "standard",
+    search: options.search ?? defaultSearch,
+    windows: options.windows,
+    params: {strategy: options.strategy, values: {...options.params}},
+  };
+}
+
 el("edit-copy").onclick = async () => {
   const source = selectedRun;
   if (working || !optionsReady || !source) return;
@@ -457,10 +466,9 @@ el("edit-copy").onclick = async () => {
     const values = draftValues();
     const dirty = values.length !== cleanDraft.length || values.some((value, index) => value !== cleanDraft[index]);
     if (dirty && !window.confirm("Replace the current draft with a copy of this run?")) return;
-    const windows = source.options.windows;
-    el("evaluation").value = source.options.search ? "search" : windows ? "windows" : "standard";
-    el("search-request").value = JSON.stringify(source.options.search ?? defaultSearch, null, 2);
-    copiedSearchFixed = source.options.search ? {strategy: source.options.strategy, values: source.options.params} : null;
+    const {evaluation, search, windows, params} = runToDraft(source.options);
+    el("evaluation").value = evaluation;
+    el("search-request").value = JSON.stringify(search, null, 2);
     el("evaluation").dispatchEvent(new Event("change"));
     if (windows) {
       el("train-months").value = windows.train_months;
@@ -481,7 +489,9 @@ el("edit-copy").onclick = async () => {
     strategy.dispatchEvent(new Event("change"));
     for (const [name, savedDefault] of formDefaults) {
       const input = form.elements.namedItem(name);
-      const value = Object.hasOwn(source.options, name) ? source.options[name] : savedDefault;
+      const nested = Object.hasOwn(params.values, name) ? params.values[name] : undefined;
+      const value = input.type === "number" && typeof nested === "number" ? nested :
+        Object.hasOwn(source.options, name) ? source.options[name] : savedDefault;
       if (input.type === "checkbox") input.checked = value;
       else input.value = value ?? "";
       input.dispatchEvent(new Event("input"));
@@ -494,6 +504,7 @@ el("edit-copy").onclick = async () => {
     clearFieldError();
     el("error").textContent = "";
     copySource = source.id;
+    copiedParams = params;
     cleanDraft = draftValues();
     el("copy-note").textContent = "Editing a copy of run " + source.id.slice(0, 8) + ".";
     strategy.focus({preventScroll: true});
@@ -866,10 +877,29 @@ async function submitRun(event, project) {
   for (const input of form.querySelectorAll('input[name][type="number"]')) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }
+  const searching = el("evaluation").value === "search";
+  if (copiedParams?.strategy === options.strategy) {
+    const params = {...copiedParams.values};
+    for (const [name, value] of Object.entries(params)) {
+      const field = form.elements.namedItem(name);
+      if (field?.type !== "number" || typeof value !== "number") continue;
+      if (searching && field.disabled) {
+        // Search hides execution controls but uses their copied values as fixed parameters.
+        // Preserve edits made before the mode switch, including clearing an override.
+        if (field.value === "" && !field.validity.badInput) delete params[name];
+        else params[name] = field.valueAsNumber;
+      } else if (!field.disabled) {
+        // The visible control supplies a flat option only after it has been edited.
+        if (field.valueAsNumber === value) delete options[name];
+        else delete params[name];
+      }
+    }
+    if (Object.keys(params).length) options.params = params;
+  }
   const payload = {dataset: datasetId, options};
   const windows = selectedWindows();
   if (windows) payload.windows = windows;
-  if (el("evaluation").value === "search") {
+  if (searching) {
     try {
       payload.search = JSON.parse(el("search-request").value);
       if (!payload.search || typeof payload.search !== "object" || Array.isArray(payload.search)) {
@@ -879,7 +909,6 @@ async function submitRun(event, project) {
       if (typeof seed === "number" && Number.isInteger(seed) && !Number.isSafeInteger(seed)) {
         throw new Error("Use the API to submit a random seed outside JavaScript’s exact integer range.");
       }
-      if (copiedSearchFixed?.strategy === options.strategy) options.params = copiedSearchFixed.values;
     } catch (err) {
       el("error").textContent = "Enter a search specification as a JSON object. " + err.message;
       el("search-request").focus();
@@ -904,6 +933,7 @@ async function submitRun(event, project) {
     const run = await requestForProject(project, "/v1/runs",
       {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     copySource = null;
+    copiedParams = null;
     cleanDraft = draftValues();
     el("copy-note").textContent = "";
     loadHistory();
