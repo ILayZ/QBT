@@ -162,14 +162,14 @@ async def cancel_run(run_id: str) -> dict[str, Any]:
 @mcp.tool()
 async def read_artifact(run_id: str, name: ArtifactName) -> str | dict[str, Any]:
     """Read up to 1 MiB of a text artifact. Get the report.html URL from get_run."""
-    if name == "report.html":
-        return error(415, "HTML reports are not readable through MCP; use the artifact URL from get_run")
     run = await get_run(run_id)
     if "state" not in run:
         return run
     url = run["artifacts"].get(name)
     if url is None:
         return error(404, "Artifact unavailable")
+    if name == "report.html":
+        return error(415, "HTML reports are not readable through MCP; use the artifact URL from get_run")
     return await request("GET", url, text=True)
 
 

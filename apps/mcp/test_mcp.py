@@ -175,6 +175,10 @@ def test_get_run_snapshot_variants_and_search_artifact():
         if req.url.path.endswith("/artifacts/search.json"):
             return httpx.Response(200, text='{"trials":[]}')
         name = req.url.path.split("/")[-1]
+        if name == "unknown":
+            return httpx.Response(404, json={"detail": "Run not found"})
+        if name == "inaccessible":
+            return httpx.Response(403, json={"detail": "Access denied"})
         snapshot, _ = variants[name]
         artifacts = {
             "search.json": "/v1/runs/search/artifacts/search.json",
@@ -200,7 +204,16 @@ def test_get_run_snapshot_variants_and_search_artifact():
         before = list(calls)
         rejected = asyncio.run(qbt_mcp.read_artifact("search", "report.html"))
         assert rejected["error"]["status"] == 415
-        assert calls == before
+        assert calls == [*before, "/v1/runs/search"]
+        for run_id, status, detail in (
+            ("unknown", 404, "Run not found"),
+            ("inaccessible", 403, "Access denied"),
+            ("standard", 404, "Artifact unavailable"),
+        ):
+            before = list(calls)
+            result = asyncio.run(qbt_mcp.read_artifact(run_id, "report.html"))
+            assert result == {"error": {"status": status, "detail": detail}}
+            assert calls == [*before, f"/v1/runs/{run_id}"]
 
 
 def run_unit_tests():
