@@ -77,11 +77,11 @@ def simulate(bars, policy, fee_rate=D(".125")):
     for bar in bars:
         capacity = previous.volume * policy.participation if previous and policy.version else D("Infinity")
 
-        def record(order, status, quantity=D(0), fee=D(0)):
+        def record(order, status, quantity=D(0), fee=D(0), *, bar=bar):
             events.append(dict(signal_time=order.time, execution_time=bar.timestamp, side=order.side,
                                status=status, price=bar.open, quantity=quantity, fee=fee, cash=account.cash))
 
-        def execute(order, *, fresh):
+        def execute(order, *, fresh, bar=bar):
             nonlocal capacity
             buy = order.side == "buy"
             desired = order.remaining / bar.open if buy else order.remaining

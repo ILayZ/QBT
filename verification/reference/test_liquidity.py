@@ -1,9 +1,11 @@
 import json
 import unittest
 from datetime import datetime
-from pathlib import Path
 from decimal import Decimal as D
+from pathlib import Path
 
+from compare_liquidity import DIRECTIONS, POLICIES
+from compare_liquidity import fixture as liquidity_fixture
 from liquidity import Candle, Policy, simulate
 
 
@@ -52,6 +54,29 @@ class LiquidityTests(unittest.TestCase):
             _, events, _ = simulate(bars, policy)
             self.assertEqual([e["status"] for e in events], statuses)
             self.assertEqual(events[0]["execution_time"], 7200 if fill_scope else 3600)
+
+    def test_fresh_buy_at_and_below_minimum(self):
+        bars = candles([(8, 9, 8), (8, 8, 8)])
+        for fill_scope in (False, True):
+            with self.subTest(fill_scope=fill_scope):
+                _, at, _ = simulate(bars, Policy(3, minimum=D(16), fill_minimum=fill_scope))
+                _, below, _ = simulate(bars, Policy(3, minimum=D(24), fill_minimum=fill_scope))
+                self.assertEqual([(e["status"], e["quantity"]) for e in at], [("filled", D(2))])
+                self.assertEqual([(e["status"], e["quantity"]) for e in below],
+                                 [("below_min_notional", D(0))])
+
+    def test_cli_fixture_range_has_both_fresh_boundaries_in_both_scopes(self):
+        first = len(DIRECTIONS) * len(POLICIES)
+        results = set()
+        for case in range(first, first + 4):
+            policy, bars = liquidity_fixture(case)
+            _, events, _ = simulate(bars, policy)
+            self.assertEqual(len(events), 1)
+            results.add((policy.minimum, policy.fill_minimum, events[0]["status"]))
+        self.assertEqual(results, {
+            (16, False, "filled"), (16, True, "filled"),
+            (24, False, "below_min_notional"), (24, True, "below_min_notional"),
+        })
 
     def test_expiry_counts_zero_volume_opens(self):
         bars = candles([(8, 9, 0), (8, 8, 0), (8, 8, 0)])

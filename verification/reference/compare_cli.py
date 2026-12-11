@@ -7,12 +7,12 @@ import random
 import subprocess
 from datetime import datetime, timezone
 from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from next_open import D, Bar, Plan, interpret
-from reproduce import run_checked
-
+from next_open import Bar, D, Plan, interpret
+from reproduce import cli_identity, run_checked
 
 LEDGER_FIELDS = ["strategy", "signal_time", "execution_time", "side", "status", "price", "quantity", "fee", "cash"]
 
@@ -45,7 +45,13 @@ def check_trace(strategy, trace, events, work):
     [curve] = equities["portfolios"]
     if curve["name"] != strategy:
         raise AssertionError(f"unexpected equity portfolio {curve['name']}")
-    for event, actual in zip(events, orders, strict=True):
+    for event, actual in zip_longest(events, orders):
+        if event is None:
+            raise AssertionError(f"extra ledger event at {actual['execution_time']}: "
+                                 f"{actual['side']} {actual['status']} from {actual['signal_time']}")
+        if actual is None:
+            raise AssertionError(f"missing ledger event at {stamp(event['execution_time'])}: "
+                                 f"{event['side']} {event['status']} from {stamp(event['signal_time'])}")
         if None in actual or None in actual.values():
             raise AssertionError(f"wrong ledger field count at {event['execution_time']}")
         for key in ("signal_time", "execution_time", "side", "status"):
@@ -120,9 +126,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.cases < 1:
         parser.error("--cases must be positive")
+    binary = cli_identity(args.cli.resolve())
     with TemporaryDirectory() as tmp:
         for seed in range(args.seed, args.seed + args.cases):
             plan, bars = fixture(seed)
             check = partial(check_case, args.cli.resolve(), plan, work=Path(tmp))
-            run_checked(check, bars, Path(tmp), f"next_open seed {seed}", args.failure_dir)
+            run_checked(check, bars, Path(tmp), f"next_open seed {seed}", args.failure_dir, binary=binary)
     print(f"Matched {args.cases} next-open traces starting at seed {args.seed}")

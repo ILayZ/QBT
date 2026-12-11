@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from compare_cli import check_trace, compare_number, invoke, write_bars
 from liquidity import Candle, Policy, simulate
-from reproduce import run_checked
+from reproduce import UnlocalizedDivergence, cli_identity, run_checked
 
 NAME = "LiquidityProbe"
 POLICIES = [Policy(0)] + [Policy(v, retries) for v in (1, 2, 3) for retries in (0, 2)]
@@ -27,6 +27,14 @@ def rule():
 
 
 def fixture(case):
+    first_boundary = len(DIRECTIONS) * len(POLICIES)
+    if first_boundary <= case < first_boundary + 4:
+        minimum, fill_minimum = tuple(itertools.product((16, 24), (False, True)))[case - first_boundary]
+        opening = 1704146400
+        return Policy(3, minimum=D(minimum), fill_minimum=fill_minimum), [
+            Candle(opening, D(8), D(9), D(8)),
+            Candle(opening + 3600, D(8), D(8), D(8)),
+        ]
     policy = POLICIES[case % len(POLICIES)]
     shape = case // len(POLICIES)
     if shape < len(DIRECTIONS):
@@ -41,7 +49,7 @@ def fixture(case):
     bars = [Candle(1704146400 + index * 3600, D(price), D(price + sign), D(volume))
             for index, (price, sign, volume) in enumerate(zip(prices, directions, volumes, strict=True))]
     if shape >= len(DIRECTIONS) and policy.version:
-        policy = replace(policy, minimum=D(rng.choice((2, 4, 8, 12))), fill_minimum=rng.choice((False, True)))
+        policy = replace(policy, minimum=D(rng.choice((2, 4, 8, 12, 16, 24))), fill_minimum=rng.choice((False, True)))
     return policy, bars
 
 
@@ -58,7 +66,7 @@ def check_case(cli, work, policy, bars):
     check_trace(NAME, states, events, work)
     [summary] = json.loads((work / "summary.json").read_text(), parse_float=D)["portfolios"]
     if summary["completed_trades"] != len(pnl):
-        raise AssertionError(f"FIFO trade count: expected {len(pnl)}, got {summary['completed_trades']}")
+        raise UnlocalizedDivergence(f"FIFO trade count: expected {len(pnl)}, got {summary['completed_trades']}")
     gains = sum((x for x in pnl if x > 0), D(0))
     losses = -sum((x for x in pnl if x < 0), D(0))
     factor = gains / losses if losses else ("infinite" if gains else None)
@@ -72,12 +80,13 @@ def check_case(cli, work, policy, bars):
 
 
 def run(cli, start, count, failure_dir):
+    binary = cli_identity(cli)
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         for case in range(start, start + count):
             policy, bars = fixture(case)
             check = partial(check_case, cli, work, policy)
-            run_checked(check, bars, work, f"liquidity case {case} {policy.as_json()}", failure_dir)
+            run_checked(check, bars, work, f"liquidity case {case} {policy.as_json()}", failure_dir, binary=binary)
     print(f"Matched {count} FIFO/liquidity cases starting at {start}")
 
 

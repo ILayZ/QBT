@@ -57,7 +57,7 @@ opens. Reversing FIFO changes which trade receives the first gain.
 | --- | --- |
 | 1,000 DCA and DipDCA cases | UTC rollover, reserve, capped allowance, rejected and filled orders, per-close equity |
 | 189 bounded liquidity cases | All 27 three-close direction sequences on one price/volume grid, under next_open_v2 and cancel/carry on volume_capped v1, v2 and v3 |
-| 67 additional liquidity seeds | Variable price, volume, order and fill minimums, ordered events, per-close equity and FIFO-derived trade count, win rate and profit factor |
+| 4 fresh-entry boundary cases + 63 liquidity seeds | Variable price, volume, order and fill minimums, ordered events, per-close equity and FIFO-derived trade count, win rate and profit factor |
 | Production metamorphic checks | Byte-identical repeated ledger/equity files, prefix invariance after changing future bars, proportional scaling of cash and notionals with unlimited liquidity |
 | Frozen FIFO lot fixture | Exact entry/exit times, fee-adjusted prices, quantities and realized PnL |
 
@@ -84,7 +84,12 @@ The existing nightly property workflow adds 2,048 DCA and 512 liquidity cases
 from a rotating UTC-day seed. Each CLI invocation has a 30-second timeout.
 On a generated-case failure the runner saves the original inputs, CLI arguments
 and available outputs in a unique directory under `reference-failures/`.
-For comparison failures it replays prefixes of two or more bars and saves the
-shortest one producing the same exception type and message. This shrinks the
-time horizon only. CI retains evidence for seven days on PRs and fourteen days
+Each bundle includes the CLI's SHA-256 and the harness checkout SHA when available.
+CI also supplies the CLI build-source SHA; when replaying with a locally supplied
+binary of unknown provenance that source field stays null. For localized
+comparison failures, the runner replays prefixes of two or more bars and
+saves the shortest one with the same diagnostic. Missing or extra ledger
+events match by execution time, side, status and signal time. Aggregate
+trade counts and malformed output retain the original case without claiming a
+localized prefix. This shrinks the time horizon only. CI retains evidence for seven days on PRs and fourteen days
 on scheduled runs. Use `--failure-dir` to choose another local destination.
