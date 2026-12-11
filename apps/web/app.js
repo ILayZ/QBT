@@ -877,21 +877,29 @@ async function submitRun(event, project) {
   for (const input of form.querySelectorAll('input[name][type="number"]')) {
     if (!input.disabled && input.value !== "") options[input.name] = input.valueAsNumber;
   }
+  const searching = el("evaluation").value === "search";
   if (copiedParams?.strategy === options.strategy) {
     const params = {...copiedParams.values};
     for (const [name, value] of Object.entries(params)) {
       const field = form.elements.namedItem(name);
-      if (field?.type !== "number" || field.disabled || typeof value !== "number") continue;
-      // Preserve the nested parameter until the user edits its visible control.
-      if (field.valueAsNumber === value) delete options[name];
-      else delete params[name];
+      if (field?.type !== "number" || typeof value !== "number") continue;
+      if (searching && field.disabled) {
+        // Search hides execution controls but uses their copied values as fixed parameters.
+        // Preserve edits made before the mode switch, including clearing an override.
+        if (field.value === "" && !field.validity.badInput) delete params[name];
+        else params[name] = field.valueAsNumber;
+      } else if (!field.disabled) {
+        // The visible control supplies a flat option only after it has been edited.
+        if (field.valueAsNumber === value) delete options[name];
+        else delete params[name];
+      }
     }
     if (Object.keys(params).length) options.params = params;
   }
   const payload = {dataset: datasetId, options};
   const windows = selectedWindows();
   if (windows) payload.windows = windows;
-  if (el("evaluation").value === "search") {
+  if (searching) {
     try {
       payload.search = JSON.parse(el("search-request").value);
       if (!payload.search || typeof payload.search !== "object" || Array.isArray(payload.search)) {
