@@ -12,6 +12,9 @@ from tempfile import TemporaryDirectory
 from next_open import D, Bar, Plan, interpret
 
 
+LEDGER_FIELDS = ["strategy", "signal_time", "execution_time", "side", "status", "price", "quantity", "fee", "cash"]
+
+
 def stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
@@ -25,11 +28,20 @@ def compare_number(field, actual, expected):
 
 def check_outputs(plan, trace, work):
     with (work / "orders.csv").open() as stream:
-        orders = list(csv.DictReader(stream))
+        reader = csv.DictReader(stream)
+        if reader.fieldnames != LEDGER_FIELDS:
+            raise AssertionError(f"unexpected order ledger header {reader.fieldnames}")
+        orders = list(reader)
     equities = json.loads((work / "equity.json").read_text(), parse_float=D)
-    [curve] = [p for p in equities["portfolios"] if p["name"] == plan.strategy]
+    if type(equities.get("version")) is not int or equities["version"] != 1:
+        raise AssertionError(f"unsupported equity version {equities.get('version')!r}")
+    [curve] = equities["portfolios"]
+    if curve["name"] != plan.strategy:
+        raise AssertionError(f"unexpected equity portfolio {curve['name']}")
     events = [row["order"] for row in trace if row["order"] is not None]
     for event, actual in zip(events, orders, strict=True):
+        if None in actual or None in actual.values():
+            raise AssertionError(f"wrong ledger field count at {event['execution_time']}")
         for key in ("signal_time", "execution_time", "side", "status"):
             expected = stamp(event[key]) if key.endswith("_time") else event[key]
             if actual[key] != expected:
@@ -39,8 +51,11 @@ def check_outputs(plan, trace, work):
         for key in ("price", "quantity", "fee", "cash"):
             compare_number(f"{key} at {event['execution_time']}", actual[key], event[key])
     for row, ts, value in zip(trace, equities["timestamps"], curve["values"], strict=True):
-        if datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() != row["timestamp"]:
+        expected = stamp(row["timestamp"])
+        if ts not in (expected, expected.replace("+00:00", "Z")):
             raise AssertionError(f"unexpected equity timestamp {ts}")
+        if type(value) not in (int, D):
+            raise AssertionError(f"expected a JSON number for equity at {ts}, got {value!r}")
         compare_number(f"equity at {ts}", value, row["equity"])
 
 

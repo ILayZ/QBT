@@ -37,11 +37,15 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(rows[-1]["order"]["status"], "empty_reserve")
 
     def test_prefix_independence(self):
+        # A late peak must not affect earlier dip decisions. Include both buys and holds.
+        bars = [replace(b, close=D(c)) for b, c in zip(BARS, [10, 9, 12, 8, 40], strict=True)]
         for strategy in ("DCA", "DipDCA"):
-            plan = replace(PLAN, strategy=strategy)
-            trace = interpret(plan, BARS)["bars"]
-            for end in range(1, len(BARS) + 1):
-                self.assertEqual(trace[:end], interpret(plan, iter(BARS[:end]))["bars"])
+            plan = replace(PLAN, strategy=strategy, interval=2)
+            trace = interpret(plan, bars)["bars"]
+            self.assertTrue(any(row["order"] is not None for row in trace))
+            self.assertTrue(any(row["pending"] is None for row in trace))
+            for end in range(1, len(bars) + 1):
+                self.assertEqual(trace[:end], interpret(plan, iter(bars[:end]))["bars"])
 
 
 if __name__ == "__main__":

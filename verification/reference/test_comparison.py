@@ -17,7 +17,7 @@ class ComparisonTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "equity.json").write_text(json.dumps({
-                "timestamps": [stamp(0), stamp(3600)], "portfolios": [{"name": "DCA", "values": [100, 95]}]
+                "version": 1, "timestamps": [stamp(0), stamp(3600)], "portfolios": [{"name": "DCA", "values": [100, 95]}]
             }))
             for defect, orders in {
                 "baseline": [fill],
@@ -37,3 +37,27 @@ class ComparisonTests(unittest.TestCase):
                     else:
                         with self.assertRaises((AssertionError, ValueError)):
                             check_outputs(plan, trace, work)
+
+    def test_no_order_artifacts_still_require_valid_schema(self):
+        plan = Plan("DCA", D(1), D(1), D(0), D(0), D(1), D(1))
+        trace = interpret(plan, [Bar(0, D(10), D(10))])["bars"]
+        header = "strategy,signal_time,execution_time,side,status,price,quantity,fee,cash\n"
+        curve = {"name": "DCA", "values": [1]}
+        equity = {"version": 1, "timestamps": ["1970-01-01T00:00:00Z"], "portfolios": [curve]}
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for defect, ledger, changes in (
+                ("missing header", "", {}),
+                ("wrong header", "status,cash\n", {}),
+                ("unknown version", header, {"version": 2}),
+                ("missing zone", header, {"timestamps": ["1970-01-01T00:00:00"]}),
+                ("sub-microsecond drift", header, {"timestamps": ["1970-01-01T00:00:00.000000001Z"]}),
+                ("extra portfolio", header, {"portfolios": [curve, dict(curve, name="unexpected")]}),
+                ("boolean equity", header, {"portfolios": [dict(curve, values=[True])]}),
+                ("string equity", header, {"portfolios": [dict(curve, values=["1"])]}),
+            ):
+                with self.subTest(defect=defect):
+                    (work / "orders.csv").write_text(ledger)
+                    (work / "equity.json").write_text(json.dumps(equity | changes))
+                    with self.assertRaises((AssertionError, ValueError)):
+                        check_outputs(plan, trace, work)
