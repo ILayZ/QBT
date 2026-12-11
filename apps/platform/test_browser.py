@@ -842,6 +842,18 @@ def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_i
             else:
                 assert "dca_interval" not in sent["options"].get("params", {})
                 assert saved["options"]["dca_interval"] == edited_interval
+            if mode == "standard" and edited_interval is None:
+                # The visible input stays edited, but the nested overrides belong to the copy only.
+                with page.expect_response(
+                    lambda r: r.url == base + "/v1/runs" and r.request.method == "POST"
+                ) as next_received:
+                    page.get_by_role("button", name="Start backtest").click()
+                next_result = next_received.value
+                assert next_result.status == 202, next_result.text()
+                fresh = next_result.request.post_data_json
+                assert "origin_run_id" not in fresh
+                assert "params" not in fresh["options"]
+                assert fresh["options"]["dca_interval"] == 12
         finally:
             browser.close()
 

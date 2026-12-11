@@ -925,6 +925,7 @@ async function submitRun(event, project) {
     const run = await requestForProject(project, "/v1/runs",
       {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     copySource = null;
+    copiedParams = null;
     cleanDraft = draftValues();
     el("copy-note").textContent = "";
     loadHistory();
