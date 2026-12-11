@@ -97,6 +97,59 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(evidence["reported_total_cost_usd"], "0.0001296")
         self.assertEqual(evidence["rows"][0]["observation"]["bar_close"], packet(0)["bar_close"])
 
+    def test_openrouter_captures_on_pinned_route_without_affecting_agent_gateway(self):
+        raw = {**asdict(CONFIG), "provider": "openrouter", "model": collector.OPENROUTER_MODEL}
+        with self.assertRaises(ValueError):
+            ModelConfig(**raw)
+        with self.assertRaises(ValueError):
+            collector._model_config({**raw, "model": "openai/gpt-5.4-nano"})
+        self.initialize(collector._model_config(raw))
+
+        def transport(*args):
+            self.calls.append(args)
+            return response(
+                "openai/gpt-5.4-nano", provider="OpenAI",
+                usage={"prompt_tokens": 200, "completion_tokens": 8, "cost": 0.0000108},
+            )
+
+        row = self.capture(transport=transport)
+        self.assertEqual((row["state"], row["provider"], row["model"]),
+                         ("captured", "openrouter", collector.OPENROUTER_MODEL))
+        host, path, headers, body, _, _ = self.calls[0]
+        self.assertEqual((host, path), ("openrouter.ai", "/api/v1/chat/completions"))
+        self.assertEqual(headers["Authorization"], "Bearer " + KEY)
+        request = json.loads(body)
+        self.assertEqual(request["model"], collector.OPENROUTER_MODEL)
+        self.assertEqual(request["max_tokens"], CONFIG.output_token_cap)
+        self.assertEqual(request["service_tier"], "default")
+        self.assertEqual(request["provider"], {
+            "only": ["openai"], "allow_fallbacks": False, "require_parameters": True,
+            "max_price": {"prompt": 0.05, "completion": 0.1, "request": 0},
+        })
+        self.assertTrue(request["response_format"]["json_schema"]["strict"])
+        self.assertNotIn(KEY.encode(), self.path.read_bytes())
+
+    def test_openrouter_rejects_wrong_route_model_or_cost_without_resend(self):
+        config = collector._model_config({
+            **asdict(CONFIG), "provider": "openrouter", "model": collector.OPENROUTER_MODEL,
+        })
+        for provider, model, cost, failure in (
+            ("Azure", config.model, 0, "provider_mismatch"),
+            ("OpenAI", "openai/other-model", 0, "model_mismatch"),
+            ("OpenAI", config.model, None, "cost_missing"),
+            ("OpenAI", config.model, 0.1, "cost_invalid_or_exceeded"),
+        ):
+            with self.subTest(failure=failure):
+                self.path = self.root / (failure + ".sqlite3")
+                self.initialize(config)
+                fake = response(model, provider=provider,
+                                usage={"prompt_tokens": 200, "completion_tokens": 8, "cost": cost})
+                result = self.capture(transport=lambda *args, reply=fake: reply)
+                self.assertEqual((result["state"], result["failure"]), ("failed", failure))
+                self.assertEqual(forward.status(self.path, clock=receipt(0))["captured"], 0)
+                with self.assertRaisesRegex(InvalidInput, "already attempted"):
+                    self.capture()
+
     def test_no_network_for_early_wrong_input_or_manual_override(self):
         self.initialize()
         for kwargs in ({"clock": self.prestart}, {"packet": packet(1)}, {"prompt": b'wrong'},

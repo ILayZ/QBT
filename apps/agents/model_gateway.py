@@ -80,6 +80,9 @@ class ModelConfig:
             datetime.strptime(match[1], "%Y-%m-%d" if self.provider == "openai" else "%Y%m%d")
         except ValueError:
             raise ValueError("invalid pinned model date") from None
+        self._validate_limits()
+
+    def _validate_limits(self) -> None:
         for value, maximum in (
             (self.input_token_cap, 131072),
             (self.output_token_cap, 4096),
@@ -173,7 +176,7 @@ def _request(
     config: ModelConfig, observation: str, *, instruction: str = INSTRUCTION,
     schema: dict = INTENT_SCHEMA, name: str = "qbt_intent",
 ) -> bytes:
-    if config.provider == "openai":
+    if config.provider in ("openai", "openrouter"):
         return json_bytes({
             "model": config.model,
             "messages": [
@@ -212,7 +215,7 @@ def _tokens(n: object) -> int:
 
 def _usage(config: ModelConfig, data: dict) -> tuple[int, int]:
     usage = data["usage"]
-    if config.provider == "openai":
+    if config.provider in ("openai", "openrouter"):
         return _tokens(usage["prompt_tokens"]), _tokens(usage["completion_tokens"])
     return (
         _tokens(usage["input_tokens"])
@@ -227,7 +230,7 @@ class _ModelRefused(ValueError):
 
 
 def _decode_envelope(config: ModelConfig, data: dict, name: str) -> object:
-    if config.provider == "openai":
+    if config.provider in ("openai", "openrouter"):
         (choice,) = data["choices"]
         message = choice["message"]
         if message.get("refusal") or choice["finish_reason"] == "content_filter":

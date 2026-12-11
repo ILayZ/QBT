@@ -8,8 +8,9 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 from . import lab_forward as forward
@@ -26,6 +27,23 @@ SCHEMA = {
 }
 NAME = "qbt_lab_decision"
 FIELDS = {"feed_id", "symbol", "bar_open", "bar_close", "open", "close"}
+OPENROUTER_MODEL = "openai/gpt-5.4-nano-20260317"
+_OPENROUTER_CANONICAL = "openai/gpt-5.4-nano"
+
+
+@dataclass(frozen=True)
+class _OpenRouterConfig(gateway.ModelConfig):
+    def __post_init__(self) -> None:
+        if self.provider != "openrouter" or self.model != OPENROUTER_MODEL:
+            raise ValueError("the Lab OpenRouter route requires its pinned GPT-5.4 Nano snapshot")
+        self._validate_limits()
+
+
+def _model_config(raw: dict) -> gateway.ModelConfig:
+    if not isinstance(raw, dict):
+        raise InvalidInput("collector config must be an object")
+    cls = _OpenRouterConfig if raw.get("provider") == "openrouter" else gateway.ModelConfig
+    return cls(**raw)
 
 
 def _prompt_text(prompt: bytes) -> str:
@@ -40,6 +58,23 @@ def _prompt_text(prompt: bytes) -> str:
 def _request_body(config: gateway.ModelConfig, instruction: str, observation: dict) -> bytes:
     body = gateway._request(config, json_bytes(observation).decode("ascii"),
                             instruction=instruction, schema=SCHEMA, name=NAME)
+    if config.provider == "openrouter":
+        request = load_json(body.decode("ascii"))
+        request["max_tokens"] = request.pop("max_completion_tokens")
+        request["reasoning"] = {"effort": "none"}
+        request["provider"] = {
+            "only": ["openai"],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+            "max_price": {
+                # Provider filters use USD per million tokens.
+                "prompt": config.input_nano_usd_per_token / 1000,
+                "completion": config.output_nano_usd_per_token / 1000,
+                "request": 0,
+            },
+        }
+        request["service_tier"] = "default"
+        body = json_bytes(request)
     if len(body) > config.max_request_bytes or len(body) + 128 > config.input_token_cap:
         raise InvalidInput("request exceeds the configured byte or estimated input token cap")
     return body
@@ -92,15 +127,16 @@ def _config(conn: sqlite3.Connection) -> tuple[gateway.ModelConfig, str]:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='collector_config'").fetchone():
         raise InvalidInput("configure this journal before collecting")
     body, = conn.execute("SELECT body FROM collector_config WHERE id=1").fetchone()
-    return gateway.ModelConfig(**load_json(body.decode("ascii"))), hash_bytes(body)
+    return _model_config(load_json(body.decode("ascii"))), hash_bytes(body)
 
 
 def _exchange(
     config: gateway.ModelConfig, key: str, body: bytes, timeout: float, transport: gateway.Transport,
 ) -> tuple[str | None, int | None, int | None, str | None]:
-    host, path = gateway._ENDPOINTS[config.provider]
+    host, path = (("openrouter.ai", "/api/v1/chat/completions") if config.provider == "openrouter"
+                  else gateway._ENDPOINTS[config.provider])
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if config.provider == "openai":
+    if config.provider in ("openai", "openrouter"):
         headers["Authorization"] = "Bearer " + key
     else:
         headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
@@ -146,7 +182,17 @@ def _exchange(
         used_in, used_out = gateway._usage(config, data)
         if used_in > config.input_token_cap or used_out > config.output_token_cap:
             return None, used_in, used_out, "usage_exceeded"
-        if data.get("model") != config.model:
+        if config.provider == "openrouter" and data.get("provider") != "OpenAI":
+            return None, used_in, used_out, "provider_mismatch"
+        if config.provider == "openrouter":
+            cost = data["usage"].get("cost")
+            if type(cost) not in (int, float):
+                return None, used_in, used_out, "cost_missing"
+            billed = Decimal(str(cost))
+            if not billed.is_finite() or not 0 <= billed <= Decimal(config.reservation).scaleb(-9):
+                return None, used_in, used_out, "cost_invalid_or_exceeded"
+        models = ((config.model, _OPENROUTER_CANONICAL) if config.provider == "openrouter" else (config.model,))
+        if data.get("model") not in models:
             return None, used_in, used_out, "model_mismatch"
         answer = gateway._decode_envelope(config, data, NAME)
         if not isinstance(answer, dict) or set(answer) != {"action"} or answer["action"] not in ACTIONS:
@@ -265,7 +311,7 @@ def main() -> None:
             prompt = read_input(args.prompt, max_bytes=MAX_PROMPT_BYTES)
             if args.command == "configure":
                 config = load_json(read_input(args.config, max_bytes=16_384).decode("utf-8"))
-                result = configure(args.journal, gateway.ModelConfig(**config), prompt)
+                result = configure(args.journal, _model_config(config), prompt)
             else:
                 observation = load_json(read_input(args.input, max_bytes=4096).decode("utf-8"))
                 result = collect(args.journal, observation, prompt, os.environ.get("QBT_LAB_MODEL_API_KEY", ""))
