@@ -782,6 +782,55 @@ def run(playwright):
     browser.close()
 
 
+@pytest.mark.parametrize(("mode", "edited_interval"), [("standard", None), ("windows", None), ("standard", 18)])
+def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_interval):
+    base = "http://127.0.0.1:8765"
+    headers = {"X-QBT-Request": "1"}
+    params = {"dca_interval": 12}
+    windows = {"train_months": 1, "test_months": 2, "step_months": 1}
+    with sync_playwright() as playwright:
+        chrome = shutil.which("google-chrome") or shutil.which("chromium")
+        browser = playwright.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page()
+            uploaded = page.request.post(
+                base + "/v1/datasets", data=Path("data/sample_btc_1h.csv").read_bytes(),
+                headers={**headers, "Content-Type": "text/csv"},
+            )
+            assert uploaded.status == 201, uploaded.text()
+            payload = {"dataset": uploaded.json()["id"], "options": {"strategy": "DCA", "params": params}}
+            if mode == "windows":
+                payload["windows"] = windows
+            original = page.request.post(base + "/v1/runs", data=payload, headers=headers)
+            assert original.status == 202, original.text()
+            original_id = original.json()["id"]
+            page.goto(base + "/?run=" + original_id)
+            page.get_by_role("button", name="Edit a copy", exact=True).click()
+            expect(page.get_by_label("Evaluation", exact=True)).to_have_value(mode)
+            interval = page.locator('input[name="dca_interval"]')
+            expect(interval).to_have_value("12")
+            if edited_interval is not None:
+                page.get_by_text("Execution and strategy settings", exact=True).click()
+                interval.fill(str(edited_interval))
+            with page.expect_response(lambda r: r.url == base + "/v1/runs" and r.request.method == "POST") as received:
+                page.get_by_role("button", name="Start backtest").click()
+            result = received.value
+            assert result.status == 202, result.text()
+            sent = result.request.post_data_json
+            assert sent["origin_run_id"] == original_id
+            assert sent.get("windows") == (windows if mode == "windows" else None)
+            saved = page.request.get(base + "/v1/runs/" + result.json()["id"]).json()
+            if edited_interval is None:
+                assert sent["options"]["params"] == params
+                assert "dca_interval" not in sent["options"]
+                assert saved["options"]["params"] == params
+            else:
+                assert "dca_interval" not in sent["options"].get("params", {})
+                assert saved["options"]["dca_interval"] == edited_interval
+        finally:
+            browser.close()
+
+
 def main():
     with sync_playwright() as playwright:
         run(playwright)
