@@ -158,6 +158,50 @@ def test_basic_auth_over_http_non_loopback_rejected():
     assert len(called) == 4
 
 
+def test_get_run_snapshot_variants_and_search_artifact():
+    calls = []
+    hashes = {"executable_xxh3_128": "executable", "bars_xxh3_128": "bars"}
+    search = {"version": 1, "strategy": "DCA", "fixed": {"dca_interval": 12}}
+    variants = {
+        "standard": ({"manifest": {**hashes, "command": "run"}}, {"manifest": hashes}),
+        "walk-forward": ({"manifest": {**hashes, "command": "walk-forward"}}, {"manifest": hashes}),
+        "search": ({"version": 1, "build": {}, "dataset": {}, "search": search}, {"search": search}),
+        "legacy": (None, None),
+        "status-only": (None, None),
+    }
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path.endswith("/artifacts/search.json"):
+            return httpx.Response(200, text='{"trials":[]}')
+        name = req.url.path.split("/")[-1]
+        snapshot, _ = variants[name]
+        artifacts = {
+            "search.json": "/v1/runs/search/artifacts/search.json",
+            "report.html": "/v1/runs/search/artifacts/report.html",
+        } if name == "search" else {}
+        return httpx.Response(200, json={
+            "id": name, "state": "running" if name == "status-only" else "succeeded",
+            "progress": {"stage": "running" if name == "status-only" else "published"},
+            "error": None, "error_class": None, "resolved_spec": snapshot,
+            "artifacts": artifacts,
+        })
+
+    with mock_qbt(handler):
+        for name, (_, expected) in variants.items():
+            run = asyncio.run(qbt_mcp.get_run(name))
+            assert run["id"] == name
+            assert run["resolved_spec"] == expected
+        run = asyncio.run(qbt_mcp.get_run("search"))
+        assert run["artifacts"]["report.html"].endswith("/search/artifacts/report.html")
+        assert asyncio.run(qbt_mcp.read_artifact("search", "search.json")) == '{"trials":[]}'
+        assert calls[-2:] == ["/v1/runs/search", "/v1/runs/search/artifacts/search.json"]
+        before = list(calls)
+        rejected = asyncio.run(qbt_mcp.read_artifact("search", "report.html"))
+        assert rejected["error"]["status"] == 415
+        assert calls == before
+
+
 def run_unit_tests():
     test_api_url_preserves_prefix()
     test_submit_backtest_returns_key_on_network_error()
@@ -165,6 +209,7 @@ def run_unit_tests():
     test_read_text_truncates_at_1_mib()
     test_cross_origin_artifact_rejected()
     test_basic_auth_over_http_non_loopback_rejected()
+    test_get_run_snapshot_variants_and_search_artifact()
 
 
 @asynccontextmanager
