@@ -782,11 +782,20 @@ def run(playwright):
     browser.close()
 
 
-@pytest.mark.parametrize(("mode", "edited_interval"), [("standard", None), ("windows", None), ("standard", 18)])
+@pytest.mark.parametrize(("mode", "edited_interval"),
+    [("standard", None), ("windows", None), ("standard", 18), ("search", None)],
+)
 def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_interval):
     base = "http://127.0.0.1:8765"
     headers = {"X-QBT-Request": "1"}
-    params = {"dca_interval": 12}
+    searching = mode == "search"
+    strategy = "MomentumSMA" if searching else "DCA"
+    params = {"lookback": 20} if searching else {"dca_interval": 12}
+    search = {
+        "space": [{"id": "buy_threshold", "values": [0.01, 0.02]}],
+        "method": {"grid": {}},
+        "objective": {"metric": "sharpe_ratio", "direction": "maximize"},
+    }
     windows = {"train_months": 1, "test_months": 2, "step_months": 1}
     with sync_playwright() as playwright:
         chrome = shutil.which("google-chrome") or shutil.which("chromium")
@@ -798,9 +807,11 @@ def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_i
                 headers={**headers, "Content-Type": "text/csv"},
             )
             assert uploaded.status == 201, uploaded.text()
-            payload = {"dataset": uploaded.json()["id"], "options": {"strategy": "DCA", "params": params}}
+            payload = {"dataset": uploaded.json()["id"], "options": {"strategy": strategy, "params": params}}
             if mode == "windows":
                 payload["windows"] = windows
+            if searching:
+                payload["search"] = search
             original = page.request.post(base + "/v1/runs", data=payload, headers=headers)
             assert original.status == 202, original.text()
             original_id = original.json()["id"]
@@ -808,7 +819,8 @@ def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_i
             page.get_by_role("button", name="Edit a copy", exact=True).click()
             expect(page.get_by_label("Evaluation", exact=True)).to_have_value(mode)
             interval = page.locator('input[name="dca_interval"]')
-            expect(interval).to_have_value("12")
+            if not searching:
+                expect(interval).to_have_value("12")
             if edited_interval is not None:
                 page.get_by_text("Execution and strategy settings", exact=True).click()
                 interval.fill(str(edited_interval))
@@ -820,6 +832,9 @@ def test_copy_preserves_nested_strategy_params(platform_services, mode, edited_i
             assert sent["origin_run_id"] == original_id
             assert sent.get("windows") == (windows if mode == "windows" else None)
             saved = page.request.get(base + "/v1/runs/" + result.json()["id"]).json()
+            if searching:
+                assert sent["search"] == search
+                assert saved["resolved_spec"]["search"]["fixed"] == params
             if edited_interval is None:
                 assert sent["options"]["params"] == params
                 assert "dca_interval" not in sent["options"]
