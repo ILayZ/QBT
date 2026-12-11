@@ -133,14 +133,17 @@ class CollectorTests(unittest.TestCase):
         config = collector._model_config({
             **asdict(CONFIG), "provider": "openrouter", "model": collector.OPENROUTER_MODEL,
         })
-        for provider, model, cost, failure in (
+        cases = (
             ("Azure", config.model, 0, "provider_mismatch"),
             ("OpenAI", "openai/other-model", 0, "model_mismatch"),
             ("OpenAI", config.model, None, "cost_missing"),
             ("OpenAI", config.model, 0.1, "cost_invalid_or_exceeded"),
-        ):
-            with self.subTest(failure=failure):
-                self.path = self.root / (failure + ".sqlite3")
+            ("OpenAI", config.model, 0.0002, "cost_invalid_or_exceeded"),
+            ("OpenAI", config.model, 0.000010802, "cost_invalid_or_exceeded"),
+        )
+        for index, (provider, model, cost, failure) in enumerate(cases):
+            with self.subTest(failure=failure, cost=cost):
+                self.path = self.root / f"rejected-{index}.sqlite3"
                 self.initialize(config)
                 fake = response(model, provider=provider,
                                 usage={"prompt_tokens": 200, "completion_tokens": 8, "cost": cost})
@@ -149,6 +152,19 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(forward.status(self.path, clock=receipt(0))["captured"], 0)
                 with self.assertRaisesRegex(InvalidInput, "already attempted"):
                     self.capture()
+
+    def test_openrouter_cost_allows_rounding_and_discounts(self):
+        config = collector._model_config({
+            **asdict(CONFIG), "provider": "openrouter", "model": collector.OPENROUTER_MODEL,
+        })
+        for index, cost in enumerate((0.000010801, 0.00001, 0)):
+            with self.subTest(cost=cost):
+                self.path = self.root / f"accepted-{index}.sqlite3"
+                self.initialize(config)
+                fake = response(config.model, provider="OpenAI",
+                                usage={"prompt_tokens": 200, "completion_tokens": 8, "cost": cost})
+                result = self.capture(transport=lambda *args, reply=fake: reply)
+                self.assertEqual((result["state"], result["estimated_cost_nano_usd"]), ("captured", 10_800))
 
     def test_no_network_for_early_wrong_input_or_manual_override(self):
         self.initialize()

@@ -134,7 +134,6 @@ Manual records are disabled once the collector is configured. Completed
 journals still export and replay through the original offline commands with
 no credentials or model calls. The test suite uses injected transports and does not call paid models.
 
-
 ### OpenRouter (Lab only)
 
 Use provider `openrouter` and model `openai/gpt-5.4-nano-20260317` in
@@ -144,8 +143,10 @@ OpenRouter requests use its fixed HTTPS Chat Completions endpoint, the
 standard OpenAI route only, no fallback, strict structured output, and a
 price filter derived from the sealed per-token rates. The adapter rejects
 other reported providers, unexpected model IDs, missing cost, reported
-cost above the reservation, and invalid or over-limit usage. OpenRouter
-may normalize the dated route to its canonical response ID
+cost above the sealed rates applied to reported tokens (with a one nano-USD
+rounding allowance, never above the reservation), and invalid or over-limit
+usage. Lower reported costs, including zero, are accepted; the check is a
+ceiling, not a billing reconciliation. OpenRouter may normalize the dated route to its canonical response ID
 `openai/gpt-5.4-nano`; that label is not independent proof of the
 underlying weights. Receipt cost remains the local token-based estimate,
 not an invoice. Use a dedicated spend-capped OpenRouter key, stored outside

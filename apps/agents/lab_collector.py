@@ -130,6 +130,10 @@ def _config(conn: sqlite3.Connection) -> tuple[gateway.ModelConfig, str]:
     return _model_config(load_json(body.decode("ascii"))), hash_bytes(body)
 
 
+def _cost_nano(config: gateway.ModelConfig, used_in: int, used_out: int) -> int:
+    return used_in * config.input_nano_usd_per_token + used_out * config.output_nano_usd_per_token
+
+
 def _exchange(
     config: gateway.ModelConfig, key: str, body: bytes, timeout: float, transport: gateway.Transport,
 ) -> tuple[str | None, int | None, int | None, str | None]:
@@ -189,7 +193,9 @@ def _exchange(
             if type(cost) not in (int, float):
                 return None, used_in, used_out, "cost_missing"
             billed = Decimal(str(cost))
-            if not billed.is_finite() or not 0 <= billed <= Decimal(config.reservation).scaleb(-9):
+            # Allow one nano-USD for provider rounding, but never exceed the reservation.
+            ceiling = min(config.reservation, _cost_nano(config, used_in, used_out) + 1)
+            if not billed.is_finite() or not 0 <= billed <= Decimal(ceiling).scaleb(-9):
                 return None, used_in, used_out, "cost_invalid_or_exceeded"
         models = ((config.model, _OPENROUTER_CANONICAL) if config.provider == "openrouter" else (config.model,))
         if data.get("model") not in models:
@@ -255,9 +261,7 @@ def collect(
         _exchange(config, api_key, body, min(remaining, config.timeout_seconds), transport)
         if remaining > 0 else (None, None, None, "expired")
     )
-    cost_nano = None if used_in is None or used_out is None else (
-        used_in * config.input_nano_usd_per_token + used_out * config.output_nano_usd_per_token
-    )
+    cost_nano = None if used_in is None or used_out is None else _cost_nano(config, used_in, used_out)
     with forward._connect(path) as conn:
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
