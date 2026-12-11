@@ -13,7 +13,7 @@ PROJECT = os.environ.get("QBT_PROJECT")
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MANIFEST_HASHES = ("executable_xxh3_128", "bars_xxh3_128")
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-ArtifactName = Literal["summary.json", "orders.csv", "equity.json", "manifest.json"]
+ArtifactName = Literal["summary.json", "orders.csv", "equity.json", "manifest.json", "search.json", "report.html"]
 
 mcp = MCPServer("qbt")
 
@@ -135,16 +135,21 @@ async def submit_backtest(dataset_id: str, options: dict, windows: dict | None =
 
 @mcp.tool()
 async def get_run(run_id: str) -> dict[str, Any]:
-    """Get run status, progress, errors, manifest hashes, and available artifact URLs."""
+    """Get run status, manifest hashes or the resolved search spec, and artifact URLs."""
     result = await request("GET", run_path(run_id))
     if "state" not in result:
         return result
     run = {key: result[key] for key in ("id", "state", "progress", "error", "error_class")}
     run["artifacts"] = {name: str(api_url(path)) for name, path in result["artifacts"].items()}
     run["resolved_spec"] = None
-    snapshot = result["resolved_spec"]
-    if snapshot is not None:
-        run["resolved_spec"] = {"manifest": {key: snapshot["manifest"][key] for key in MANIFEST_HASHES}}
+    snapshot = result.get("resolved_spec")
+    if isinstance(snapshot, dict):
+        manifest = snapshot.get("manifest")
+        search = snapshot.get("search")
+        if isinstance(manifest, dict):
+            run["resolved_spec"] = {"manifest": {key: manifest[key] for key in MANIFEST_HASHES if key in manifest}}
+        elif isinstance(search, dict):
+            run["resolved_spec"] = {"search": search}
     return run
 
 
@@ -163,6 +168,8 @@ async def read_artifact(run_id: str, name: ArtifactName) -> str | dict[str, Any]
     url = run["artifacts"].get(name)
     if url is None:
         return error(404, "Artifact unavailable")
+    if name == "report.html":
+        return error(415, "HTML reports are not readable through MCP; use the artifact URL from get_run")
     return await request("GET", url, text=True)
 
 
