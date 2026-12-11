@@ -89,7 +89,7 @@ simulation's trading fees and slippage.
 It doesn't fetch the feed or place orders. A feed adapter or scheduler supplies
 the packet and invokes one bounded tick per closed bar. See the [hourly BTC/USD
 runner and offline rehearsal](README-lab-feed.md). The collector uses
-direct TLS to the existing OpenAI or Anthropic gateways, pins a single dated
+direct TLS to a fixed OpenAI, Anthropic, or Lab-only OpenRouter endpoint, pins a single dated
 model for each journal, and requires exactly `{"action":"buy"}` or
 `{"action":"defer"}`. The user message carries only the current closed bar;
 there is no broker, tool execution, or future data. Put research instructions
@@ -132,5 +132,28 @@ eight-decimal precision. Keep the audit alongside the offline export.
 
 Manual records are disabled once the collector is configured. Completed
 journals still export and replay through the original offline commands with
-no credentials or model calls. Neither adapter has been exercised against a
-paid model in this test suite.
+no credentials or model calls. The test suite uses injected transports and does not call paid models.
+
+### OpenRouter (Lab only)
+
+Use provider `openrouter` and model `openai/gpt-5.4-nano-20260317` in
+the collector config, and the same dated ID in `plan.model_id`. The paper
+agent model gateway still accepts only its original direct providers.
+OpenRouter requests use its fixed HTTPS Chat Completions endpoint, the
+standard OpenAI route only, no fallback, strict structured output, and a
+price filter derived from the sealed per-token rates. The adapter rejects
+other reported providers, unexpected model IDs, missing cost, reported
+cost above the sealed rates applied to reported tokens (with a one nano-USD
+rounding allowance, never above the reservation), and invalid or over-limit
+usage. Lower reported costs, including zero, are accepted; the check is a
+ceiling, not a billing reconciliation. OpenRouter may normalize the dated route to its canonical response ID
+`openai/gpt-5.4-nano`; that label is not independent proof of the
+underlying weights. Receipt cost remains the local token-based estimate,
+not an invoice. Use a dedicated spend-capped OpenRouter key, stored outside
+the checkout.
+
+Before arming an unattended run, make one bounded, structured-output
+request with synthetic input outside the journal. A model-list or key
+check is not inference preflight. Use a new future registration and
+separate journal for a provider switch. Preserve the old journal and do
+not remove its terminal marker, resume, or backfill its slots.
