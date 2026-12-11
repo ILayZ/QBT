@@ -1,0 +1,85 @@
+{
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "collected_at": "2026-12-11T23:55:00Z",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "pull_request": 382,
+  "repository": "ILayZ/QBT",
+  "requirements": [
+    {
+      "check": {
+        "app": "github-actions",
+        "artifact_id": null,
+        "artifact_sha256": null,
+        "completed_at": "2026-12-11T23:50:00Z",
+        "conclusion": "success",
+        "id": 1,
+        "name": "Python lint",
+        "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "workflow": ".github/workflows/ci.yml"
+      },
+      "id": "python-lint",
+      "reason": null,
+      "status": "verified"
+    },
+    {
+      "check": {
+        "app": "github-actions",
+        "artifact_id": null,
+        "artifact_sha256": null,
+        "completed_at": "2026-12-11T23:50:00Z",
+        "conclusion": "success",
+        "id": 2,
+        "name": "Build & Test",
+        "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "workflow": ".github/workflows/ci.yml"
+      },
+      "id": "build-test",
+      "reason": null,
+      "status": "verified"
+    },
+    {
+      "check": {
+        "app": "github-actions",
+        "artifact_id": null,
+        "artifact_sha256": null,
+        "completed_at": "2026-12-11T23:50:00Z",
+        "conclusion": "success",
+        "id": 3,
+        "name": "Supply chain",
+        "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "workflow": ".github/workflows/ci.yml"
+      },
+      "id": "supply-chain",
+      "reason": null,
+      "status": "verified"
+    },
+    {
+      "check": {
+        "app": "github-actions",
+        "artifact_id": null,
+        "artifact_sha256": null,
+        "completed_at": "2026-12-11T23:50:00Z",
+        "conclusion": "success",
+        "id": 4,
+        "name": "E2E Smoke Test",
+        "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "workflow": ".github/workflows/ci.yml"
+      },
+      "id": "e2e",
+      "reason": null,
+      "status": "verified"
+    }
+  ],
+  "risk": "high",
+  "schema": "qbt.pr-verification-evidence.v1",
+  "summary": {
+    "failed": 0,
+    "missing": 0,
+    "not_applicable": 0,
+    "pending": 0,
+    "skipped": 0,
+    "stale": 0,
+    "verified": 4
+  },
+  "tested_sha": "cccccccccccccccccccccccccccccccccccccccc"
+}
