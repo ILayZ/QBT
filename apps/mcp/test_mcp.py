@@ -183,7 +183,8 @@ def test_get_run_snapshot_variants_and_search_artifact():
         return httpx.Response(200, json={
             "id": name, "state": "running" if name == "status-only" else "succeeded",
             "progress": {"stage": "running" if name == "status-only" else "published"},
-            "error": None, "error_class": None, "resolved_spec": snapshot,
+            "error": None, "error_class": None,
+            **({"resolved_spec": snapshot} if name != "status-only" else {}),
             "artifacts": artifacts,
         })
 

@@ -142,7 +142,7 @@ async def get_run(run_id: str) -> dict[str, Any]:
     run = {key: result[key] for key in ("id", "state", "progress", "error", "error_class")}
     run["artifacts"] = {name: str(api_url(path)) for name, path in result["artifacts"].items()}
     run["resolved_spec"] = None
-    snapshot = result["resolved_spec"]
+    snapshot = result.get("resolved_spec")
     if isinstance(snapshot, dict):
         manifest = snapshot.get("manifest")
         search = snapshot.get("search")
