@@ -1,0 +1,58 @@
+{
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "changed_paths": [
+    "apps/agents/runtime.sql"
+  ],
+  "checks": [
+    {
+      "app": "github-actions",
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "completed_at": "2026-12-11T23:50:00Z",
+      "conclusion": "success",
+      "id": 1,
+      "name": "Python lint",
+      "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "workflow": ".github/workflows/ci.yml"
+    },
+    {
+      "app": "github-actions",
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "completed_at": "2026-12-11T23:50:00Z",
+      "conclusion": "success",
+      "id": 2,
+      "name": "Build & Test",
+      "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "workflow": ".github/workflows/ci.yml"
+    },
+    {
+      "app": "github-actions",
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "completed_at": "2026-12-11T23:50:00Z",
+      "conclusion": "success",
+      "id": 3,
+      "name": "Supply chain",
+      "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "workflow": ".github/workflows/ci.yml"
+    },
+    {
+      "app": "github-actions",
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "completed_at": "2026-12-11T23:50:00Z",
+      "conclusion": "success",
+      "id": 4,
+      "name": "E2E Smoke Test",
+      "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "workflow": ".github/workflows/ci.yml"
+    }
+  ],
+  "collected_at": "2026-12-11T23:55:00Z",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "pull_request": 382,
+  "repository": "ILayZ/QBT",
+  "schema": "qbt.trusted-ci-snapshot.v1",
+  "tested_sha": "cccccccccccccccccccccccccccccccccccccccc"
+}
