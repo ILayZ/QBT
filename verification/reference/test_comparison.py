@@ -16,18 +16,22 @@ class ComparisonTests(unittest.TestCase):
                     status="filled", price="10", quantity="2", fee="5", cash="75")
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
-            (work / "equity.json").write_text(json.dumps({
-                "version": 1, "timestamps": [stamp(0), stamp(3600)], "portfolios": [{"name": "DCA", "values": [100, 95]}]
-            }))
-            for defect, orders in {
-                "baseline": [fill],
-                "early fill": [dict(fill, execution_time=stamp(0))],
-                "omitted fee": [dict(fill, fee="0")],
-                "duplicated execution": [fill, fill],
-                "incorrect balance": [dict(fill, cash="80")],
-                "nonfinite quantity": [dict(fill, quantity="NaN")],
-            }.items():
+            valid_values = [100, 95]
+            for defect, orders, values in (
+                ("baseline", [fill], valid_values),
+                ("early fill", [dict(fill, execution_time=stamp(0))], valid_values),
+                ("omitted fee", [dict(fill, fee="0")], valid_values),
+                ("duplicated execution", [fill, fill], valid_values),
+                ("incorrect balance", [dict(fill, cash="80")], valid_values),
+                ("nonfinite quantity", [dict(fill, quantity="NaN")], valid_values),
+                ("shifted equity", [fill], [100, 96]),
+                ("missing trailing equity", [fill], [100]),
+            ):
                 with self.subTest(defect=defect):
+                    (work / "equity.json").write_text(json.dumps({
+                        "version": 1, "timestamps": [stamp(0), stamp(3600)],
+                        "portfolios": [{"name": "DCA", "values": values}],
+                    }))
                     with (work / "orders.csv").open("w", newline="") as stream:
                         writer = csv.DictWriter(stream, fieldnames=fill)
                         writer.writeheader()

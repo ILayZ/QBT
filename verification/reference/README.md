@@ -28,7 +28,9 @@ python3 verification/reference/compare_cli.py target/release/qbt --seed 17 --cas
 
 The E2E CI job runs both commands against the release binary from its build job. The
 default 1,000 seeds alternate strategies, cross UTC midnight and vary prices,
-capital, order sizes, fees, slippage, minimum and daily allowance. Hand-calculated
+capital, order sizes, fees, slippage, minimum and daily allowance. DipDCA cases
+vary the lookback from 2 to 6 closes and the drop across 6.25%, 12.5%, 25%
+and 50%, each exactly representable in binary64. Hand-calculated
 examples anchor the oracle separately. The existing engine property tests,
 CLI replay tests and Kani carry-policy harness continue to cover their respective
 invariants. This suite does not infer a production pending order, position or

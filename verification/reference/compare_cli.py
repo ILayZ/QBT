@@ -65,7 +65,8 @@ def run_case(cli, seed, work):
                 amount=D(rng.choice([4, 10, 20])), fee=D(rng.choice(["0", ".25"])),
                 slippage=D(rng.choice(["0", ".125"])), minimum=D(rng.choice([1, 5])),
                 limit=D(rng.choice([5, 15, 25])), include_fees=rng.choice([True, False]),
-                interval=rng.randint(1, 3), drop=D(".25"))
+                interval=rng.randint(1, 3), lookback=rng.randint(2, 6),
+                drop=D(rng.choice([".0625", ".125", ".25", ".5"])))
     bars = [Bar(1704146400 + hour * 3600, D(rng.randint(5, 20)), D(rng.randint(5, 20)))
             for hour in range(rng.randint(8, 24))]
     with (work / "bars.csv").open("w", newline="") as stream:
