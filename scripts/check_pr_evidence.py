@@ -64,12 +64,21 @@ def identity(repo, pr, base, head, tested):
 
 
 def policy(paths):
-    high = any(
-        p.startswith(("crates/", "apps/agents/", ".github/workflows/"))
-        or p.endswith((".rs", ".sql")) or p in {"Cargo.lock", "Cargo.toml", "Dockerfile"}
-        or "migration" in p.split("/")
-        for p in paths
-    )
+    def requires_e2e(path):
+        filename = path.rsplit("/", 1)[-1].lower()
+        directories = path.split("/")[:-1]
+        return (
+            path.startswith(("crates/", "apps/agents/", "apps/platform/", "apps/web/", "apps/mcp/",
+                             "sdk/", "apps/cli/", ".github/workflows/"))
+            or path.endswith((".rs", ".sql"))
+            or any(part in {"migration", "migrations"} for part in directories)
+            or path in {"Cargo.lock", "Cargo.toml", ".dockerignore"}
+            or filename.startswith("dockerfile.")
+            or filename == "dockerfile" or filename.endswith(".dockerfile")
+            or filename.startswith(("compose", "docker-compose")) and filename.endswith((".yaml", ".yml"))
+        )
+
+    high = any(requires_e2e(p) for p in paths)
     docs = all(p.endswith(".md") and (p.startswith("docs/") or "/" not in p) for p in paths)
     if high:
         return "high", (PYTHON, BUILD, SUPPLY, E2E)
@@ -109,8 +118,12 @@ def build(snapshot, *, repo, pr, base, head, tested, now):
         ids.add(row["id"])
         expect(all(text(row[k]) for k in ("workflow", "name", "app")), "invalid check source")
         expect(row["app"] == "github-actions" and row["tested_sha"] == tested, "untrusted app or wrong check SHA")
-        expect(isinstance(row["conclusion"], str) and row["conclusion"] in CONCLUSIONS, "invalid conclusion")
-        expect(stamp(row["completed_at"]) <= collected, "check completed after snapshot")
+        outcome = row["conclusion"]
+        if outcome is None:
+            expect(row["completed_at"] is None, "pending check has a completion time")
+        else:
+            expect(isinstance(outcome, str) and outcome in CONCLUSIONS, "invalid conclusion")
+            expect(stamp(row["completed_at"]) <= collected, "check completed after snapshot")
         artifact = row["artifact_id"]
         digest = row["artifact_sha256"]
         expect((artifact is None and digest is None) or (
@@ -126,7 +139,9 @@ def build(snapshot, *, repo, pr, base, head, tested, now):
             results.append({"id": req, "status": "missing", "reason": "required check absent", "check": None})
             continue
         outcome = row["conclusion"]
-        if stamp(row["completed_at"]) < now - MAX_AGE:
+        if outcome is None:
+            status, reason = "pending", "check has not completed"
+        elif stamp(row["completed_at"]) < now - MAX_AGE:
             status, reason = "stale", "check is older than 24 hours"
         elif outcome == "success":
             status, reason = "verified", None
@@ -141,7 +156,7 @@ def build(snapshot, *, repo, pr, base, head, tested, now):
         "tested_sha": tested, "collected_at": snapshot["collected_at"], "risk": risk, "requirements": results,
         "summary": {
             status: sum(row["status"] == status for row in results)
-            for status in ("verified", "missing", "skipped", "failed", "stale", "not_applicable")
+            for status in ("verified", "missing", "pending", "skipped", "failed", "stale", "not_applicable")
         },
     }
 
@@ -167,7 +182,7 @@ def main(argv=None):
         if args.verify:
             expect(canonical(strict_load(args.verify)) == canonical(evidence), "manifest differs from trusted evidence")
         print(canonical(evidence), end="")
-        return int(any(evidence["summary"][k] for k in ("missing", "skipped", "failed", "stale")))
+        return int(any(evidence["summary"][k] for k in ("missing", "pending", "skipped", "failed", "stale")))
     except (OSError, ValueError, RecursionError) as exc:
         print(f"Invalid evidence: {exc}", file=sys.stderr)
         return 2

@@ -34,7 +34,8 @@ class EvidenceTest(unittest.TestCase):
 
     def test_policy_and_deterministic_counts(self):
         for path, tier, count in (("apps/agents/runtime.sql", "high", 4), ("crates/a/src/lib.rs", "high", 4),
-                                  ("apps/web/app.js", "standard", 3), ("docs/example.md", "docs", 0)):
+                                  ("apps/web/app.js", "high", 4), ("scripts/example.py", "standard", 3),
+                                  ("docs/example.md", "docs", 0)):
             with self.subTest(path=path):
                 snapshot = fixture([path])
                 first = evidence.build(snapshot, **ARGS)
@@ -59,6 +60,44 @@ class EvidenceTest(unittest.TestCase):
                 summary = evidence.build(snapshot, **ARGS)["summary"]
                 self.assertEqual(summary[status], 1)
                 self.assertEqual(summary["verified"], 3)
+
+    def test_runtime_and_deployment_paths_require_e2e(self):
+        for path in ("apps/platform/test_browser.py", "apps/web/app.js", "apps/mcp/server.py",
+                     "sdk/python/qbt/client.py", "apps/cli/src/main.rs", "compose.shared.yaml",
+                     "ops/docker-compose.yml", "ops/Dockerfile", "ops/worker.Dockerfile",
+                     "ops/Dockerfile.worker", "platform/migrations/next.py"):
+            with self.subTest(path=path):
+                snapshot = fixture([path])
+                snapshot["checks"].pop()
+                manifest = evidence.build(snapshot, **ARGS)
+                self.assertEqual(manifest["risk"], "high")
+                self.assertEqual(manifest["requirements"][-1]["id"], "e2e")
+                self.assertEqual(manifest["summary"]["missing"], 1)
+
+    def test_pending_requires_null_completion_and_is_not_missing(self):
+        snapshot = fixture()
+        row = snapshot["checks"][-1]
+        row.update(conclusion=None, completed_at=None)
+        result = evidence.build(snapshot, **ARGS)
+        self.assertEqual(result["summary"]["pending"], 1)
+        self.assertEqual(result["summary"]["missing"], 0)
+        row["completed_at"] = snapshot["collected_at"]
+        with self.assertRaisesRegex(ValueError, "pending check"):
+            evidence.build(snapshot, **ARGS)
+        row.update(conclusion="success", completed_at=None)
+        with self.assertRaises(ValueError):
+            evidence.build(snapshot, **ARGS)
+
+    def test_artifact_fields_must_be_present_or_null_together(self):
+        for artifact, digest in ((1, None), (None, "d" * 64)):
+            with self.subTest(artifact=artifact):
+                snapshot = fixture()
+                snapshot["checks"][-1].update(artifact_id=artifact, artifact_sha256=digest)
+                with self.assertRaisesRegex(ValueError, "artifact"):
+                    evidence.build(snapshot, **ARGS)
+        snapshot = fixture()
+        snapshot["checks"][-1].update(artifact_id=1, artifact_sha256="d" * 64)
+        self.assertEqual(evidence.build(snapshot, **ARGS)["summary"]["verified"], 4)
 
     def test_same_name_in_another_workflow_cannot_satisfy_requirement(self):
         snapshot = fixture()
@@ -122,6 +161,11 @@ class EvidenceTest(unittest.TestCase):
             forged = subprocess.run([*base, "--verify", str(manifest)], capture_output=True, text=True)
             self.assertEqual(forged.returncode, 2)
             self.assertIn("manifest differs", forged.stderr)
+            snapshot["checks"][-1].update(conclusion=None, completed_at=None)
+            trusted.write_text(evidence.canonical(snapshot))
+            pending = subprocess.run(base, capture_output=True, text=True)
+            self.assertEqual(pending.returncode, 1)
+            self.assertIn('"pending": 1', pending.stdout)
 
 
 if __name__ == "__main__":

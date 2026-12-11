@@ -76,6 +76,7 @@
     "failed": 0,
     "missing": 0,
     "not_applicable": 0,
+    "pending": 0,
     "skipped": 0,
     "stale": 0,
     "verified": 4

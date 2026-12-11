@@ -6,7 +6,7 @@ An exit code of zero means only that this prototype's applicable checks passed.
 
 | Tier (first match) | Paths | Required observations |
 | --- | --- | --- |
-| High | Rust, SQL, agent code, workflow files, migration directories, Cargo manifests/lock, Dockerfile | Python lint, Build & Test, Supply chain, E2E Smoke Test |
+| High | Rust, SQL, agent/platform/web/MCP/SDK/CLI paths, workflows, migrations, Cargo manifests/lock, Docker and Compose definitions | Python lint, Build & Test, Supply chain, E2E Smoke Test |
 | Docs | Only root or docs-directory Markdown | Runtime checks not applicable to this prototype |
 | Standard | All other paths | Python lint, Build & Test, Supply chain |
 
@@ -45,8 +45,10 @@ python scripts/check_pr_evidence.py --trusted-snapshot /trusted/snapshot.json \
 python -m unittest discover -s scripts -p 'test_check_pr_evidence.py'
 ```
 
+A queued or running job has null conclusion and completion time, and remains pending.
+
 Exit codes: 0 = covered observations verified (or not applicable); 1 = valid
-report with missing, skipped, failed or stale requirements; 2 = invalid input
+report with missing, pending, skipped, failed or stale requirements; 2 = invalid input
 or candidate mismatch. Workflow/job observations older than 24 hours are stale;
 recollect metadata and rerun checks on the exact current candidate when needed.
 The [schema and synthetic examples](examples/pr-evidence/) have fixed timestamps, so use the unit tests to replay
