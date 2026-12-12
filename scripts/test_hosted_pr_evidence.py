@@ -226,6 +226,28 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate["exceptions_applied"][0]["rationale"], self.exception["rationale"])
         self.assertNotIn("Approved after reading", json.dumps(gate))
 
+    def test_configured_individual_associations(self):
+        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+            with self.subTest(association=association):
+                self.review["author_association"] = association
+                self.assertEqual(self.gate()["verdict"], "eligible")
+
+    def test_disposition_edit_or_dismissal_during_collection_is_unavailable(self):
+        for replacement in ({"state": "DISMISSED"}, {"body": "Exception withdrawn."}):
+            with self.subTest(replacement=replacement):
+                review_reads = 0
+
+                def get(key, *, replacement=replacement, **params):
+                    nonlocal review_reads
+                    if key == "pulls/380/reviews":
+                        review_reads += 1
+                        if review_reads == 2:
+                            return [self.review | replacement]
+                    return self.data[(key, params["ref"])] if "ref" in params else self.data[key]
+
+                with self.assertRaisesRegex(ValueError, "review or exception changed"):
+                    hosted(self.data, self.event, get, allowed_reviewers=frozenset({1}))
+
     def test_self_approval_by_pr_author_or_attributed_contributor_is_ignored(self):
         for who in (2, 3):
             with self.subTest(who=who):

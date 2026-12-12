@@ -73,6 +73,25 @@ def _exception(body, context, approved_at, now):
         return None
 
 
+def policy_reviews(reviews, allowed_ids, excluded_ids):
+    """Project only policy-relevant review fields for an in-memory freshness comparison."""
+    relevant = {}
+    for review in reviews:
+        user = review.get("user") or {}
+        who = user.get("id")
+        if not account_id(who) or who not in allowed_ids or who in excluded_ids:
+            continue
+        if review.get("state") not in DECISIVE:
+            continue
+        review_id = review.get("id")
+        expect(account_id(review_id) and review_id not in relevant, "invalid or duplicate review ID")
+        relevant[review_id] = (
+            who, user.get("type"), review.get("author_association"), review.get("state"),
+            review.get("submitted_at"), review.get("commit_id"), review.get("body"),
+        )
+    return relevant
+
+
 def verdict(report, *, reviews, excluded_ids, allowed_ids, now):
     """Produce a verdict; only the default-branch observer may populate these trusted inputs."""
     context = {k: report[k] for k in CONTEXT}

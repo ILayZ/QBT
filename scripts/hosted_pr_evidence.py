@@ -17,7 +17,7 @@ from collect_pr_ci_observation import (
     require_current_base,
     select_latest,
 )
-from pr_evidence_gate import contributor_ids, reviewer_ids, verdict
+from pr_evidence_gate import contributor_ids, policy_reviews, reviewer_ids, verdict
 
 # Match the required steps in the trusted CI definition, not arbitrary job names.
 TEST_STEPS = {
@@ -133,6 +133,11 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now,
     latest = select_latest(get, pr, base, head, bound)
     expect(latest is not None and (latest["id"], latest["run_attempt"], latest["status"])
            == (run["id"], run["run_attempt"], "completed"), "CI run or attempt changed during evidence collection")
+    if allowed_reviewers and observation["risk"] == "high":
+        recent_reviews = paginated(get, f"pulls/{pr}/reviews", None, max_items=1000)
+        expect(policy_reviews(review_rows, allowed_reviewers, excluded_reviewers)
+               == policy_reviews(recent_reviews, allowed_reviewers, excluded_reviewers),
+               "review or exception changed during evidence collection")
     latest_pr = get(f"pulls/{pr}")
     expect(latest_pr["state"] == "open" and pr_identity(latest_pr, repo, pr, base, head) == bound,
            "PR closed or changed during evidence collection")

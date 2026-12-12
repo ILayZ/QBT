@@ -78,7 +78,13 @@ def policy(paths):
             or filename.startswith(("compose", "docker-compose")) and filename.endswith((".yaml", ".yml"))
         )
 
-    high = any(requires_e2e(p) for p in paths)
+    # Changes to the trust implementation also require the stronger review tier.
+    evidence_controls = {
+        "scripts/check_pr_evidence.py", "scripts/collect_pr_ci_observation.py",
+        "scripts/hosted_pr_evidence.py", "scripts/pr_evidence_gate.py",
+        "docs/examples/pr-evidence/verification-evidence.schema.json",
+    }
+    high = any(requires_e2e(p) or p in evidence_controls for p in paths)
     docs = all(p.endswith(".md") and (p.startswith("docs/") or "/" not in p) for p in paths)
     if high:
         return "high", (PYTHON, BUILD, SUPPLY, E2E)

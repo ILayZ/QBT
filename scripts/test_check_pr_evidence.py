@@ -74,6 +74,18 @@ class EvidenceTest(unittest.TestCase):
                 self.assertEqual(manifest["requirements"][-1]["id"], "e2e")
                 self.assertEqual(manifest["summary"]["missing"], 1)
 
+    def test_evidence_controls_remain_high_without_any_runtime_changes(self):
+        for path in ("scripts/check_pr_evidence.py", "scripts/collect_pr_ci_observation.py",
+                     "scripts/hosted_pr_evidence.py", "scripts/pr_evidence_gate.py",
+                     "docs/examples/pr-evidence/verification-evidence.schema.json"):
+            with self.subTest(path=path):
+                snapshot = fixture([path])
+                snapshot["checks"].pop()
+                manifest = evidence.build(snapshot, **ARGS)
+                self.assertEqual(manifest["risk"], "high")
+                self.assertEqual(manifest["requirements"][-1]["id"], "e2e")
+                self.assertEqual(manifest["summary"]["missing"], 1)
+
     def test_pending_requires_null_completion_and_is_not_missing(self):
         snapshot = fixture()
         row = snapshot["checks"][-1]

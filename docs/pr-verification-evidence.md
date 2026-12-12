@@ -6,7 +6,7 @@ An exit code of zero means only that this prototype's applicable checks passed.
 
 | Tier (first match) | Paths | Required observations |
 | --- | --- | --- |
-| High | Rust, SQL, agent/platform/web/MCP/SDK/CLI paths, workflows, migrations, Cargo manifests/lock, Docker and Compose definitions | Python lint, Build & Test, Supply chain, E2E Smoke Test |
+| High | Rust, SQL, agent/platform/web/MCP/SDK/CLI paths, workflows, migrations, Cargo manifests/lock, Docker and Compose definitions, evidence controls and schema | Python lint, Build & Test, Supply chain, E2E Smoke Test |
 | Docs | Only root or docs-directory Markdown | Runtime checks not applicable to this prototype |
 | Standard | All other paths | Python lint, Build & Test, Supply chain |
 
@@ -174,14 +174,26 @@ PR text, candidate files, and self-approval cannot issue exceptions. For a
 reproducible fix, do not use an exception; the verdict stays blocked until a
 trusted paired-regression receipt is supported.
 
-This is a point-in-time evaluation on CI completion, not a live check. If a
-new review is needed after CI, rerun the entire PR CI workflow on the same
-base/head, including every required job. A consumer must independently
-revalidate review state and exception expiry and return no success for a stale
-base, newer run attempt or missing bundle. For real enforcement, use a
-separately controlled publisher such as a dedicated GitHub App that attaches a
-check to the exact tested merge SHA; require that app's check through the
-ruleset only after an approved positive and negative rehearsal. Do not treat
-a generic Actions job name as source authentication. No publisher, variable,
-ruleset, branch protection, release gate, or merge behavior is changed by
-shipping this advisory verdict.
+This is a point-in-time evaluation on CI completion, not a live check. The
+observer rereads policy-relevant reviews during collection and retains an
+unavailable receipt if they changed. An archived eligible verdict does not
+stay eligible after a later edit, dismissal, or expiry. Review changes do not
+trigger this workflow. To refresh after a review change, rerun the entire
+source PR CI workflow on the same current base/head; partial reruns cannot
+borrow jobs. If the base or head moved, obtain fresh CI for the new merge
+and a disposition bound to its new identities.
+
+For real enforcement, a separately controlled publisher such as a dedicated
+GitHub App must re-evaluate on CI and
+[review submission, edit, and dismissal events](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request_review),
+PR/head and base changes, policy changes, and deadlines. Re-fetch the live
+base/head/actual merge, latest run attempt, review identity/association,
+latest decisive review and expiry before granting success. Withdraw a
+previous positive check when its evidence is invalidated, even if the tested
+merge SHA did not change. Missing or unavailable evidence, superseded runs,
+stale reviews, and expired exceptions must never leave a passing required
+check. Attach the result to the exact tested merge SHA; require the check
+from that specific app through the ruleset only after an approved positive
+and negative rehearsal. Do not treat a generic Actions job name as source
+authentication. No publisher, variable, ruleset, branch protection, release
+gate, or merge behavior is changed by shipping this advisory verdict.
