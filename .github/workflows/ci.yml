@@ -24,6 +24,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout ${{ github.sha }}
+        shell: bash
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -48,6 +55,7 @@ jobs:
 
       - name: Test PR evidence tools offline
         run: |
+          python -m unittest discover -s scripts -p 'test_hosted_pr_evidence.py' -v
           python -m unittest discover -s scripts -p 'test_check_pr_evidence.py' -v
           python -m unittest discover -s scripts -p 'test_collect_pr_ci_observation.py' -v
 
@@ -62,6 +70,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout ${{ github.sha }}
+        shell: bash
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
 
       - name: Check Rust dependencies
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -117,6 +132,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout ${{ github.sha }}
+        shell: bash
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
 
       - name: Install system dependencies (fontconfig for plotters SVG backend)
         run: |
@@ -183,6 +205,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout ${{ github.sha }}
+        shell: bash
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
 
       - name: Install system dependencies
         run: |
