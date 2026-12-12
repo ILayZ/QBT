@@ -1,14 +1,16 @@
 import copy
+import io
 import json
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from state_parity import compare, run, scenario, verify_case
+from state_parity import compare, generated, run, scenario, unsupported_cases, verify_case
 
 
 class StateParityTests(unittest.TestCase):
@@ -74,3 +76,49 @@ class StateParityTests(unittest.TestCase):
             [bundle] = Path(tmp).iterdir()
             self.assertEqual((bundle / "outputs.jsonl").read_text(), "partial")
             self.assertEqual((bundle / "inputs.jsonl").read_text(), "inputs")
+
+    def test_valid_engine_probes_are_counted_separately_from_oracle_matches(self):
+        def fake_engine(work, cases, release):
+            expected_by_id = {c["id"]: e for c, e in generated(args)}
+            output = work / "outputs.jsonl"
+            with output.open("w") as stream:
+                for case in cases:
+                    observed_ids.append(case["id"])
+                    trace = expected_by_id.get(case["id"], {
+                        "id": case["id"], "version": case["version"], "bars": [{}] * len(case["bars"]),
+                    })
+                    print(json.dumps(trace, default=float), file=stream)
+            return output
+
+        with TemporaryDirectory() as tmp:
+            args = SimpleNamespace(next_open=1, liquidity=0, seed=0, failure_dir=Path(tmp), release=False)
+            observed_ids = []
+            with patch("state_parity.execute", side_effect=fake_engine), redirect_stdout(io.StringIO()) as summary:
+                run(args)
+            self.assertEqual(len(observed_ids), 5)
+            self.assertEqual(len(set(observed_ids)), 5)
+            self.assertIn("2 cases matched (1 frozen, 1 next-open, 0 liquidity)", summary.getvalue())
+            self.assertIn("3 unsupported by the oracle (non_hourly_bars=1, unbounded_daily_allowance=1, "
+                          "unmodeled_strategy=1), not compared", summary.getvalue())
+
+    def test_engine_error_in_unsupported_probe_fails_and_keeps_reason(self):
+        def rejecting_engine(work, cases, release):
+            consumed = list(cases)
+            supported, expected = next(generated(args))
+            probe = consumed[1]
+            self.assertEqual(consumed[0]["id"], supported["id"])
+            self.assertEqual(probe["id"], unsupported_cases()[0][1]["id"])
+            output = work / "outputs.jsonl"
+            trace_error = {"id": probe["id"], "version": probe["version"], "error": "invalid engine fixture"}
+            output.write_text(json.dumps(expected, default=float) + "\n" + json.dumps(trace_error) + "\n")
+            return output
+
+        with TemporaryDirectory() as tmp:
+            args = SimpleNamespace(next_open=0, liquidity=0, seed=0, failure_dir=Path(tmp), release=False)
+            with patch("state_parity.execute", side_effect=rejecting_engine):
+                with self.assertRaisesRegex(AssertionError, "engine rejected out-of-domain probe"):
+                    run(args)
+            [bundle] = Path(tmp).iterdir()
+            self.assertEqual(json.loads((bundle / "expected.json").read_text()), {
+                "oracle": "unsupported", "reason": "unbounded_daily_allowance",
+            })

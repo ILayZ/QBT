@@ -100,7 +100,14 @@ Run `python3 verification/reference/state_parity.py` from the repository root
 after Cargo has fetched the locked engine dependencies. The driver invokes a
 test-only Rust exporter offline. Pass `--release` to reuse a release build.
 PR CI runs both generated cohorts plus one frozen nine-bar FIFO regression.
-Nightly CI repeats the frozen case and both larger rotating cohorts.
+Nightly CI repeats the frozen case and both larger rotating cohorts. Both CI
+runs also exercise three fixed oracle-boundary probes: an unbounded daily
+allowance, 15-minute bars, and MomentumSMA. A probe must produce a valid trace
+envelope in the production exporter, but has no independent reference result.
+The summary reports these separately by reason as unsupported, never as
+matched cases. Missing traces or engine errors for probes fail the job rather
+than inflating that count. These probes are examples, not an inventory of
+every input outside the oracle’s scope.
 
 Trace version 1 records the actual portfolio, FIFO lots' fee-adjusted cost basis,
 closed-trade PnL, reserve and carried order after each open. Each close row

@@ -5,8 +5,10 @@ import json
 import os
 import shutil
 import subprocess
+from collections import Counter
 from dataclasses import asdict
 from decimal import Decimal as D
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -90,8 +92,8 @@ def execute(work, cases, release):
         for case in cases:
             print(encode(case), file=stream)
     output.unlink(missing_ok=True)
-    subprocess.run(["cargo", "test", "--offline", "--locked", *(["--release"] if release else []), "-p", "qbt-engine", "--lib",
-                    TEST, "--", "--ignored", "--exact"], cwd=ROOT, check=True,
+    subprocess.run(["cargo", "test", "--offline", "--locked", *(["--release"] if release else []),
+                    "-p", "qbt-engine", "--lib", TEST, "--", "--ignored", "--exact"], cwd=ROOT, check=True,
                    env=dict(os.environ, QBT_REFERENCE_INPUT=str(source), QBT_REFERENCE_OUTPUT=str(output)))
     return output
 
@@ -104,6 +106,24 @@ def generated(args):
     for family, count in (("next_open", args.next_open), ("liquidity", args.liquidity)):
         for seed in range(args.seed, args.seed + count):
             yield scenario(family, seed)
+
+
+def unsupported_cases():
+    """Valid engine inputs with no independent reference for these features."""
+    base, _ = scenario("next_open", 0)
+    _, bars = compare_cli.fixture(0)
+    first = bars[0].timestamp
+    return (
+        ("unbounded_daily_allowance", dict(base, id="unsupported-unbounded-daily-allowance",
+                                         budget=dict(base["budget"], daily_limit=None))),
+        ("non_hourly_bars", dict(base, id="unsupported-quarter-hour-bars",
+                                 config=dict(base["config"], timeframe="15m"),
+                                 bars=[dict(bar, timestamp=compare_cli.stamp(first + index * 900))
+                                       for index, bar in enumerate(base["bars"])])),
+        ("unmodeled_strategy", dict(base, id="unsupported-momentum-sma",
+                                    strategy={"MomentumSMA": {"lookback": 2, "buy_threshold": 0.125,
+                                                              "sell_threshold": 0.125}})),
+    )
 
 
 def replay_detail(case, expected, index, error, dest, release):
@@ -141,23 +161,54 @@ def verify_case(case, expected, actual, args):
         for index, row in enumerate(expected["bars"]):
             compare(row, actual["bars"][index], f"bar[{index}]")
     except (AssertionError, KeyError, TypeError) as error:
-        args.failure_dir.mkdir(parents=True, exist_ok=True)
-        dest = Path(mkdtemp(prefix=case["id"] + "-", dir=args.failure_dir))
-        (dest / "original.jsonl").write_text(encode(case) + "\n")
-        (dest / "expected.json").write_text(json.dumps(expected, default=str))
-        (dest / "observed.json").write_text(json.dumps(actual, default=str))
-        detail = f"{case['id']} {case['config']['execution']}: {error}; evidence {dest}"
-        if index is not None:
-            detail += "; " + replay_detail(case, expected, index, error, dest, args.release)
-        (dest / "diagnostic.txt").write_text(detail + "\n")
-        raise AssertionError(detail) from error
+        fail_case(case, expected, actual, args, error, index)
+
+
+def fail_case(case, expected, actual, args, error, index=None):
+    args.failure_dir.mkdir(parents=True, exist_ok=True)
+    dest = Path(mkdtemp(prefix=case["id"] + "-", dir=args.failure_dir))
+    (dest / "original.jsonl").write_text(encode(case) + "\n")
+    (dest / "expected.json").write_text(json.dumps(expected, default=str))
+    (dest / "observed.json").write_text(json.dumps(actual, default=str))
+    detail = f"{case['id']} {case['config']['execution']}: {error}; evidence {dest}"
+    if index is not None:
+        detail += "; " + replay_detail(case, expected, index, error, dest, args.release)
+    (dest / "diagnostic.txt").write_text(detail + "\n")
+    raise AssertionError(detail) from error
+
+
+def read_trace(stream):
+    line = stream.readline()
+    try:
+        return json.loads(line, parse_float=D) if line else None
+    except ValueError:
+        return line  # Retain malformed output in the failure bundle.
+
+
+def verify_unsupported(case, reason, actual, args):
+    # Probes still have to be accepted by the real engine; only oracle parity
+    # is unavailable. Invalid input or a broken exporter must not count here.
+    expected = {"oracle": "unsupported", "reason": reason}
+    try:
+        if isinstance(actual, dict) and actual.get("id") == case["id"] and "error" in actual:
+            raise AssertionError(f"engine rejected out-of-domain probe: {actual['error']}")
+        if not isinstance(actual, dict) or actual.keys() != {"version", "id", "bars"}:
+            raise AssertionError("invalid versioned trace envelope for out-of-domain probe")
+        compare(case["id"], actual["id"], "id")
+        compare(case["version"], actual["version"], "version")
+        if not isinstance(actual["bars"], list) or len(actual["bars"]) != len(case["bars"]):
+            raise AssertionError("trace length mismatch for out-of-domain probe")
+    except AssertionError as error:
+        fail_case(case, expected, actual, args, error)
 
 
 def run(args):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
+        probes = unsupported_cases()
         try:
-            output = execute(work, (case for case, _ in generated(args)), args.release)
+            cases = chain((case for case, _ in generated(args)), (case for _, case in probes))
+            output = execute(work, cases, args.release)
         except (OSError, subprocess.SubprocessError) as exc:
             args.failure_dir.mkdir(parents=True, exist_ok=True)
             dest = Path(mkdtemp(prefix="exporter-", dir=args.failure_dir))
@@ -165,19 +216,20 @@ def run(args):
             (dest / "diagnostic.txt").write_text(str(exc) + "\n")
             raise RuntimeError(f"state exporter failed; batch evidence {dest}") from exc
         compared = 0
+        unsupported = Counter()
         with output.open() as stream:
             for case, expected in generated(args):
-                line = stream.readline()
-                try:
-                    actual = json.loads(line, parse_float=D) if line else None
-                except ValueError:
-                    actual = line  # Retain malformed output in the failure bundle.
-                verify_case(case, expected, actual, args)
+                verify_case(case, expected, read_trace(stream), args)
                 compared += 1
+            for reason, case in probes:
+                verify_unsupported(case, reason, read_trace(stream), args)
+                unsupported[reason] += 1
             if stream.readline():
                 raise AssertionError("exporter emitted unexpected trailing case")
-        print(f"State parity v1: {compared} cases matched, {1 + args.next_open + args.liquidity - compared} skipped, "
-              f"1 frozen, {args.next_open} next-open and {args.liquidity} liquidity")
+        breakdown = ", ".join(f"{reason}={count}" for reason, count in sorted(unsupported.items()))
+        print(f"State parity v1: {compared} cases matched "
+              f"(1 frozen, {args.next_open} next-open, {args.liquidity} liquidity); "
+              f"{sum(unsupported.values())} unsupported by the oracle ({breakdown}), not compared")
 
 
 if __name__ == "__main__":
