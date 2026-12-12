@@ -115,7 +115,73 @@ branch. Rehearse on an independently reviewed Rust/agent/DB PR: retain (1) a
 positive bundle with all required jobs and (2) a failed, skipped or stale
 record that grants no positive verification for the affected requirement.
 Record the links in #372. Baseline-failing/patched-passing proof is deliberately
-marked `not_run`, not inferred from ordinary job success. Until an independently
-reviewed baseline run and exception registry exist, no exceptions apply;
-a claimed exception never changes verification. Policy enforcement, release
-gates and branch protection are unchanged.
+marked `not_run`, not inferred from ordinary job success.
+
+## High-risk policy verdict (not a required merge check)
+
+`provenance.json` includes the machine-readable `gate` verdict. `eligible`
+requires all applicable CI evidence to be verified. For a high-risk change it
+also requires an independent exact-head approval and a disposition for the
+baseline-regression requirement. A skipped, stale, failed, missing or pending
+CI requirement cannot be excepted. Missing or unavailable evidence is never
+eligible. The observation job itself stays advisory and retains rejected
+evidence for diagnosis.
+
+Maintainers can opt into testing reviewer attribution by setting the repository
+Actions variable `QBT_EVIDENCE_REVIEWER_IDS` to a JSON array of independent
+reviewers' numeric GitHub user IDs. Leaving it unset grants no approval
+authority. Eligible reviewers must be individual accounts with a
+GitHub-reported owner, member, or collaborator association. The PR author and
+GitHub-attributed commit authors/committers are excluded; incomplete or
+unattributed contributor data fails closed. For each eligible reviewer the
+latest decisive review controls; dismissed and stale approvals cannot grant
+credit, and a current changes request blocks. This is GitHub account-level
+independence, not proof of distinct humans behind credentials; do not allowlist
+shared or automation accounts. Routine approvals never substitute for a
+regression test or for CI success.
+
+If the change is not a bug fix, or the defect cannot be reproduced safely in
+this CI, an independent reviewer may attach a narrow exception to their
+submitted approval. Use a short substantive review followed by one fenced
+`qbt-evidence-exception` block at the end. Example (substitute the actual
+identifiers and dates):
+
+````markdown
+Reviewed the report-only behavior and confirmed no runtime bug is being fixed.
+
+```qbt-evidence-exception
+{
+  "schema": "qbt.pr-regression-exception.v1",
+  "repository": "ILayZ/QBT",
+  "pull_request": 380,
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+  "requirement": "baseline-regression",
+  "reason_code": "not_a_bug_fix",
+  "rationale": "Adds optional report output without correcting a runtime defect.",
+  "expires_at": "2026-12-12T12:00:00Z"
+}
+```
+````
+
+The other allowed reason is `not_reproducible_in_ci`; state why in the rationale.
+This does not mark the test as run. The exception applies solely to the
+specified repository, pull request, base, head, tested merge and requirement
+for at most 24 hours after approval. Applied exceptions keep the GitHub review
+ID, numeric reviewer ID, submission time, expiry and rationale for audit.
+PR text, candidate files, and self-approval cannot issue exceptions. For a
+reproducible fix, do not use an exception; the verdict stays blocked until a
+trusted paired-regression receipt is supported.
+
+This is a point-in-time evaluation on CI completion, not a live check. If a
+new review is needed after CI, rerun the entire PR CI workflow on the same
+base/head, including every required job. A consumer must independently
+revalidate review state and exception expiry and return no success for a stale
+base, newer run attempt or missing bundle. For real enforcement, use a
+separately controlled publisher such as a dedicated GitHub App that attaches a
+check to the exact tested merge SHA; require that app's check through the
+ruleset only after an approved positive and negative rehearsal. Do not treat
+a generic Actions job name as source authentication. No publisher, variable,
+ruleset, branch protection, release gate, or merge behavior is changed by
+shipping this advisory verdict.

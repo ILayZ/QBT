@@ -17,6 +17,7 @@ from collect_pr_ci_observation import (
     require_current_base,
     select_latest,
 )
+from pr_evidence_gate import contributor_ids, reviewer_ids, verdict
 
 # Match the required steps in the trusted CI definition, not arbitrary job names.
 TEST_STEPS = {
@@ -74,7 +75,7 @@ def checked_out(observed_job, steps):
     return match.group(1)
 
 
-def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now):
+def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now, allowed_reviewers=frozenset()):
     run, pr, base, head = source_identity(event, repo)
     expect(isinstance(observer_sha, str) and SHA.fullmatch(observer_sha), "invalid observer revision")
     source = get(f"actions/runs/{run['id']}")
@@ -115,13 +116,19 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now)
         expect(get(f"contents/{WORKFLOW}", ref=sha)["sha"] == expected_ci_blob_sha,
                "CI workflow differs from the trusted observer revision")
 
-    # Retain GitHub-reported reviewer metadata but do not grant any approval authority.
-    reviews = paginated_reviews(get, pr, head)
+    # Review bodies never enter the raw observation. Only a scoped disposition in
+    # a submitted, eligible review can contribute to the separate gate verdict.
     live_pr = get(f"pulls/{pr}")
     expect(live_pr["state"] == "open" and
            (live_pr["base"]["sha"], live_pr["head"]["sha"]) == (base, head),
            "PR closed or changed during evidence collection")
     require_current_base(get, live_pr["base"]["ref"], base)
+    excluded_reviewers = set()
+    if allowed_reviewers and observation["risk"] == "high":
+        commits = paginated(get, f"pulls/{pr}/commits", None, max_items=250)
+        excluded_reviewers = contributor_ids(live_pr, commits, head)
+    review_rows = paginated(get, f"pulls/{pr}/reviews", None, max_items=1000)
+    reviews = project_reviews(review_rows, head)
     bound = pr_identity(live_pr, repo, pr, base, head)
     latest = select_latest(get, pr, base, head, bound)
     expect(latest is not None and (latest["id"], latest["run_attempt"], latest["status"])
@@ -142,6 +149,8 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now)
                 "tested_sha": tested_sha, "changed_paths": observation["changed_paths"], "checks": checks,
                 "collected_at": observation["collected_at"]}
     report = build(snapshot, repo=repo, pr=pr, base=base, head=head, tested=tested_sha, now=now)
+    gate = verdict(report, reviews=review_rows, excluded_ids=excluded_reviewers,
+                   allowed_ids=allowed_reviewers, now=now)
     return snapshot, report, observation, {
         "schema": "qbt.hosted-ci-provenance.v1", "observer_sha": observer_sha, "workflow_blob": expected_ci_blob_sha,
         "source_run": run["id"], "source_attempt": run["run_attempt"], "source_workflow_id": run["workflow_id"],
@@ -151,12 +160,12 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now)
             "test_tools": {"status": "not_observed", "reason": "GitHub step metadata does not report tool versions"},
         },
         "baseline_regression": {"status": "not_run", "reason": "no independently reviewed baseline was provided"},
-        "exceptions_applied": [],
+        "exceptions_applied": gate["exceptions_applied"],
+        "gate": gate,
     }
 
 
-def paginated_reviews(get, pr, head):
-    reviews = paginated(get, f"pulls/{pr}/reviews", None, max_items=1000)
+def project_reviews(reviews, head):
     return [
         {"review_id": row["id"], "reviewer": row["user"]["login"], "reviewer_id": row["user"]["id"],
          "state": row["state"], "commit_sha": row["commit_id"], "submitted_at": row["submitted_at"]}
@@ -223,6 +232,7 @@ def main():
         snapshot, report, observation, provenance = collect_hosted(
             get, event=event, repo=repo, expected_ci_blob_sha=workflow_blob(Path(WORKFLOW)),
             observer_sha=sha, now=datetime.now(timezone.utc),
+            allowed_reviewers=reviewer_ids(os.environ.get("QBT_EVIDENCE_REVIEWER_IDS", "")),
         )
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
         # Only fixed codes and numeric/hash identifiers are retained, never exception contents.
@@ -231,7 +241,7 @@ def main():
         (directory / "unavailable.json").write_text(canonical({
             "schema": "qbt.hosted-ci-unavailable.v1", **hint, "phase": phase, "reason": code,
         }), encoding="utf-8")
-        summary = "evidence unavailable; see retained diagnostic."
+        summary = "gate blocked; evidence unavailable; see retained diagnostic."
     else:
         if snapshot is None:
             output = (("not-applicable", {
@@ -240,11 +250,15 @@ def main():
                 "changed_paths": observation["changed_paths"], "tested_sha": None,
                 "reason": "only root or docs-directory Markdown changed",
             }),)
-            summary = "runtime evidence not applicable (documentation only)."
+            summary = "gate not applicable (documentation only)."
         else:
             output = (("trusted-snapshot", snapshot), ("verification-evidence", report),
                       ("github-pr-observation", observation), ("provenance", provenance))
+            gate = provenance["gate"]
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
+            summary += f"; gate {gate['verdict']}"
+            if gate["blockers"]:
+                summary += " (" + ", ".join(gate["blockers"]) + ")"
         for name, value in output:
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"

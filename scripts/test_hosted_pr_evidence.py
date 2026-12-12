@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from check_pr_evidence import build
 from hosted_pr_evidence import TEST_STEPS, WORKFLOW, collect_hosted, main
+from pr_evidence_gate import EXCEPTION, MARKER, reviewer_ids
 from test_collect_pr_ci_observation import ARGS, BASE, HEAD, REPO, setup
 
 MERGE = "c" * 40
@@ -43,12 +44,13 @@ def make_fixture():
     return data, {"action": "completed", "repository": REPO, "workflow_run": copy.deepcopy(run)}
 
 
-def hosted(data, event, get=None):
+def hosted(data, event, get=None, *, allowed_reviewers=frozenset()):
     if get is None:
         def get(key, **params):
             return data[(key, params["ref"])] if "ref" in params else data[key]
     return collect_hosted(get, event=event, repo=ARGS["repo"],
-                          expected_ci_blob_sha=WORKFLOW_BLOB, observer_sha=OBSERVER, now=ARGS["now"])
+                          expected_ci_blob_sha=WORKFLOW_BLOB, observer_sha=OBSERVER, now=ARGS["now"],
+                          allowed_reviewers=allowed_reviewers)
 
 
 class HostedEvidenceTest(unittest.TestCase):
@@ -63,6 +65,7 @@ class HostedEvidenceTest(unittest.TestCase):
         self.assertEqual(provenance["reviews"][0]["reviewer"], "reviewer")
         self.assertEqual(provenance["baseline_regression"]["status"], "not_run")
         self.assertEqual(provenance["exceptions_applied"], [])
+        self.assertEqual(provenance["gate"]["blockers"], ["baseline-regression", "independent-review"])
 
     def test_wrong_workflow_bytes_or_modified_workflow_are_not_evidence(self):
         for ref in (BASE, MERGE, None):
@@ -188,6 +191,114 @@ class HostedEvidenceTest(unittest.TestCase):
         _, report, _, _ = hosted(data, event)
         self.assertEqual(report["summary"]["failed"], 1)
         self.assertEqual(report["summary"]["missing"], 1)
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        self.data, self.event = make_fixture()
+        self.data["pulls/380"].update(user={"id": 2}, commits=1)
+        self.data["pulls/380/commits"] = [{"sha": HEAD, "author": {"id": 2}, "committer": {"id": 3}}]
+        self.review = self.data["pulls/380/reviews"][0]
+        self.review["user"]["type"] = "User"
+        self.review["author_association"] = "MEMBER"
+        self.exception = {
+            "schema": EXCEPTION, "repository": ARGS["repo"], "pull_request": 380,
+            "base_sha": BASE, "head_sha": HEAD, "tested_sha": MERGE,
+            "requirement": "baseline-regression", "reason_code": "not_a_bug_fix",
+            "rationale": "Adds optional report output without correcting a runtime defect.",
+            "expires_at": "2026-12-12T12:00:00Z",
+        }
+        self.set_approval()
+
+    def set_approval(self):
+        self.review["body"] = "Approved after reading the patch." + MARKER + json.dumps(self.exception) + "\n```"
+
+    def gate(self, allowed=frozenset({1})):
+        _, _, _, provenance = hosted(self.data, self.event, allowed_reviewers=allowed)
+        return provenance["gate"]
+
+    def test_exact_scoped_exception_receipt(self):
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "eligible")
+        self.assertEqual(gate["blockers"], [])
+        self.assertEqual(gate["exceptions_applied"][0]["review_id"], 123)
+        self.assertEqual(gate["exceptions_applied"][0]["reviewer_id"], 1)
+        self.assertEqual(gate["exceptions_applied"][0]["rationale"], self.exception["rationale"])
+        self.assertNotIn("Approved after reading", json.dumps(gate))
+
+    def test_self_approval_by_pr_author_or_attributed_contributor_is_ignored(self):
+        for who in (2, 3):
+            with self.subTest(who=who):
+                self.review["user"]["id"] = who
+                gate = self.gate(frozenset({who}))
+                self.assertEqual(gate["blockers"], ["baseline-regression", "independent-review"])
+                self.assertEqual(gate["exceptions_applied"], [])
+
+    def test_bot_and_unconfigured_identity_cannot_approve(self):
+        self.assertEqual(self.gate(frozenset())["verdict"], "blocked")
+        self.review["user"]["type"] = "Bot"
+        self.assertEqual(self.gate()["verdict"], "blocked")
+        self.review["user"]["type"] = "User"
+        self.review["author_association"] = "NONE"
+        self.assertEqual(self.gate()["verdict"], "blocked")
+
+    def test_changes_requested_and_dismissal_supersede_approval(self):
+        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+            with self.subTest(state=state):
+                latest = self.review | {"id": 124, "state": state, "submitted_at": "2026-12-12T00:00:00Z"}
+                self.data["pulls/380/reviews"] = [latest, self.review]
+                gate = self.gate()
+                self.assertEqual(gate["verdict"], "blocked")
+                self.assertEqual(gate["exceptions_applied"], [])
+                self.assertIn("independent-review", gate["blockers"])
+                self.assertEqual("changes-requested" in gate["blockers"], state == "CHANGES_REQUESTED")
+
+    def test_plain_review_is_not_regression_evidence(self):
+        self.review["body"] = "LGTM"
+        self.assertEqual(self.gate()["blockers"], ["baseline-regression"])
+
+    def test_wrong_binding_including_expired_exception_cannot_pass(self):
+        for key, value in {
+            "repository": "other/repo", "pull_request": 381, "base_sha": HEAD, "head_sha": BASE,
+            "tested_sha": HEAD, "requirement": "e2e", "reason_code": "other",
+            "expires_at": "2026-12-12T00:00:00Z", "rationale": " ",
+        }.items():
+            with self.subTest(key=key):
+                original = self.exception[key]
+                self.exception[key] = value
+                self.set_approval()
+                self.assertEqual(self.gate()["blockers"], ["baseline-regression"])
+                self.exception[key] = original
+
+    def test_old_approval_is_rejected(self):
+        self.review["commit_id"] = BASE
+        self.assertEqual(self.gate()["blockers"], ["baseline-regression", "independent-review"])
+
+    def test_skipped_or_failed_check_cannot_be_waived(self):
+        job = self.data["actions/runs/30/attempts/2/jobs"]["jobs"][0]
+        for state in ("skipped", "failure"):
+            with self.subTest(state=state):
+                job["conclusion"] = state
+                gate = self.gate()
+                self.assertEqual(gate["verdict"], "blocked")
+                self.assertTrue(gate["blockers"])
+                self.assertEqual(gate["exceptions_applied"], [])
+
+    def test_incomplete_or_unattributed_commit_metadata_denied(self):
+        self.data["pulls/380"]["commits"] = 2
+        with self.assertRaisesRegex(ValueError, "incomplete contributor"):
+            self.gate()
+        self.data["pulls/380"]["commits"] = 1
+        self.data["pulls/380/commits"][0]["author"] = None
+        with self.assertRaisesRegex(ValueError, "unattributed PR contributor"):
+            self.gate()
+
+    def test_reviewer_configuration_is_bounded_and_typed(self):
+        self.assertEqual(reviewer_ids(""), frozenset())
+        self.assertEqual(reviewer_ids("[1, 2]"), frozenset({1, 2}))
+        for invalid in ("[0]", "[true]", "[1, 1]", '{"id":1}', "abc", "[" + ",".join(["1"] * 33) + "]"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                reviewer_ids(invalid)
 
 
 if __name__ == "__main__":
