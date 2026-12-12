@@ -76,6 +76,24 @@ fn trace(case: Case) -> Result<Value> {
     Ok(json!({"version":1,"id":case.id,"bars":rows}))
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
+}
+
+#[test]
+fn panic_message_keeps_str_and_string_payloads() {
+    let literal = std::panic::catch_unwind(|| panic!("literal boom")).unwrap_err();
+    assert_eq!(panic_message(&*literal), "literal boom");
+    let formatted = std::panic::catch_unwind(|| panic!("case {} failed", 7)).unwrap_err();
+    assert_eq!(panic_message(&*formatted), "case 7 failed");
+    let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8)).unwrap_err();
+    assert_eq!(panic_message(&*other), "non-string panic payload");
+}
+
 #[test]
 #[ignore = "invoked by verification/reference/state_parity.py with generated inputs"]
 fn export_engine_reference_states() -> Result<()> {
@@ -87,7 +105,7 @@ fn export_engine_reference_states() -> Result<()> {
         let result = match std::panic::catch_unwind(|| trace(case)) {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => json!({"version": 1, "id": id, "error": format!("{err:#}")}),
-            Err(_) => json!({"version": 1, "id": id, "error": "engine panicked"}),
+            Err(payload) => json!({"version": 1, "id": id, "error": format!("engine panicked: {}", panic_message(&*payload))}),
         };
         serde_json::to_writer(&mut out, &result)?;
         writeln!(out)?;

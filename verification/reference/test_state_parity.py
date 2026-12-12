@@ -36,10 +36,10 @@ class StateParityTests(unittest.TestCase):
 
     def test_engine_error_keeps_case_id_and_inputs(self):
         case, expected = scenario("next_open", 6)
-        actual = {"version": 1, "id": case["id"], "error": "engine panicked"}
+        actual = {"version": 1, "id": case["id"], "error": "engine panicked: boom"}
         with TemporaryDirectory() as tmp:
             args = SimpleNamespace(failure_dir=Path(tmp))
-            with self.assertRaisesRegex(AssertionError, "next_open-6.*engine panicked"):
+            with self.assertRaisesRegex(AssertionError, "next_open-6.*engine panicked: boom"):
                 verify_case(case, expected, actual, args)
             [bundle] = Path(tmp).iterdir()
             self.assertEqual(json.loads((bundle / "observed.json").read_text()), actual)
