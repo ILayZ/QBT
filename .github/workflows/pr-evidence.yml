@@ -26,6 +26,7 @@ jobs:
       - name: Collect and validate evidence without running PR code
         env:
           QBT_OBSERVER_SHA: ${{ github.workflow_sha }}
+          QBT_EVIDENCE_REVIEWER_IDS: ${{ vars.QBT_EVIDENCE_REVIEWER_IDS }}
         run: |
           output="$(mktemp -d "$RUNNER_TEMP/qbt-pr-evidence.XXXXXX")"
           echo "QBT_EVIDENCE_DIR=$output" >> "$GITHUB_ENV"
