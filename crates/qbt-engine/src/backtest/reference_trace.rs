@@ -92,6 +92,7 @@ fn panic_message_keeps_str_and_string_payloads() {
     assert_eq!(panic_message(&*formatted), "case 7 failed");
     let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8)).unwrap_err();
     assert_eq!(panic_message(&*other), "non-string panic payload");
+    assert_eq!(panic_message(&false), "deliberately wrong rehearsal expectation");
 }
 
 #[test]
