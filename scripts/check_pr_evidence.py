@@ -117,8 +117,10 @@ def build(snapshot, *, repo, pr, base, head, tested, now):
         expect(type(row["id"]) is int and row["id"] > 0 and row["id"] not in ids, "invalid or duplicate check ID")
         ids.add(row["id"])
         expect(all(text(row[k]) for k in ("workflow", "name", "app")), "invalid check source")
-        expect(row["app"] == "github-actions" and row["tested_sha"] == tested, "untrusted app or wrong check SHA")
         outcome = row["conclusion"]
+        unmeasured = row["tested_sha"] is None and (outcome is None or outcome == "skipped")
+        expect(row["app"] == "github-actions" and (row["tested_sha"] == tested or unmeasured),
+               "untrusted app or wrong check SHA")
         if outcome is None:
             expect(row["completed_at"] is None, "pending check has a completion time")
         else:
@@ -127,7 +129,8 @@ def build(snapshot, *, repo, pr, base, head, tested, now):
         artifact = row["artifact_id"]
         digest = row["artifact_sha256"]
         expect((artifact is None and digest is None) or (
-            type(artifact) is int and artifact > 0 and isinstance(digest, str) and DIGEST.fullmatch(digest)
+            not unmeasured and type(artifact) is int and artifact > 0
+            and isinstance(digest, str) and DIGEST.fullmatch(digest)
         ), "invalid artifact identity/digest")
         key = (row["workflow"], row["name"])
         expect(key not in by_key, "ambiguous duplicate workflow/job; collect the latest attempt only")

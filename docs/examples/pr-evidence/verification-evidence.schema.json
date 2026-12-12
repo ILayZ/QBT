@@ -82,6 +82,31 @@
                         }
                       }
                     ]
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "tested_sha": {
+                          "type": "null"
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "conclusion": {
+                          "enum": [
+                            null,
+                            "skipped"
+                          ]
+                        },
+                        "artifact_id": {
+                          "type": "null"
+                        },
+                        "artifact_sha256": {
+                          "type": "null"
+                        }
+                      }
+                    }
                   }
                 ],
                 "properties": {
@@ -143,9 +168,16 @@
                     "type": "string"
                   },
                   "tested_sha": {
-                    "minLength": 1,
-                    "pattern": "^[0-9a-f]{40}$",
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "minLength": 1,
+                        "pattern": "^[0-9a-f]{40}$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "workflow": {
                     "minLength": 1,
