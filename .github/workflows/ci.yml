@@ -46,6 +46,11 @@ jobs:
       - name: Rehearse release publication offline
         run: python -m unittest discover -s scripts -p 'test_release_publication.py'
 
+      - name: Test PR evidence tools offline
+        run: |
+          python -m unittest discover -s scripts -p 'test_check_pr_evidence.py' -v
+          python -m unittest discover -s scripts -p 'test_collect_pr_ci_observation.py' -v
+
       - name: Test offline agent replay
         run: |
           python -m unittest discover -s apps/agents/tests -v

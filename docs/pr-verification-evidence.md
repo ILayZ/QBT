@@ -56,6 +56,10 @@ them at their fixture time rather than attempting to use them as live evidence.
 
 ## Rollout and gaps
 
+The [read-only GitHub collector](pr-ci-observation.md) can report the exact
+PR head and Actions attempt as a separate observation. It is not a trusted
+tested-tree snapshot.
+
 First review the contract offline, then add a trusted read-only GitHub metadata
 collector and retain manifests in observe-only CI. Exercise a genuine PR and
 negative cases before proposing any enforcement. Check workflow identity/version,
