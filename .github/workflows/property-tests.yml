@@ -56,6 +56,7 @@ jobs:
           export QBT_REFERENCE_CLI_SOURCE_SHA="$(git rev-parse HEAD)"
           seed=$(( $(date -u +%s) / 86400 * 2048 ))
           echo "Starting differential seed $seed"
+          python3 verification/reference/state_parity.py --release --seed "$seed" --next-open 2048 --liquidity 512
           python3 verification/reference/compare_cli.py target/release/qbt --seed "$seed" --cases 2048
           python3 verification/reference/compare_liquidity.py target/release/qbt --case "$seed" --cases 512
 

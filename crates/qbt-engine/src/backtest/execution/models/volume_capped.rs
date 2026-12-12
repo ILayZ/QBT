@@ -186,6 +186,22 @@ impl ExecutionModel for VolumeCappedExecution {
         Ok(open.outcome)
     }
 
+    #[cfg(test)]
+    fn reference_pending(&self) -> Option<(&'static str, i64, f64, u32)> {
+        self.pending.as_ref().map(|pending| {
+            let remaining = match pending.order {
+                Order::Buy(n) | Order::SellQuantity(n) => n,
+                Order::SellNotional(_) => unreachable!("carried sells store quantity"),
+            };
+            (
+                pending.order.side(),
+                pending.signal_time.timestamp(),
+                remaining,
+                pending.attempts_left,
+            )
+        })
+    }
+
     fn reserve(&self) -> f64 {
         self.next_open.reserve()
     }
