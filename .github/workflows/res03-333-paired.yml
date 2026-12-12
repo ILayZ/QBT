@@ -1,0 +1,59 @@
+name: RES-03 paired regression evidence
+on:
+  push:
+    branches: [evidence/res03-333-paired]
+    paths: [.github/workflows/res03-333-paired.yml]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASELINE: d25ba1b5add9cf31a7703008b5b3002a4c45468f
+      PATCHED: 247d7cddbe202ebd66e76c75595511fe0b03a57b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Run the identical offline regression against both full commits
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$PATCHED^1")" = "$BASELINE"
+          git diff --exit-code "$BASELINE" "$PATCHED" -- apps/mcp/requirements.lock
+          mkdir results
+          cp docs/evidence/res03-333-search-snapshot.py results/probe.py
+          git show "$BASELINE:apps/mcp/requirements.lock" > results/requirements.lock
+          git archive "$BASELINE" apps/mcp | tar -xf - -C "$(mkdir -p baseline && cd baseline && pwd)"
+          git archive "$PATCHED" apps/mcp | tar -xf - -C "$(mkdir -p patched && cd patched && pwd)"
+          python -m pip install --require-hashes -r results/requirements.lock
+          got_baseline=0
+          python results/probe.py baseline/apps/mcp/qbt_mcp.py > results/baseline.log 2>&1 || got_baseline=$?
+          got_patched=0
+          python results/probe.py patched/apps/mcp/qbt_mcp.py > results/patched.log 2>&1 || got_patched=$?
+          printf 'repository=%s\nworkflow_commit=%s\nrun_id=%s\nattempt=%s\nbaseline=%s\npatched=%s\nbaseline_exit=%s\npatched_exit=%s\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$BASELINE" "$PATCHED" "$got_baseline" "$got_patched" > results/receipt.txt
+          python -V >> results/receipt.txt
+          sha256sum results/probe.py results/requirements.lock results/baseline.log results/patched.log \
+            baseline/apps/mcp/qbt_mcp.py patched/apps/mcp/qbt_mcp.py >> results/receipt.txt
+          cat results/receipt.txt results/baseline.log results/patched.log
+          test "$got_baseline" = 1
+          grep -Fx 'AssertionError: QBT-333: search snapshot incorrectly requires manifest' results/baseline.log
+          grep -Fx 'FAILED (failures=1)' results/baseline.log
+          test "$got_patched" = 0
+          grep -Fx 'OK' results/patched.log
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: res03-qbt333-paired-evidence
+          path: results/
+          if-no-files-found: error
+          retention-days: 90
