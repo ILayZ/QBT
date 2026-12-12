@@ -246,6 +246,9 @@ def main():
                       ("github-pr-observation", observation), ("provenance", provenance))
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
         for name, value in output:
+            # False positive: this output is projected from the anonymous public GitHub API.
+            # The observer reads no token and retains neither headers, bodies nor exception text.
+            # codeql[py/clear-text-storage-sensitive-data]
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"
     print(line)
