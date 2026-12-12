@@ -109,6 +109,11 @@ observed with the final causal prefix and account, without executing an extra
 open. For the supported domain, the engine and Decimal reference must agree on
 cash, position, closing equity, realized/unrealized PnL, reserve, every fee and
 fill, carry side/origin/remaining size/retries, and the end-of-data decision.
+In the 1,000 buy-only DCA/DipDCA cases, realized PnL stays zero, the carry
+queue stays empty, and unrealized PnL equals equity less starting capital.
+These cases check daily allowance indirectly through fills and skip reasons;
+the internal spent counter is outside the comparison. The 256 liquidity cases
+and frozen FIFO regression exercise sales, realized lot PnL and carry transitions.
 Intermediate ledger rows report post-event cash. FIFO state and the carry queue
 are sampled after the entire open finishes processing. Numeric tolerances match
 the CLI tests. Event counts, UTC times, sides, statuses and retry counts are exact.

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import asdict
 from decimal import Decimal as D
@@ -105,9 +106,32 @@ def generated(args):
             yield scenario(family, seed)
 
 
+def replay_detail(case, expected, index, error, dest, release):
+    prefix = dict(case, bars=case["bars"][:index + 1])
+    try:
+        replay = json.loads(execute(dest.resolve(), [prefix], release).read_text(), parse_float=D)
+        compare(expected["id"], replay["id"], "id")
+        compare(expected["version"], replay["version"], "version")
+        if "error" in replay:
+            return f"prefix replay failed: {replay['error']}"
+        if len(replay["bars"]) != index + 1:
+            return "prefix replay failed: unexpected trace length"
+        for i, observed in enumerate(replay["bars"]):
+            compare(expected["bars"][i], observed, f"bar[{i}]")
+    except AssertionError as repeated:
+        if str(repeated) == str(error):
+            return f"reproduced on first divergent prefix ({index + 1} bars)"
+        return f"prefix produced a different mismatch: {repeated}"
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
+        return f"prefix replay failed: {type(exc).__name__}: {exc}"
+    return "prefix matched; full-run divergence was not reproduced (possible future-bar dependence)"
+
+
 def verify_case(case, expected, actual, args):
     index = None
     try:
+        if isinstance(actual, dict) and actual.get("id") == case["id"] and "error" in actual:
+            raise AssertionError(f"engine failed: {actual['error']}")
         if not isinstance(actual, dict) or actual.keys() != expected.keys():
             raise AssertionError("invalid versioned trace envelope")
         compare(expected["id"], actual["id"], "id")
@@ -124,20 +148,22 @@ def verify_case(case, expected, actual, args):
         (dest / "observed.json").write_text(json.dumps(actual, default=str))
         detail = f"{case['id']} {case['config']['execution']}: {error}; evidence {dest}"
         if index is not None:
-            prefix = dict(case, bars=case["bars"][:index + 1])
-            replay = json.loads(execute(dest.resolve(), [prefix], args.release).read_text(), parse_float=D)
-            try:
-                compare(row, replay["bars"][-1], f"bar[{index}]")
-            except AssertionError as repeated:
-                if str(repeated) == str(error):
-                    detail += f"; reproduced on first divergent prefix ({index + 1} bars)"
+            detail += "; " + replay_detail(case, expected, index, error, dest, args.release)
+        (dest / "diagnostic.txt").write_text(detail + "\n")
         raise AssertionError(detail) from error
 
 
 def run(args):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        output = execute(work, (case for case, _ in generated(args)), args.release)
+        try:
+            output = execute(work, (case for case, _ in generated(args)), args.release)
+        except (OSError, subprocess.SubprocessError) as exc:
+            args.failure_dir.mkdir(parents=True, exist_ok=True)
+            dest = Path(mkdtemp(prefix="exporter-", dir=args.failure_dir))
+            shutil.copytree(work, dest, dirs_exist_ok=True)
+            (dest / "diagnostic.txt").write_text(str(exc) + "\n")
+            raise RuntimeError(f"state exporter failed; batch evidence {dest}") from exc
         compared = 0
         with output.open() as stream:
             for case, expected in generated(args):
