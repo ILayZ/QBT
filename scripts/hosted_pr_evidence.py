@@ -74,7 +74,7 @@ def checked_out(observed_job, steps):
     return match.group(1)
 
 
-def collect_hosted(get, *, event, repo, trusted_blob, observer_sha, now):
+def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now):
     run, pr, base, head = source_identity(event, repo)
     expect(isinstance(observer_sha, str) and SHA.fullmatch(observer_sha), "invalid observer revision")
     source = get(f"actions/runs/{run['id']}")
@@ -112,7 +112,7 @@ def collect_hosted(get, *, event, repo, trusted_blob, observer_sha, now):
     expect(commit["sha"] == tested_sha and [p["sha"] for p in commit["parents"]] == [base, head],
            "tested checkout is not the exact base/head merge commit")
     for sha in (base, tested_sha):
-        expect(get(f"contents/{WORKFLOW}", ref=sha)["sha"] == trusted_blob,
+        expect(get(f"contents/{WORKFLOW}", ref=sha)["sha"] == expected_ci_blob_sha,
                "CI workflow differs from the trusted observer revision")
 
     # Retain GitHub-reported reviewer metadata but do not grant any approval authority.
@@ -143,7 +143,7 @@ def collect_hosted(get, *, event, repo, trusted_blob, observer_sha, now):
                 "collected_at": observation["collected_at"]}
     report = build(snapshot, repo=repo, pr=pr, base=base, head=head, tested=tested_sha, now=now)
     return snapshot, report, observation, {
-        "schema": "qbt.hosted-ci-provenance.v1", "observer_sha": observer_sha, "workflow_blob": trusted_blob,
+        "schema": "qbt.hosted-ci-provenance.v1", "observer_sha": observer_sha, "workflow_blob": expected_ci_blob_sha,
         "source_run": run["id"], "source_attempt": run["run_attempt"], "source_workflow_id": run["workflow_id"],
         "tested_sha": tested_sha, "reviews": reviews,
         "tool_versions": {
@@ -221,7 +221,7 @@ def main():
             return getter(endpoint, **params)
 
         snapshot, report, observation, provenance = collect_hosted(
-            get, event=event, repo=repo, trusted_blob=workflow_blob(Path(WORKFLOW)),
+            get, event=event, repo=repo, expected_ci_blob_sha=workflow_blob(Path(WORKFLOW)),
             observer_sha=sha, now=datetime.now(timezone.utc),
         )
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -246,9 +246,6 @@ def main():
                       ("github-pr-observation", observation), ("provenance", provenance))
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
         for name, value in output:
-            # False positive: this output is projected from the anonymous public GitHub API.
-            # The observer reads no token and retains neither headers, bodies nor exception text.
-            # codeql[py/clear-text-storage-sensitive-data]
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"
     print(line)

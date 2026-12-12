@@ -48,7 +48,7 @@ def hosted(data, event, get=None):
         def get(key, **params):
             return data[(key, params["ref"])] if "ref" in params else data[key]
     return collect_hosted(get, event=event, repo=ARGS["repo"],
-                          trusted_blob=WORKFLOW_BLOB, observer_sha=OBSERVER, now=ARGS["now"])
+                          expected_ci_blob_sha=WORKFLOW_BLOB, observer_sha=OBSERVER, now=ARGS["now"])
 
 
 class HostedEvidenceTest(unittest.TestCase):
