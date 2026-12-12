@@ -4,17 +4,27 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 
 from check_pr_evidence import SHA, SNAPSHOT, build, canonical, expect, identity, strict_load, text
-from collect_pr_ci_observation import WORKFLOW, collect, github_getter, paginated, require_current_base
+from collect_pr_ci_observation import (
+    WORKFLOW,
+    collect,
+    github_getter,
+    paginated,
+    pr_identity,
+    require_current_base,
+    select_latest,
+)
 
 # Match the required steps in the trusted CI definition, not arbitrary job names.
 TEST_STEPS = {
     "Python lint": ("Check Python", "Test PR evidence tools offline", "Test offline agent replay"),
     "Supply chain": ("Check Rust dependencies", "Check workflow pins and lock coverage",
                      "Audit locked Python dependencies"),
-    "Build & Test": ("Build", "Run tests", "Save CLI for E2E"),
+    "Build & Test": ("Build", "Run tests", "Compare private engine states with the Decimal reference",
+                     "Save CLI for E2E"),
     "E2E Smoke Test": ("Download CLI from Build & Test", "Run E2E script",
                       "Compare next-open reference with the built CLI",
                       "Verify paper-agent execution with disposable PostgreSQL",
@@ -86,12 +96,14 @@ def collect_hosted(get, *, event, repo, trusted_blob, observer_sha, now):
 
     observation = collect(record, repo=repo, pr=pr, base=base, head=head, now=now)
     expect(not observation["ci_definition_changed"], "candidate changes the CI definition")
+    if observation["risk"] == "docs":
+        return None, None, observation, None
     selected = observation["run"]
     expect(selected is not None and (selected["id"], selected["attempt"]) == (run["id"], run["run_attempt"]),
            "event is not the latest matching CI attempt, or no runtime jobs apply")
     tested = set()
     for row in observation["requirements"]:
-        if row["job"] is not None and row["status"] not in ("pending", "skipped"):
+        if row["job"] is not None and row["job"]["conclusion"] not in (None, "skipped"):
             j = row["job"]
             tested.add(checked_out(j, raw_jobs[j["job_id"]]["steps"]))
     expect(len(tested) == 1, "no single verified merge checkout was observed")
@@ -110,15 +122,21 @@ def collect_hosted(get, *, event, repo, trusted_blob, observer_sha, now):
            (live_pr["base"]["sha"], live_pr["head"]["sha"]) == (base, head),
            "PR closed or changed during evidence collection")
     require_current_base(get, live_pr["base"]["ref"], base)
-    live_run = get(f"actions/runs/{run['id']}")
-    expect(live_run["run_attempt"] == run["run_attempt"] and live_run["status"] == "completed",
-           "CI attempt changed during evidence collection")
+    bound = pr_identity(live_pr, repo, pr, base, head)
+    latest = select_latest(get, pr, base, head, bound)
+    expect(latest is not None and (latest["id"], latest["run_attempt"], latest["status"])
+           == (run["id"], run["run_attempt"], "completed"), "CI run or attempt changed during evidence collection")
+    latest_pr = get(f"pulls/{pr}")
+    expect(latest_pr["state"] == "open" and pr_identity(latest_pr, repo, pr, base, head) == bound,
+           "PR closed or changed during evidence collection")
+    require_current_base(get, bound[2], base)
     checks = [
         {"id": j["job_id"], "workflow": WORKFLOW, "name": j["name"], "app": "github-actions",
-         "tested_sha": tested_sha, "conclusion": j["conclusion"], "completed_at": j["completed_at"],
+         "tested_sha": None if j["conclusion"] in (None, "skipped") else tested_sha,
+         "conclusion": j["conclusion"], "completed_at": j["completed_at"],
          "artifact_id": None, "artifact_sha256": None}
         for row in observation["requirements"]
-        if (j := row["job"]) is not None and row["status"] not in ("pending", "skipped")
+        if (j := row["job"]) is not None
     ]
     snapshot = {"schema": SNAPSHOT, "repository": repo, "pull_request": pr, "base_sha": base, "head_sha": head,
                 "tested_sha": tested_sha, "changed_paths": observation["changed_paths"], "checks": checks,
@@ -148,37 +166,94 @@ def paginated_reviews(get, pr, head):
     ]
 
 
+def event_hint(event):
+    """Identifiers only; never retain unvalidated event strings."""
+    run = event.get("workflow_run") if isinstance(event, dict) else None
+    run = run if isinstance(run, dict) else {}
+    prs = run.get("pull_requests")
+    pr = prs[0] if isinstance(prs, list) and len(prs) == 1 and isinstance(prs[0], dict) else {}
+    head = run.get("head_sha")
+
+    def positive(value):
+        return value if type(value) is int and 0 < value < 2**63 else None
+
+    return {"source_run": positive(run.get("id")), "source_attempt": positive(run.get("run_attempt")),
+            "head_sha": head if isinstance(head, str) and SHA.fullmatch(head) else None,
+            "pull_request": positive(pr.get("number"))}
+
+
+def source_label(hint):
+    pr, run, attempt, head = (hint[k] for k in ("pull_request", "source_run", "source_attempt", "head_sha"))
+    return f"PR #{pr or 'unknown'} · source run {run or 'unknown'}/{attempt or 'unknown'} · {head or 'unknown head'}"
+
+
 def main():
     directory = Path(sys.argv[1])
-    directory.mkdir(mode=0o700, exist_ok=False)
     try:
-        # No tokens or workflow payload values are interpolated into shell commands.
+        # The workflow supplies a fresh, private mktemp directory. Never overwrite an existing bundle.
+        directory.mkdir(mode=0o700, exist_ok=True)
+        expect(not directory.is_symlink() and not any(directory.iterdir()), "output directory must be empty")
+    except (OSError, ValueError):
+        print("RES-03 advisory: cannot prepare evidence output directory.", file=sys.stderr)
+        return 2
+
+    hint = event_hint(None)
+    phase = "event"
+    try:
         repo = os.environ["GITHUB_REPOSITORY"]
         event = strict_load(Path(os.environ["GITHUB_EVENT_PATH"]))
+        hint = event_hint(event)
         sha = os.environ["QBT_OBSERVER_SHA"]
+        expect(repo.lower() == "ilayz/qbt", "observer is scoped to the public QBT repository")
+        # No Actions token, credential, cache, artifact download or raw API data in the observer.
+        getter = github_getter(repo)
+
+        def get(endpoint, **params):
+            nonlocal phase
+            if endpoint.startswith("actions/"):
+                phase = "actions_metadata"
+            elif endpoint.startswith("pulls/"):
+                phase = "pull_request_metadata"
+            elif endpoint.startswith("contents/"):
+                phase = "workflow_definition"
+            else:
+                phase = "git_identity"
+            return getter(endpoint, **params)
+
         snapshot, report, observation, provenance = collect_hosted(
-            github_getter(repo, os.environ["GH_TOKEN"]), event=event, repo=repo,
-            trusted_blob=workflow_blob(Path(WORKFLOW)), observer_sha=sha, now=datetime.now(timezone.utc),
+            get, event=event, repo=repo, trusted_blob=workflow_blob(Path(WORKFLOW)),
+            observer_sha=sha, now=datetime.now(timezone.utc),
         )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        # The unavailable receipt must never look like a verification manifest.
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        # Only fixed codes and numeric/hash identifiers are retained, never exception contents.
+        code = ("transport_error" if isinstance(exc, (OSError, HTTPException))
+                else "invalid_or_unavailable_metadata")
         (directory / "unavailable.json").write_text(canonical({
-            "schema": "qbt.hosted-ci-unavailable.v1", "reason": reason,
+            "schema": "qbt.hosted-ci-unavailable.v1", **hint, "phase": phase, "reason": code,
         }), encoding="utf-8")
-        summary = "RES-03 advisory: evidence unavailable; see retained diagnostic."
+        summary = "evidence unavailable; see retained diagnostic."
     else:
-        for name, value in (("trusted-snapshot", snapshot), ("verification-evidence", report),
-                            ("github-pr-observation", observation), ("provenance", provenance)):
+        if snapshot is None:
+            output = (("not-applicable", {
+                "schema": "qbt.hosted-ci-not-applicable.v1", **hint,
+                "repository": repo, "base_sha": observation["base_sha"],
+                "changed_paths": observation["changed_paths"], "tested_sha": None,
+                "reason": "only root or docs-directory Markdown changed",
+            }),)
+            summary = "runtime evidence not applicable (documentation only)."
+        else:
+            output = (("trusted-snapshot", snapshot), ("verification-evidence", report),
+                      ("github-pr-observation", observation), ("provenance", provenance))
+            summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
+        for name, value in output:
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
-        summary = "RES-03 advisory: " + ", ".join(
-            f"{count} {state}" for state, count in observation["summary"].items() if count
-        )
-    print(summary)
+    line = f"RES-03 advisory ({source_label(hint)}): {summary}"
+    print(line)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
-            print(summary, file=output)
+            print(line, file=output)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

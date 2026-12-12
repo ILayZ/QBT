@@ -93,3 +93,46 @@ events match by execution time, side, status and signal time. Aggregate
 trade counts and malformed output retain the original case without claiming a
 localized prefix. This shrinks the time horizon only. CI retains evidence for seven days on PRs and fourteen days
 on scheduled runs. Use `--failure-dir` to choose another local destination.
+
+## Engine state parity (RES-01 / RES-02)
+
+Run `python3 verification/reference/state_parity.py` from the repository root
+after Cargo has fetched the locked engine dependencies. The driver invokes a
+test-only Rust exporter offline. Pass `--release` to reuse a release build.
+PR CI runs both generated cohorts plus one frozen nine-bar FIFO regression.
+Nightly CI repeats the frozen case and both larger rotating cohorts.
+
+Trace version 1 records the actual portfolio, FIFO lots' fee-adjusted cost basis,
+closed-trade PnL, reserve and carried order after each open. Each close row
+includes that open's ordered ledger and its close signal. The final signal is
+observed with the final causal prefix and account, without executing an extra
+open. For the supported domain, the engine and Decimal reference must agree on
+cash, position, closing equity, realized/unrealized PnL, reserve, every fee and
+fill, carry side/origin/remaining size/retries, and the end-of-data decision.
+Intermediate ledger rows report post-event cash. FIFO state and the carry queue
+are sampled after the entire open finishes processing. Numeric tolerances match
+the CLI tests. Event counts, UTC times, sides, statuses and retry counts are exact.
+
+Only the test build exposes the carry queue. Production runtime and serialization
+are unchanged. The earlier limitation on private state applies to the CLI-only
+suite. The bounded generators cover valid hourly single-asset inputs. Malformed
+CLI output and invalid configuration checks run separately from generated trading
+scenarios. External flows, multi-leg accounts and arbitrary binary64 dust remain
+outside the declared reference domain.
+
+For a mismatch, use the family and seed to replay the generated input, e.g.
+`python3 verification/reference/state_parity.py --seed 193 --liquidity 1 --next-open 0`.
+Failure artifacts contain the full input, expected and observed rows. The runner
+also re-executes the prefix ending on the first mismatching close. It labels the
+prefix reproduced only if the same discrepancy recurs.
+
+| Local engine mutation (discarded after each run) | First divergent case / field | Reproducing prefix |
+| --- | --- | --- |
+| Stamp execution on the signal bar | next_open-0, execution timestamp | 2 bars |
+| Omit buy fee | next_open-6, event fee | 2 bars |
+| Execute a fresh order twice | next_open-0, cash | 2 bars |
+| Debit half the buy cost | next_open-0, cash | 2 bars |
+| Consume newest lot first in the legacy sell path | liquidity-193, realized PnL | 9 bars |
+
+The last counterexample is checked in as `fifo_state_regression.json`. Its
+ninth close has realized PnL of −11. Reversing the lot order produced −2.

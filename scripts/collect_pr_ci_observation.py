@@ -122,6 +122,13 @@ def bind_job(job, *, run_id, attempt, head, now):
             "conclusion": conclusion, "completed_at": completed}
 
 
+def select_latest(get, pr, base, head, bound):
+    runs = paginated(get, "actions/workflows/ci.yml/runs", "workflow_runs", max_items=999,
+                     event="pull_request", head_sha=head)
+    matching = [run for run in runs if run_matches(run, pr, base, head, bound)]
+    return max(matching, key=lambda x: (stamp(x["created_at"]), x["id"]), default=None)
+
+
 def collect(get, *, repo, pr, base, head, now=None):
     identity(repo, pr, base, head, head)
     pr_path = f"pulls/{pr}"
@@ -137,14 +144,9 @@ def collect(get, *, repo, pr, base, head, now=None):
     expect(all(text(p) and "\\" not in p and not {".", "..", ""}.intersection(p.split("/")) for p in paths),
            "invalid PR path")
     tier, reqs = policy(sorted(paths))
-    def select_latest():
-        runs = paginated(get, "actions/workflows/ci.yml/runs", "workflow_runs", max_items=999,
-                         event="pull_request", head_sha=head)
-        matching = [run for run in runs if run_matches(run, pr, base, head, bound)]
-        return max(matching, key=lambda x: (stamp(x["created_at"]), x["id"]), default=None)
 
     jobs, run_info, earlier_jobs = {}, None, set()
-    latest = select_latest() if reqs else None
+    latest = select_latest(get, pr, base, head, bound) if reqs else None
     if latest is not None:
         run_id, attempt = latest["id"], latest["run_attempt"]
         expect(type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0,
@@ -165,7 +167,7 @@ def collect(get, *, repo, pr, base, head, now=None):
             jobs[job["name"]] = job
             ids.add(job["job_id"])
         again = get(run_path)
-        newest = select_latest()
+        newest = select_latest(get, pr, base, head, bound)
         expect(run_matches(again, pr, base, head, bound) and again["run_attempt"] == attempt
                and newest is not None and (newest["id"], newest["run_attempt"]) == (run_id, attempt),
                "workflow changed during collection")

@@ -146,6 +146,11 @@ pub(crate) trait ExecutionModel {
         self.finish_open(signal, ctx, portfolio, trades, record)
     }
 
+    #[cfg(test)]
+    fn reference_pending(&self) -> Option<(&'static str, i64, f64, u32)> {
+        None
+    }
+
     /// Remaining DipDCA reserve, zero when no allocation is configured.
     fn reserve(&self) -> f64;
 }

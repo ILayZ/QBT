@@ -1,0 +1,35 @@
+{
+  "input": {
+    "version": 1,
+    "id": "fifo-193-prefix-9",
+    "bars": [
+      {"timestamp":"2024-01-01T22:00:00+00:00","open":32.0,"close":32.0,"low":32.0,"high":32.0,"volume":0.0},
+      {"timestamp":"2024-01-01T23:00:00+00:00","open":8.0,"close":9.0,"low":8.0,"high":9.0,"volume":2.0},
+      {"timestamp":"2024-01-02T00:00:00+00:00","open":32.0,"close":33.0,"low":32.0,"high":33.0,"volume":16.0},
+      {"timestamp":"2024-01-02T01:00:00+00:00","open":16.0,"close":17.0,"low":16.0,"high":17.0,"volume":0.0},
+      {"timestamp":"2024-01-02T02:00:00+00:00","open":32.0,"close":32.0,"low":32.0,"high":32.0,"volume":2.0},
+      {"timestamp":"2024-01-02T03:00:00+00:00","open":16.0,"close":16.0,"low":16.0,"high":16.0,"volume":4.0},
+      {"timestamp":"2024-01-02T04:00:00+00:00","open":16.0,"close":15.0,"low":15.0,"high":16.0,"volume":1.0},
+      {"timestamp":"2024-01-02T05:00:00+00:00","open":4.0,"close":3.0,"low":3.0,"high":4.0,"volume":1.0},
+      {"timestamp":"2024-01-02T06:00:00+00:00","open":16.0,"close":17.0,"low":16.0,"high":17.0,"volume":2.0}
+    ],
+    "strategy": {"Rule":{"schema":"qbt.rule/1","revision":1,"name":"LiquidityProbe","position":"accumulate","entry":{"when":{"op":"gt","left":{"op":"field","field":"close"},"right":{"op":"field","field":"open"}},"amount":16},"exit":{"when":{"op":"lt","left":{"op":"field","field":"close"},"right":{"op":"field","field":"open"}}}}},
+    "budget": {"include_fees":false,"min_notional":16.0},
+    "config": {"initial_capital":256,"trading_fee":0.125,"slippage":0,"risk_free_rate":0,"execution":{"model":"volume_capped","version":2,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}}}
+  },
+  "expected": {
+    "version": 1,
+    "id": "fifo-193-prefix-9",
+    "bars": [
+      {"timestamp":1704146400,"cash":256.0,"position":0.0,"equity":256.0,"signal":null,"pending":null,"realized":0.0,"unrealized":0.0,"events":[],"reserve":0},
+      {"timestamp":1704150000,"cash":256.0,"position":0.0,"equity":256.0,"signal":"buy","pending":null,"realized":0.0,"unrealized":0.0,"events":[],"reserve":0},
+      {"timestamp":1704153600,"cash":238.0,"position":0.5,"equity":254.5,"signal":"buy","pending":null,"realized":0.0,"unrealized":-1.5,"events":[{"signal_time":1704150000,"execution_time":1704153600,"side":"buy","status":"filled","price":32.0,"quantity":0.5,"fee":2.0,"cash":238.0}],"reserve":0},
+      {"timestamp":1704157200,"cash":220.0,"position":1.5,"equity":245.5,"signal":"buy","pending":null,"realized":0.0,"unrealized":-10.5,"events":[{"signal_time":1704153600,"execution_time":1704157200,"side":"buy","status":"filled","price":16.0,"quantity":1.0,"fee":2.0,"cash":220.0}],"reserve":0},
+      {"timestamp":1704160800,"cash":220.0,"position":1.5,"equity":268.0,"signal":null,"pending":{"side":"buy","time":1704157200,"remaining":16.0,"retries":2},"realized":0.0,"unrealized":12.0,"events":[],"reserve":0},
+      {"timestamp":1704164400,"cash":202.0,"position":2.5,"equity":242.0,"signal":null,"pending":null,"realized":0.0,"unrealized":-14.0,"events":[{"signal_time":1704157200,"execution_time":1704164400,"side":"buy","status":"filled","price":16.0,"quantity":1.0,"fee":2.0,"cash":202.0}],"reserve":0},
+      {"timestamp":1704168000,"cash":202.0,"position":2.5,"equity":239.5,"signal":"sell","pending":null,"realized":0.0,"unrealized":-16.5,"events":[],"reserve":0},
+      {"timestamp":1704171600,"cash":202.0,"position":2.5,"equity":209.5,"signal":"sell","pending":null,"realized":0.0,"unrealized":-46.5,"events":[{"signal_time":1704168000,"execution_time":1704171600,"side":"sell","status":"below_min_notional","price":4.0,"quantity":0.0,"fee":0.0,"cash":202.0}],"reserve":0},
+      {"timestamp":1704175200,"cash":209.0,"position":2.0,"equity":243.0,"signal":"buy","pending":{"side":"sell","time":1704171600,"remaining":2.0,"retries":2},"realized":-11.0,"unrealized":-2.0,"events":[{"signal_time":1704171600,"execution_time":1704175200,"side":"sell","status":"partial","price":16.0,"quantity":0.5,"fee":1.0,"cash":209.0}],"reserve":0}
+    ]
+  }
+}

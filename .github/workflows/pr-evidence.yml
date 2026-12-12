@@ -1,4 +1,7 @@
 name: PR evidence (observe only)
+run-name: >-
+  PR #${{ github.event.workflow_run.pull_requests[0].number || 'unknown' }} evidence
+  (run ${{ github.event.workflow_run.id }}, attempt ${{ github.event.workflow_run.run_attempt }})
 
 on:
   workflow_run:
@@ -6,9 +9,7 @@ on:
     types: [completed]
 
 permissions:
-  actions: read
   contents: read
-  pull-requests: read
 
 jobs:
   observe:
@@ -24,15 +25,17 @@ jobs:
 
       - name: Collect and validate evidence without running PR code
         env:
-          GH_TOKEN: ${{ github.token }}
           QBT_OBSERVER_SHA: ${{ github.workflow_sha }}
-        run: python3 scripts/hosted_pr_evidence.py "$RUNNER_TEMP/qbt-pr-evidence"
+        run: |
+          output="$(mktemp -d "$RUNNER_TEMP/qbt-pr-evidence.XXXXXX")"
+          echo "QBT_EVIDENCE_DIR=$output" >> "$GITHUB_ENV"
+          python3 scripts/hosted_pr_evidence.py "$output"
 
       - name: Retain evidence or an explicit unavailable record
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-verification-evidence
-          path: ${{ runner.temp }}/qbt-pr-evidence/
+          path: ${{ env.QBT_EVIDENCE_DIR }}/
           retention-days: 14
           if-no-files-found: error

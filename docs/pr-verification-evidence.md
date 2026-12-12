@@ -67,9 +67,11 @@ like one. The observer and verifier are controlled outside the PR.
 
 The separate **PR evidence (observe only)** workflow runs on the repository's
 default branch after a PR's ordinary CI completes. It checks out only its own
-trusted workflow revision. The observer has read-only Actions, Contents and PR
-permissions. It never downloads candidate artifacts, restores caches, runs PR
-code, creates a PR status, or posts a PR comment.
+trusted workflow revision. The checkout uses read-only Contents permission;
+the observer process receives no token and only reads the public QBT API.
+An API limit or incomplete response results in an unavailable receipt. It never
+downloads candidate artifacts, restores caches, runs PR code, creates a PR
+status, or posts a PR comment.
 
 For each required job, CI explicitly checks out the platform-provided
 `github.sha` and verifies the actual `HEAD` before executing candidate tests.
@@ -88,14 +90,22 @@ In the observer run, open the **pr-verification-evidence** artifact (retained fo
 revision and interpreter version, and exact-head GitHub review metadata.
 Reviews, including approvals, never substitute for required jobs. Check
 `github-pr-observation.json` for the separate skipped, pending and missing
-counts; a job that never verified a checkout is not credited by the verifier.
+counts. Skipped and pending jobs can have a null per-job tested SHA and never
+earn credit. A required job with a reported result but no valid checkout
+assertion makes the bundle unavailable rather than partially verified.
 The bundle is not an attestation of the E2E binary digest or exact test tool
 versions, and does not contain candidate payloads.
 
-If the run has no unique PR association, is superseded, targets a moved base,
-or its workflow differs from the trusted revision, the artifact contains
-`unavailable.json` instead of a verification manifest. Sync the branch and
-run the entire existing CI workflow, then inspect the latest observer run.
+If the run has no unique PR association (as may happen for fork PRs), is
+superseded, targets a moved base, differs from the trusted CI definition, or
+is cancelled before a required checkout assertion, the artifact contains
+`unavailable.json` instead of a verification manifest. Receipts and summaries
+include the source run, attempt, head and PR when present. Docs-only PRs
+instead get `not-applicable.json`, with applicable paths and no tested SHA.
+Sync a stale branch and rerun full CI, then use the PR number and CI run ID
+in the observer run title to locate the matching artifact. The observer
+allocates a fresh output directory and refuses to overwrite a previous bundle;
+runner or filesystem failures can still prevent artifact retention.
 A modified CI definition must be reviewed as a normal change and landed
 before using it as a new baseline. A partial rerun never borrows a job from an
 older attempt. Absence of positive evidence is not an approval or a merge block.
