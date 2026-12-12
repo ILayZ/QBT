@@ -100,7 +100,18 @@ Run `python3 verification/reference/state_parity.py` from the repository root
 after Cargo has fetched the locked engine dependencies. The driver invokes a
 test-only Rust exporter offline. Pass `--release` to reuse a release build.
 PR CI runs both generated cohorts plus one frozen nine-bar FIFO regression.
-Nightly CI repeats the frozen case and both larger rotating cohorts.
+Nightly CI repeats the frozen case and both larger rotating cohorts. Every case
+is classified by `oracle_support(case)` before batching: generated cases must
+fall inside the supported oracle domain, and four fixed oracle-boundary probes
+are routed to the unsupported counter by content: an unbounded daily allowance,
+15-minute bars, MomentumSMA, and external cash flows. Multi-leg accounts are
+outside the single-asset exporter and have no probe here. A probe must produce
+a valid trace envelope, exact per-bar UTC timestamps, the supported row schema,
+and finite numeric fields in the production exporter, but has no independent
+reference result. The summary reports these separately by reason as
+unsupported, never as matched cases. Missing traces, non-finite fields, or
+engine errors for probes fail the job rather than inflating that count. These
+probes are examples, not an inventory of every input outside the oracle’s scope.
 
 Trace version 1 records the actual portfolio, FIFO lots' fee-adjusted cost basis,
 closed-trade PnL, reserve and carried order after each open. Each close row
