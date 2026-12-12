@@ -11,7 +11,25 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from state_parity import compare, generated, run, scenario, unsupported_cases, verify_case, verify_unsupported
+from state_parity import (
+    classified_probes,
+    compare,
+    generated,
+    oracle_support,
+    run,
+    scenario,
+    unsupported_cases,
+    verify_case,
+    verify_unsupported,
+)
+
+
+def valid_probe_rows(case):
+    return [{
+        "timestamp": int(datetime.fromisoformat(bar["timestamp"]).timestamp()),
+        "cash": D(100), "position": D(0), "equity": D(100), "realized": D(0),
+        "unrealized": D(0), "reserve": D(0), "pending": None, "events": [], "signal": None,
+    } for bar in case["bars"]]
 
 
 class StateParityTests(unittest.TestCase):
@@ -78,6 +96,14 @@ class StateParityTests(unittest.TestCase):
             self.assertEqual((bundle / "outputs.jsonl").read_text(), "partial")
             self.assertEqual((bundle / "inputs.jsonl").read_text(), "inputs")
 
+    def test_oracle_support_classifies_cases_by_content(self):
+        self.assertIsNone(oracle_support(scenario("next_open", 0)[0]))
+        self.assertIsNone(oracle_support(scenario("liquidity", 0)[0]))
+        self.assertEqual(
+            [reason for reason, _ in classified_probes()],
+            ["unbounded_daily_allowance", "non_hourly_bars", "unmodeled_strategy", "external_cash_flows"],
+        )
+
     def test_valid_engine_probes_are_counted_separately_from_oracle_matches(self):
         def fake_engine(work, cases, release):
             expected_by_id = {c["id"]: e for c, e in generated(args)}
@@ -86,9 +112,7 @@ class StateParityTests(unittest.TestCase):
                 for case in cases:
                     observed_ids.append(case["id"])
                     trace = expected_by_id.get(case["id"], {
-                        "id": case["id"], "version": case["version"],
-                        "bars": [{"timestamp": int(datetime.fromisoformat(bar["timestamp"]).timestamp())}
-                                 for bar in case["bars"]],
+                        "id": case["id"], "version": case["version"], "bars": valid_probe_rows(case),
                     })
                     print(json.dumps(trace, default=float), file=stream)
             return output
@@ -98,11 +122,11 @@ class StateParityTests(unittest.TestCase):
             observed_ids = []
             with patch("state_parity.execute", side_effect=fake_engine), redirect_stdout(io.StringIO()) as summary:
                 run(args)
-            self.assertEqual(len(observed_ids), 5)
-            self.assertEqual(len(set(observed_ids)), 5)
+            self.assertEqual(len(observed_ids), 6)
+            self.assertEqual(len(set(observed_ids)), 6)
             self.assertIn("2 cases matched (1 frozen, 1 next-open, 0 liquidity)", summary.getvalue())
-            self.assertIn("3 unsupported by the oracle (non_hourly_bars=1, unbounded_daily_allowance=1, "
-                          "unmodeled_strategy=1), not compared", summary.getvalue())
+            self.assertIn("4 unsupported by the oracle (external_cash_flows=1, non_hourly_bars=1, "
+                          "unbounded_daily_allowance=1, unmodeled_strategy=1), not compared", summary.getvalue())
 
     def test_engine_error_in_unsupported_probe_fails_and_keeps_reason(self):
         def rejecting_engine(work, cases, release):
@@ -110,7 +134,7 @@ class StateParityTests(unittest.TestCase):
             supported, expected = next(generated(args))
             probe = consumed[1]
             self.assertEqual(consumed[0]["id"], supported["id"])
-            self.assertEqual(probe["id"], unsupported_cases()[0][1]["id"])
+            self.assertEqual(probe["id"], unsupported_cases()[0]["id"])
             output = work / "outputs.jsonl"
             trace_error = {"id": probe["id"], "version": probe["version"], "error": "invalid engine fixture"}
             output.write_text(json.dumps(expected, default=float) + "\n" + json.dumps(trace_error) + "\n")
@@ -126,13 +150,28 @@ class StateParityTests(unittest.TestCase):
                 "oracle": "unsupported", "reason": "unbounded_daily_allowance",
             })
 
-    def test_unsupported_probe_rejects_missing_or_wrong_bar_identity(self):
-        reason, case = unsupported_cases()[0]
-        rows = [{"timestamp": int(datetime.fromisoformat(bar["timestamp"]).timestamp())} for bar in case["bars"]]
-        for wrong_row, message in [(None, "missing trace row"), ({}, "bar\\[0\\].timestamp"),
-                                   ({"timestamp": rows[1]["timestamp"]}, "bar\\[0\\].timestamp")]:
-            with self.subTest(wrong_row=wrong_row), TemporaryDirectory() as tmp:
-                actual = {"version": case["version"], "id": case["id"], "bars": [wrong_row, *rows[1:]]}
+    def test_unsupported_probe_rejects_bad_envelope_identity_length_and_nonfinite_rows(self):
+        reason, case = classified_probes()[0]
+        rows = valid_probe_rows(case)
+        for label, actual, message in [
+            ("missing_line", None, "invalid versioned trace envelope"),
+            ("id_mismatch", {"version": case["version"], "id": "wrong-id", "bars": rows}, "id: expected"),
+            ("bars_length", {"version": case["version"], "id": case["id"], "bars": rows[:-1]}, "trace length mismatch"),
+            ("null_row", {"version": case["version"], "id": case["id"], "bars": [None, *rows[1:]]},
+             "missing trace row"),
+            ("missing_fields", {"version": case["version"], "id": case["id"], "bars": [{}, *rows[1:]]},
+             "trace row fields differ"),
+            ("wrong_timestamp", {"version": case["version"], "id": case["id"],
+                                 "bars": [{**rows[0], "timestamp": rows[1]["timestamp"]}, *rows[1:]]},
+             "bar\\[0\\].timestamp"),
+            ("nonfinite_cash", {"version": case["version"], "id": case["id"],
+                                "bars": [{**rows[0], "cash": None}, *rows[1:]]},
+             "bar\\[0\\].cash: expected finite number"),
+            ("nan_equity", {"version": case["version"], "id": case["id"],
+                            "bars": [{**rows[0], "equity": D("NaN")}, *rows[1:]]},
+             "bar\\[0\\].equity: expected finite number"),
+        ]:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
                 args = SimpleNamespace(failure_dir=Path(tmp))
                 with self.assertRaisesRegex(AssertionError, message):
                     verify_unsupported(case, reason, actual, args)

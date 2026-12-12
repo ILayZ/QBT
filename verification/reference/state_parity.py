@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal as D
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -21,6 +21,38 @@ from next_open import interpret
 ROOT = Path(__file__).resolve().parents[2]
 TEST = "backtest::simulation::reference_trace::export_engine_reference_states"
 NUMERIC = {"cash", "position", "equity", "realized", "unrealized", "reserve", "remaining", "price", "fee", "quantity"}
+SUPPORTED_STRATEGIES = {"DCA", "DipDCA", "Rule"}
+TRACE_ROW_KEYS = {"timestamp", "cash", "position", "equity", "realized", "unrealized", "reserve",
+                  "pending", "events", "signal"}
+EVENT_KEYS = {"signal_time", "execution_time", "side", "status", "cash", "price", "quantity", "fee"}
+PENDING_KEYS = {"side", "time", "remaining", "retries"}
+
+
+def is_finite_number(value):
+    return type(value) is int or (type(value) is D and value.is_finite())
+
+
+def oracle_support(case):
+    """Return an unsupported reason if the independent oracles do not cover this case, else None."""
+    strategy = case.get("strategy")
+    if not isinstance(strategy, dict) or len(strategy) != 1:
+        return "unmodeled_strategy"
+    [name] = strategy
+    if name not in SUPPORTED_STRATEGIES:
+        return "unmodeled_strategy"
+    config = case.get("config") or {}
+    if config.get("timeframe", "1h") != "1h":
+        return "non_hourly_bars"
+    bars = case.get("bars") or []
+    stamps = [int(datetime.fromisoformat(bar["timestamp"]).timestamp()) for bar in bars]
+    if any(curr - prev != 3600 for prev, curr in pairwise(stamps)):
+        return "non_hourly_bars"
+    if config.get("cash_flows"):
+        return "external_cash_flows"
+    budget = case.get("budget") or {}
+    if name in {"DCA", "DipDCA"} and budget.get("daily_limit") is None:
+        return "unbounded_daily_allowance"
+    return None
 
 
 def scenario(family, seed):
@@ -115,15 +147,16 @@ def unsupported_cases():
     _, bars = compare_cli.fixture(0)
     first = bars[0].timestamp
     return (
-        ("unbounded_daily_allowance", dict(base, id="unsupported-unbounded-daily-allowance",
-                                         budget=dict(base["budget"], daily_limit=None))),
-        ("non_hourly_bars", dict(base, id="unsupported-quarter-hour-bars",
-                                 config=dict(base["config"], timeframe="15m"),
-                                 bars=[dict(bar, timestamp=compare_cli.stamp(first + index * 900))
-                                       for index, bar in enumerate(base["bars"])])),
-        ("unmodeled_strategy", dict(base, id="unsupported-momentum-sma",
-                                    strategy={"MomentumSMA": {"lookback": 2, "buy_threshold": 0.125,
-                                                              "sell_threshold": 0.125}})),
+        dict(base, id="unsupported-unbounded-daily-allowance",
+             budget=dict(base["budget"], daily_limit=None)),
+        dict(base, id="unsupported-quarter-hour-bars",
+             config=dict(base["config"], timeframe="15m"),
+             bars=[dict(bar, timestamp=compare_cli.stamp(first + index * 900))
+                   for index, bar in enumerate(base["bars"])]),
+        dict(base, id="unsupported-momentum-sma",
+             strategy={"MomentumSMA": {"lookback": 2, "buy_threshold": 0.125, "sell_threshold": 0.125}}),
+        dict(base, id="unsupported-external-cash-flows",
+             config=dict(base["config"], cash_flows=[{"timestamp": base["bars"][1]["timestamp"], "amount": 16}])),
     )
 
 
@@ -202,18 +235,57 @@ def verify_unsupported(case, reason, actual, args):
         for index, (bar, row) in enumerate(zip(case["bars"], actual["bars"], strict=True)):
             if not isinstance(row, dict):
                 raise AssertionError(f"bar[{index}]: missing trace row for out-of-domain probe")
+            if row.keys() != TRACE_ROW_KEYS:
+                raise AssertionError(f"bar[{index}]: trace row fields differ for out-of-domain probe")
             timestamp = int(datetime.fromisoformat(bar["timestamp"]).timestamp())
             compare(timestamp, row.get("timestamp"), f"bar[{index}].timestamp")
+            for key in row.keys() & NUMERIC:
+                if not is_finite_number(row[key]):
+                    raise AssertionError(f"bar[{index}].{key}: expected finite number, got {row[key]!r}")
+            if not isinstance(row["events"], list):
+                raise AssertionError(f"bar[{index}].events: expected list, got {row['events']!r}")
+            for event_index, event in enumerate(row["events"]):
+                if not isinstance(event, dict) or event.keys() != EVENT_KEYS:
+                    raise AssertionError(f"bar[{index}].events[{event_index}]: invalid event fields")
+                for key in EVENT_KEYS & NUMERIC:
+                    if not is_finite_number(event[key]):
+                        raise AssertionError(
+                            f"bar[{index}].events[{event_index}].{key}: expected finite number, got {event[key]!r}")
+            pending = row["pending"]
+            if pending is not None:
+                if not isinstance(pending, dict) or pending.keys() != PENDING_KEYS:
+                    raise AssertionError(f"bar[{index}].pending: invalid pending fields")
+                if not is_finite_number(pending["remaining"]):
+                    raise AssertionError(
+                        f"bar[{index}].pending.remaining: expected finite number, got {pending['remaining']!r}")
     except AssertionError as error:
         fail_case(case, expected, actual, args, error)
+
+
+def classified_supported(args):
+    for case, expected in generated(args):
+        reason = oracle_support(case)
+        if reason is not None:
+            raise AssertionError(f"generated case {case['id']} is unsupported by oracle: {reason}")
+        yield case, expected
+
+
+def classified_probes():
+    probes = []
+    for case in unsupported_cases():
+        reason = oracle_support(case)
+        if reason is None:
+            raise AssertionError(f"probe {case['id']} is covered by the oracle")
+        probes.append((reason, case))
+    return probes
 
 
 def run(args):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        probes = unsupported_cases()
         try:
-            cases = chain((case for case, _ in generated(args)), (case for _, case in probes))
+            probes = classified_probes()
+            cases = chain((case for case, _ in classified_supported(args)), (case for _, case in probes))
             output = execute(work, cases, args.release)
         except (OSError, subprocess.SubprocessError) as exc:
             args.failure_dir.mkdir(parents=True, exist_ok=True)
@@ -224,7 +296,7 @@ def run(args):
         compared = 0
         unsupported = Counter()
         with output.open() as stream:
-            for case, expected in generated(args):
+            for case, expected in classified_supported(args):
                 verify_case(case, expected, read_trace(stream), args)
                 compared += 1
             for reason, case in probes:
