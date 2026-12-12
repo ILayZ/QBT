@@ -105,7 +105,9 @@ fn export_engine_reference_states() -> Result<()> {
         let result = match std::panic::catch_unwind(|| trace(case)) {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => json!({"version": 1, "id": id, "error": format!("{err:#}")}),
-            Err(payload) => json!({"version": 1, "id": id, "error": format!("engine panicked: {}", panic_message(&*payload))}),
+            Err(payload) => {
+                json!({"version": 1, "id": id, "error": format!("engine panicked: {}", panic_message(&*payload))})
+            }
         };
         serde_json::to_writer(&mut out, &result)?;
         writeln!(out)?;
