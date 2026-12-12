@@ -6,7 +6,8 @@ from check_pr_evidence import MAX_AGE, expect, object_keys, stamp, text
 
 SCHEMA = "qbt.pr-evidence-gate.v1"
 EXCEPTION = "qbt.pr-regression-exception.v1"
-MARKER = "\n\n```qbt-evidence-exception\n"
+FENCE = "```qbt-evidence-exception"
+MARKER = f"\n\n{FENCE}\n"
 ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 DECISIVE = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 REASON_CODES = {"not_a_bug_fix", "not_reproducible_in_ci"}
@@ -44,33 +45,57 @@ def contributor_ids(pr_row, commits, head):
     return ids
 
 
+def _prose_ok(prose):
+    return bool(prose.strip()) and all(c.isprintable() or c in "\n\t" for c in prose)
+
+
 def _exception(body, context, approved_at, now):
-    if not isinstance(body, str) or MARKER not in body or len(body) > 16000:
-        return None
+    if not isinstance(body, str):
+        return None, None
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    if FENCE not in normalized:
+        return None, None
+    if len(normalized) > 16000:
+        return None, "exception_body_too_large"
+    parts = normalized.split(MARKER)
+    if len(parts) != 2:
+        return None, "invalid_exception_block"
+    prose, block = parts
+    if not _prose_ok(prose) or not block.endswith("\n```"):
+        return None, "invalid_exception_block"
+
+    def unique(items):
+        result = dict(items)
+        expect(len(result) == len(items), "duplicate_exception_fields")
+        return result
+
     try:
-        prose, block = body.split(MARKER)
-        expect(text(prose.strip()) and block.endswith("\n```"), "invalid exception block")
-
-        def unique(items):
-            result = dict(items)
-            expect(len(result) == len(items), "duplicate exception fields")
-            return result
-
         value = json.loads(block[:-4], object_pairs_hook=unique)
+    except ValueError as exc:
+        code = str(exc) if str(exc) == "duplicate_exception_fields" else "invalid_exception_json"
+        return None, code
+    except RecursionError:
+        return None, "invalid_exception_json"
+
+    try:
         object_keys(value, "schema repository pull_request base_sha head_sha tested_sha requirement "
                     "reason_code rationale expires_at", "exception")
-        expect(value["schema"] == EXCEPTION and value["requirement"] == "baseline-regression"
-               and type(value["pull_request"]) is int and all(value[k] == context[k] for k in CONTEXT),
-               "exception scope mismatch")
-        expect(isinstance(value["reason_code"], str) and value["reason_code"] in REASON_CODES
-               and text(value["rationale"]) and value["rationale"].strip() == value["rationale"],
-               "invalid exception reason")
+    except ValueError:
+        return None, "invalid_exception_block"
+
+    if not (value["schema"] == EXCEPTION and value["requirement"] == "baseline-regression"
+            and type(value["pull_request"]) is int and all(value[k] == context[k] for k in CONTEXT)):
+        return None, "exception_scope_mismatch"
+    if not (isinstance(value["reason_code"], str) and value["reason_code"] in REASON_CODES
+            and text(value["rationale"]) and value["rationale"].strip() == value["rationale"]):
+        return None, "invalid_exception_reason"
+    try:
         expires = stamp(value["expires_at"])
-        expect(approved_at <= now < expires <= approved_at + timedelta(hours=24), "invalid exception expiry")
-        # Record only structured fields. Approval comments are public and remain in GitHub as audit sources.
-        return value
-    except (ValueError, RecursionError):
-        return None
+        expect(approved_at <= now < expires <= approved_at + timedelta(hours=24), "invalid_exception_expiry")
+    except ValueError:
+        return None, "invalid_exception_expiry"
+    # Record only structured fields. Approval comments are public and remain in GitHub as audit sources.
+    return value, None
 
 
 def policy_reviews(reviews, allowed_ids, excluded_ids):
@@ -88,8 +113,21 @@ def policy_reviews(reviews, allowed_ids, excluded_ids):
         relevant[review_id] = (
             who, user.get("type"), review.get("author_association"), review.get("state"),
             review.get("submitted_at"), review.get("commit_id"), review.get("body"),
+            review.get("last_edited_at"), review.get("editor_id"),
         )
     return relevant
+
+
+def blocked_gate(report, *, blockers, now):
+    """Emit a fail-closed blocked gate while retaining the verified CI snapshot and report."""
+    context = {k: report[k] for k in CONTEXT}
+    ci_blockers = [row["id"] for row in report["requirements"] if row["status"] not in {"verified", "not_applicable"}]
+    all_blockers = sorted(set(ci_blockers) | set(blockers))
+    return {
+        "schema": SCHEMA, **context, "risk": report["risk"], "evaluated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "verdict": "blocked", "blockers": all_blockers, "independent_reviews": [],
+        "exceptions_applied": [], "rejected_exceptions": [],
+    }
 
 
 def verdict(report, *, reviews, excluded_ids, allowed_ids, now):
@@ -97,7 +135,7 @@ def verdict(report, *, reviews, excluded_ids, allowed_ids, now):
     context = {k: report[k] for k in CONTEXT}
     risk = report["risk"]
     blockers = [row["id"] for row in report["requirements"] if row["status"] not in {"verified", "not_applicable"}]
-    approvals, exceptions = [], []
+    approvals, exceptions, rejected = [], [], []
     if risk == "high":
         latest = {}
         for review in reviews:
@@ -124,9 +162,17 @@ def verdict(report, *, reviews, excluded_ids, allowed_ids, now):
             receipt = {"review_id": review_id, "reviewer_id": who,
                        "head_sha": review["commit_id"], "submitted_at": review["submitted_at"]}
             approvals.append(receipt)
-            exception = _exception(review.get("body"), context, submitted, now)
+            exception, rejection = _exception(review.get("body"), context, submitted, now)
+            if exception is not None and review.get("last_edited_at") is not None:
+                editor = review.get("editor_id")
+                if not account_id(editor):
+                    exception, rejection = None, "review_edit_unattributed"
+                elif editor != who:
+                    exception, rejection = None, "review_edited_by_other"
             if exception is not None:
                 exceptions.append({**exception, **receipt})
+            elif rejection is not None:
+                rejected.append({"review_id": review_id, "reviewer_id": who, "reason": rejection})
         if not approvals:
             blockers.append("independent-review")
         if not exceptions:
@@ -136,4 +182,5 @@ def verdict(report, *, reviews, excluded_ids, allowed_ids, now):
         "verdict": "blocked" if blockers else "eligible",
         "blockers": sorted(set(blockers)), "independent_reviews": sorted(approvals, key=lambda x: x["review_id"]),
         "exceptions_applied": sorted(exceptions, key=lambda x: x["review_id"]) if not blockers else [],
+        "rejected_exceptions": sorted(rejected, key=lambda x: x["review_id"]),
     }

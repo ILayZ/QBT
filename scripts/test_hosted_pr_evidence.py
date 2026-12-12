@@ -306,14 +306,104 @@ class GateTest(unittest.TestCase):
                 self.assertTrue(gate["blockers"])
                 self.assertEqual(gate["exceptions_applied"], [])
 
-    def test_incomplete_or_unattributed_commit_metadata_denied(self):
+    def test_incomplete_or_unattributed_commit_metadata_blocks_while_retaining_ci_bundle(self):
         self.data["pulls/380"]["commits"] = 2
-        with self.assertRaisesRegex(ValueError, "incomplete contributor"):
-            self.gate()
+        snapshot, report, _, provenance = hosted(self.data, self.event, allowed_reviewers=frozenset({1}))
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(report["summary"]["verified"], 4)
+        self.assertEqual(provenance["gate"]["verdict"], "blocked")
+        self.assertEqual(provenance["gate"]["blockers"], ["contributor-attribution"])
         self.data["pulls/380"]["commits"] = 1
         self.data["pulls/380/commits"][0]["author"] = None
-        with self.assertRaisesRegex(ValueError, "unattributed PR contributor"):
-            self.gate()
+        snapshot, report, _, provenance = hosted(self.data, self.event, allowed_reviewers=frozenset({1}))
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(report["summary"]["verified"], 4)
+        self.assertEqual(provenance["gate"]["verdict"], "blocked")
+        self.assertEqual(provenance["gate"]["blockers"], ["contributor-attribution"])
+
+    def test_crlf_multiline_long_prose_and_trailing_whitespace_exception(self):
+        prose = ("Line one of review.\r\n" + "Detailed verification note. " * 25 + "\r\nLine three.")
+        self.assertGreater(len(prose), 512)
+        body = (prose + "\r\n\r\n```qbt-evidence-exception\r\n"
+                + json.dumps(self.exception, indent=2).replace("\n", "\r\n")
+                + "\r\n```\r\n  \r\n")
+        self.review["body"] = body
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "eligible")
+        self.assertEqual(gate["rejected_exceptions"], [])
+        self.assertEqual(len(gate["exceptions_applied"]), 1)
+
+    def test_rejected_exception_records_fixed_code_without_body_text(self):
+        self.review["body"] = "Secret prose marker." + MARKER + "{not-json\n```"
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "blocked")
+        self.assertEqual(gate["blockers"], ["baseline-regression"])
+        self.assertEqual(gate["rejected_exceptions"], [
+            {"review_id": 123, "reviewer_id": 1, "reason": "invalid_exception_json"},
+        ])
+        self.assertNotIn("Secret prose marker", json.dumps(gate))
+
+    def test_edited_review_provenance_rejects_other_or_unattributed_editor(self):
+        self.review["last_edited_at"] = "2026-12-11T23:59:30Z"
+        self.review["editor_id"] = 2
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "blocked")
+        self.assertEqual(gate["rejected_exceptions"], [
+            {"review_id": 123, "reviewer_id": 1, "reason": "review_edited_by_other"},
+        ])
+        self.review["editor_id"] = None
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "blocked")
+        self.assertEqual(gate["rejected_exceptions"], [
+            {"review_id": 123, "reviewer_id": 1, "reason": "review_edit_unattributed"},
+        ])
+        self.review["editor_id"] = 1
+        gate = self.gate()
+        self.assertEqual(gate["verdict"], "eligible")
+        self.assertEqual(gate["rejected_exceptions"], [])
+
+    def test_clock_skew_gate_error_retains_ci_bundle(self):
+        self.review["submitted_at"] = "2026-12-12T00:00:05Z"
+        snapshot, report, _, provenance = hosted(self.data, self.event, allowed_reviewers=frozenset({1}))
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(report["summary"]["verified"], 4)
+        self.assertEqual(provenance["gate"]["verdict"], "blocked")
+        self.assertEqual(provenance["gate"]["blockers"], ["gate-evaluation-error"])
+
+    def test_malformed_reviewer_ids_in_main_retains_ci_bundle(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "evidence"
+            directory.mkdir()
+            payload = Path(root) / "event.json"
+            payload.write_text(json.dumps(self.event))
+            summary = Path(root) / "summary"
+            argv = ["hosted_pr_evidence.py", str(directory)]
+            env = {"GITHUB_REPOSITORY": ARGS["repo"], "GITHUB_EVENT_PATH": str(payload),
+                   "QBT_OBSERVER_SHA": OBSERVER, "GITHUB_STEP_SUMMARY": str(summary),
+                   "QBT_EVIDENCE_REVIEWER_IDS": "not-json"}
+
+            def get(key, **params):
+                return self.data[(key, params["ref"])] if "ref" in params else self.data[key]
+
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), patch(
+                "hosted_pr_evidence.github_getter", return_value=get
+            ), patch("hosted_pr_evidence.workflow_blob", return_value=WORKFLOW_BLOB), patch(
+                "hosted_pr_evidence.datetime"
+            ) as mock_dt:
+                mock_dt.now.return_value = ARGS["now"]
+                self.assertEqual(main(), 0)
+            self.assertFalse((directory / "unavailable.json").exists())
+            self.assertTrue((directory / "trusted-snapshot.json").exists())
+            provenance = json.loads((directory / "provenance.json").read_text())
+            self.assertEqual(provenance["gate"]["verdict"], "blocked")
+            self.assertEqual(provenance["gate"]["blockers"], ["reviewer-config"])
+
+    def test_standard_risk_is_eligible_when_ci_verified(self):
+        self.data["pulls/380/files"][0]["filename"] = "scripts/example.py"
+        gate = self.gate(frozenset())
+        self.assertEqual(gate["risk"], "standard")
+        self.assertEqual(gate["verdict"], "eligible")
+        self.assertEqual(gate["blockers"], [])
 
     def test_reviewer_configuration_is_bounded_and_typed(self):
         self.assertEqual(reviewer_ids(""), frozenset())

@@ -17,7 +17,7 @@ from collect_pr_ci_observation import (
     require_current_base,
     select_latest,
 )
-from pr_evidence_gate import contributor_ids, policy_reviews, reviewer_ids, verdict
+from pr_evidence_gate import blocked_gate, contributor_ids, policy_reviews, reviewer_ids, verdict
 
 # Match the required steps in the trusted CI definition, not arbitrary job names.
 TEST_STEPS = {
@@ -75,7 +75,8 @@ def checked_out(observed_job, steps):
     return match.group(1)
 
 
-def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now, allowed_reviewers=frozenset()):
+def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now,
+                   allowed_reviewers=frozenset(), gate_blocker=None):
     run, pr, base, head = source_identity(event, repo)
     expect(isinstance(observer_sha, str) and SHA.fullmatch(observer_sha), "invalid observer revision")
     source = get(f"actions/runs/{run['id']}")
@@ -124,16 +125,19 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now,
            "PR closed or changed during evidence collection")
     require_current_base(get, live_pr["base"]["ref"], base)
     excluded_reviewers = set()
-    if allowed_reviewers and observation["risk"] == "high":
-        commits = paginated(get, f"pulls/{pr}/commits", None, max_items=250)
-        excluded_reviewers = contributor_ids(live_pr, commits, head)
+    if gate_blocker is None and allowed_reviewers and observation["risk"] == "high":
+        try:
+            commits = paginated(get, f"pulls/{pr}/commits", None, max_items=250)
+            excluded_reviewers = contributor_ids(live_pr, commits, head)
+        except (ValueError, KeyError, TypeError):
+            gate_blocker = "contributor-attribution"
     review_rows = paginated(get, f"pulls/{pr}/reviews", None, max_items=1000)
     reviews = project_reviews(review_rows, head)
     bound = pr_identity(live_pr, repo, pr, base, head)
     latest = select_latest(get, pr, base, head, bound)
     expect(latest is not None and (latest["id"], latest["run_attempt"], latest["status"])
            == (run["id"], run["run_attempt"], "completed"), "CI run or attempt changed during evidence collection")
-    if allowed_reviewers and observation["risk"] == "high":
+    if gate_blocker is None and allowed_reviewers and observation["risk"] == "high":
         recent_reviews = paginated(get, f"pulls/{pr}/reviews", None, max_items=1000)
         expect(policy_reviews(review_rows, allowed_reviewers, excluded_reviewers)
                == policy_reviews(recent_reviews, allowed_reviewers, excluded_reviewers),
@@ -154,8 +158,14 @@ def collect_hosted(get, *, event, repo, expected_ci_blob_sha, observer_sha, now,
                 "tested_sha": tested_sha, "changed_paths": observation["changed_paths"], "checks": checks,
                 "collected_at": observation["collected_at"]}
     report = build(snapshot, repo=repo, pr=pr, base=base, head=head, tested=tested_sha, now=now)
-    gate = verdict(report, reviews=review_rows, excluded_ids=excluded_reviewers,
-                   allowed_ids=allowed_reviewers, now=now)
+    if gate_blocker is not None:
+        gate = blocked_gate(report, blockers=[gate_blocker], now=now)
+    else:
+        try:
+            gate = verdict(report, reviews=review_rows, excluded_ids=excluded_reviewers,
+                           allowed_ids=allowed_reviewers, now=now)
+        except ValueError:
+            gate = blocked_gate(report, blockers=["gate-evaluation-error"], now=now)
     return snapshot, report, observation, {
         "schema": "qbt.hosted-ci-provenance.v1", "observer_sha": observer_sha, "workflow_blob": expected_ci_blob_sha,
         "source_run": run["id"], "source_attempt": run["run_attempt"], "source_workflow_id": run["workflow_id"],
@@ -234,10 +244,17 @@ def main():
                 phase = "git_identity"
             return getter(endpoint, **params)
 
+        try:
+            allowed = reviewer_ids(os.environ.get("QBT_EVIDENCE_REVIEWER_IDS", ""))
+            config_blocker = None
+        except ValueError:
+            allowed = frozenset()
+            config_blocker = "reviewer-config"
+
         snapshot, report, observation, provenance = collect_hosted(
             get, event=event, repo=repo, expected_ci_blob_sha=workflow_blob(Path(WORKFLOW)),
             observer_sha=sha, now=datetime.now(timezone.utc),
-            allowed_reviewers=reviewer_ids(os.environ.get("QBT_EVIDENCE_REVIEWER_IDS", "")),
+            allowed_reviewers=allowed, gate_blocker=config_blocker,
         )
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
         # Only fixed codes and numeric/hash identifiers are retained, never exception contents.

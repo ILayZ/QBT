@@ -130,21 +130,32 @@ evidence for diagnosis.
 Maintainers can opt into testing reviewer attribution by setting the repository
 Actions variable `QBT_EVIDENCE_REVIEWER_IDS` to a JSON array of independent
 reviewers' numeric GitHub user IDs. Leaving it unset grants no approval
-authority. Eligible reviewers must be individual accounts with a
-GitHub-reported owner, member, or collaborator association. The PR author and
-GitHub-attributed commit authors/committers are excluded; incomplete or
-unattributed contributor data fails closed. For each eligible reviewer the
-latest decisive review controls; dismissed and stale approvals cannot grant
-credit, and a current changes request blocks. This is GitHub account-level
-independence, not proof of distinct humans behind credentials; do not allowlist
-shared or automation accounts. Routine approvals never substitute for a
-regression test or for CI success.
+authority; a malformed variable emits a `blocked` gate (`reviewer-config`)
+while retaining the verified CI snapshot and report. Eligible reviewers must be
+individual accounts with a GitHub-reported owner, member, or collaborator
+association. The PR author and GitHub-attributed commit authors/committers are
+excluded (up to GitHub's 250-commit PR pagination cap); incomplete, >250-commit,
+or unattributed contributor data fails closed with a `contributor-attribution`
+blocker while still retaining the verified CI bundle. Co-authors named only in
+`Co-authored-by:` commit trailers are not resolved to GitHub user IDs by the
+REST observer and are not automatically excluded. For each eligible reviewer
+the latest decisive review controls; dismissed and stale approvals cannot grant
+credit, and a current changes request blocks. Gate-evaluation errors (such as a
+review timestamp ahead of the runner clock) likewise emit a `blocked` gate
+(`gate-evaluation-error`) rather than discarding the CI bundle. This is GitHub
+account-level independence, not proof of distinct humans behind credentials; do
+not allowlist shared or automation accounts. Routine approvals never substitute
+for a regression test or for CI success.
 
 If the change is not a bug fix, or the defect cannot be reproduced safely in
 this CI, an independent reviewer may attach a narrow exception to their
-submitted approval. Use a short substantive review followed by one fenced
-`qbt-evidence-exception` block at the end. Example (substitute the actual
-identifiers and dates):
+submitted approval. Write substantive single- or multi-line approval prose
+(LF or CRLF line endings, up to the 16,000-character total review-body cap)
+followed by a blank line and one fenced `qbt-evidence-exception` block at the
+end (trailing whitespace/newlines after the closing fence are ignored). Malformed
+or out-of-scope blocks are rejected and recorded by fixed reason code in
+`gate.rejected_exceptions` without copying review text. Example (substitute the
+actual identifiers and dates):
 
 ````markdown
 Reviewed the report-only behavior and confirmed no runtime bug is being fixed.
@@ -170,9 +181,18 @@ This does not mark the test as run. The exception applies solely to the
 specified repository, pull request, base, head, tested merge and requirement
 for at most 24 hours after approval. Applied exceptions keep the GitHub review
 ID, numeric reviewer ID, submission time, expiry and rationale for audit.
-PR text, candidate files, and self-approval cannot issue exceptions. For a
-reproducible fix, do not use an exception; the verdict stays blocked until a
-trusted paired-regression receipt is supported.
+PR text, candidate files, and self-approval cannot issue exceptions. Note a
+REST trust boundary of the unauthenticated advisory observer: GitHub's REST
+`pulls/{n}/reviews` endpoint does not report `lastEditedAt` or editor identity,
+so a maintainer with write access can edit another reviewer's approval body
+under REST. When GraphQL edit provenance (`last_edited_at`, `editor_id`) is
+supplied to the gate, edits by any account other than the approving reviewer
+(or unattributed edits) are rejected (`review_edited_by_other` /
+`review_edit_unattributed`). Any enforcing publisher MUST fetch review edit
+provenance via GraphQL (requiring `lastEditedAt == null` or `editor == reviewer`
+across `userContentEdits`, failing closed otherwise) or read dispositions from
+an author-uneditable source. For a reproducible fix, do not use an exception;
+the verdict stays blocked until a trusted paired-regression receipt is supported.
 
 This is a point-in-time evaluation on CI completion, not a live check. The
 observer rereads policy-relevant reviews during collection and retains an
