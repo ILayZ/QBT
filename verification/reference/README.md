@@ -103,7 +103,8 @@ PR CI runs both generated cohorts plus one frozen nine-bar FIFO regression.
 Nightly CI repeats the frozen case and both larger rotating cohorts. Both CI
 runs also exercise three fixed oracle-boundary probes: an unbounded daily
 allowance, 15-minute bars, and MomentumSMA. A probe must produce a valid trace
-envelope in the production exporter, but has no independent reference result.
+envelope and a row for each input timestamp in the production exporter, but
+has no independent reference result.
 The summary reports these separately by reason as unsupported, never as
 matched cases. Missing traces or engine errors for probes fail the job rather
 than inflating that count. These probes are examples, not an inventory of

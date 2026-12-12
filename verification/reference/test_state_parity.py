@@ -4,13 +4,14 @@ import json
 import subprocess
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from state_parity import compare, generated, run, scenario, unsupported_cases, verify_case
+from state_parity import compare, generated, run, scenario, unsupported_cases, verify_case, verify_unsupported
 
 
 class StateParityTests(unittest.TestCase):
@@ -85,7 +86,9 @@ class StateParityTests(unittest.TestCase):
                 for case in cases:
                     observed_ids.append(case["id"])
                     trace = expected_by_id.get(case["id"], {
-                        "id": case["id"], "version": case["version"], "bars": [{}] * len(case["bars"]),
+                        "id": case["id"], "version": case["version"],
+                        "bars": [{"timestamp": int(datetime.fromisoformat(bar["timestamp"]).timestamp())}
+                                 for bar in case["bars"]],
                     })
                     print(json.dumps(trace, default=float), file=stream)
             return output
@@ -122,3 +125,14 @@ class StateParityTests(unittest.TestCase):
             self.assertEqual(json.loads((bundle / "expected.json").read_text()), {
                 "oracle": "unsupported", "reason": "unbounded_daily_allowance",
             })
+
+    def test_unsupported_probe_rejects_missing_or_wrong_bar_identity(self):
+        reason, case = unsupported_cases()[0]
+        rows = [{"timestamp": int(datetime.fromisoformat(bar["timestamp"]).timestamp())} for bar in case["bars"]]
+        for wrong_row, message in [(None, "missing trace row"), ({}, "bar\\[0\\].timestamp"),
+                                   ({"timestamp": rows[1]["timestamp"]}, "bar\\[0\\].timestamp")]:
+            with self.subTest(wrong_row=wrong_row), TemporaryDirectory() as tmp:
+                actual = {"version": case["version"], "id": case["id"], "bars": [wrong_row, *rows[1:]]}
+                args = SimpleNamespace(failure_dir=Path(tmp))
+                with self.assertRaisesRegex(AssertionError, message):
+                    verify_unsupported(case, reason, actual, args)

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from collections import Counter
 from dataclasses import asdict
+from datetime import datetime
 from decimal import Decimal as D
 from itertools import chain
 from pathlib import Path
@@ -198,6 +199,11 @@ def verify_unsupported(case, reason, actual, args):
         compare(case["version"], actual["version"], "version")
         if not isinstance(actual["bars"], list) or len(actual["bars"]) != len(case["bars"]):
             raise AssertionError("trace length mismatch for out-of-domain probe")
+        for index, (bar, row) in enumerate(zip(case["bars"], actual["bars"], strict=True)):
+            if not isinstance(row, dict):
+                raise AssertionError(f"bar[{index}]: missing trace row for out-of-domain probe")
+            timestamp = int(datetime.fromisoformat(bar["timestamp"]).timestamp())
+            compare(timestamp, row.get("timestamp"), f"bar[{index}].timestamp")
     except AssertionError as error:
         fail_case(case, expected, actual, args, error)
 
