@@ -739,3 +739,7 @@ mod fifo_tests {
         assert_eq!(trades[1].quantity, 2_f64.powi(-30));
     }
 }
+
+#[cfg(test)]
+#[path = "reference_trace.rs"]
+mod reference_trace;
