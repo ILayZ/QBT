@@ -82,7 +82,14 @@ fn export_engine_reference_states() -> Result<()> {
     let source = BufReader::new(File::open(std::env::var("QBT_REFERENCE_INPUT")?)?);
     let mut out = BufWriter::new(File::create(std::env::var("QBT_REFERENCE_OUTPUT")?)?);
     for line in source.lines() {
-        serde_json::to_writer(&mut out, &trace(serde_json::from_str(&line?)?)?)?;
+        let case: Case = serde_json::from_str(&line?)?;
+        let id = case.id.clone();
+        let result = match std::panic::catch_unwind(|| trace(case)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => json!({"version": 1, "id": id, "error": format!("{err:#}")}),
+            Err(_) => json!({"version": 1, "id": id, "error": "engine panicked"}),
+        };
+        serde_json::to_writer(&mut out, &result)?;
         writeln!(out)?;
     }
     out.flush()?;
