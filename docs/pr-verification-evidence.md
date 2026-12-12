@@ -176,7 +176,9 @@ Reviewed the report-only behavior and confirmed no runtime bug is being fixed.
 ```
 ````
 
-The other allowed reason is `not_reproducible_in_ci`; state why in the rationale.
+The other allowed reason is `not_reproducible_in_ci`; state why in the rationale
+(a single-line, trimmed printable string of 1–512 characters; longer or
+non-printable values are rejected as `invalid_exception_reason`).
 This does not mark the test as run. The exception applies solely to the
 specified repository, pull request, base, head, tested merge and requirement
 for at most 24 hours after approval. Applied exceptions keep the GitHub review
