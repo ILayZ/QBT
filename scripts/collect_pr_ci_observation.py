@@ -4,8 +4,8 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
-from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from check_pr_evidence import CONCLUSIONS, MAX_AGE, canonical, expect, identity, policy, stamp, text
@@ -32,8 +32,12 @@ def github_getter(repo, token=None):
 
     def get(path, **params):
         query = ("?" + urlencode(params)) if params else ""
-        with opener.open(Request(f"{API}/repos/{repo}/{path}{query}", headers=headers), timeout=15) as result:
-            data = result.read(MAX_RESPONSE + 1)
+        try:
+            with opener.open(Request(f"{API}/repos/{repo}/{path}{query}", headers=headers), timeout=15) as result:
+                data = result.read(MAX_RESPONSE + 1)
+        except HTTPError as exc:
+            # Show only the status and local endpoint, never headers, query, or body.
+            raise ValueError(f"GitHub HTTP {exc.code} at {path}") from None
         expect(len(data) <= MAX_RESPONSE, "GitHub API response exceeds size limit")
         return json.loads(data)
 
@@ -68,7 +72,16 @@ def pr_identity(value, repo, pr, base, head):
     expect(type(changed) is int and 0 < changed <= 3000, "PR changed-file count out of range")
     repo_id = value["base"]["repo"]["id"]
     expect(type(repo_id) is int and repo_id > 0, "invalid GitHub repository ID")
-    return (value["id"], repo_id, value["base"]["ref"], value["head"]["repo"]["id"], changed)
+    base_ref = value["base"]["ref"]
+    expect(text(base_ref) and not {".", "..", ""}.intersection(base_ref.split("/")), "invalid target branch")
+    return (value["id"], repo_id, base_ref, value["head"]["repo"]["id"], changed)
+
+
+def require_current_base(get, base_ref, base):
+    branch = get(f"git/ref/heads/{quote(base_ref, safe='/')}")
+    expect(branch["ref"] == f"refs/heads/{base_ref}" and branch["object"]["type"] == "commit",
+           "invalid GitHub target branch response")
+    expect(branch["object"]["sha"] == base, "target branch moved; refresh the PR and CI before observing")
 
 
 def run_matches(run, pr, base, head, bound):
@@ -113,6 +126,7 @@ def collect(get, *, repo, pr, base, head, now=None):
     identity(repo, pr, base, head, head)
     pr_path = f"pulls/{pr}"
     bound = pr_identity(get(pr_path), repo, pr, base, head)
+    require_current_base(get, bound[2], base)
     files = paginated(get, f"{pr_path}/files", None, max_items=3000)
     filenames = [row["filename"] for row in files]
     expect(len(filenames) == bound[-1] and len(set(filenames)) == len(filenames), "incomplete or duplicate PR file set")
@@ -129,7 +143,7 @@ def collect(get, *, repo, pr, base, head, now=None):
         matching = [run for run in runs if run_matches(run, pr, base, head, bound)]
         return max(matching, key=lambda x: (stamp(x["created_at"]), x["id"]), default=None)
 
-    jobs, run_info = {}, None
+    jobs, run_info, earlier_jobs = {}, None, set()
     latest = select_latest() if reqs else None
     if latest is not None:
         run_id, attempt = latest["id"], latest["run_attempt"]
@@ -141,6 +155,11 @@ def collect(get, *, repo, pr, base, head, now=None):
         observed_at = now or datetime.now(timezone.utc)
         ids = set()
         for row in rows:
+            if type(row["run_attempt"]) is int and 0 < row["run_attempt"] < attempt:
+                # A carry-over is not an observation of the latest attempt.
+                bind_job(row, run_id=run_id, attempt=row["run_attempt"], head=head, now=observed_at)
+                earlier_jobs.add(row["name"])
+                continue
             job = bind_job(row, run_id=run_id, attempt=attempt, head=head, now=observed_at)
             expect(job["name"] not in jobs and job["job_id"] not in ids, "ambiguous GitHub job")
             jobs[job["name"]] = job
@@ -152,9 +171,12 @@ def collect(get, *, repo, pr, base, head, now=None):
                "workflow changed during collection")
         run_info = {"id": run_id, "attempt": attempt, "path": WORKFLOW}
     expect(pr_identity(get(pr_path), repo, pr, base, head) == bound, "PR changed during collection")
+    require_current_base(get, bound[2], base)
     requirements = [
         {"id": req_id, "name": name, "status": jobs[name]["status"] if name in jobs else "missing",
-         "job": jobs.get(name)}
+         "job": jobs.get(name),
+         "missing_reason": (None if name in jobs else "earlier_attempt_only" if name in earlier_jobs
+                            else "not_listed_in_latest_attempt")}
         for req_id, workflow, name in reqs
         if workflow == WORKFLOW
     ]

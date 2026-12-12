@@ -1,8 +1,12 @@
 import copy
+import io
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
+from unittest.mock import patch
+from urllib.error import HTTPError
 
-from collect_pr_ci_observation import WORKFLOW, collect, paginated
+from collect_pr_ci_observation import WORKFLOW, collect, main, paginated
 
 BASE, HEAD = "a" * 40, "b" * 40
 ARGS = dict(repo="ILayZ/QBT", pr=380, base=BASE, head=HEAD,
@@ -24,6 +28,7 @@ def job(identifier, name):
 def setup():
     jobs = [job(i, name) for i, name in enumerate(("Python lint", "Build & Test", "Supply chain", "E2E Smoke Test"), 1)]
     data = {
+        "git/ref/heads/develop": {"ref": "refs/heads/develop", "object": {"type": "commit", "sha": BASE}},
         "pulls/380": PR, "pulls/380/files": [{"filename": "apps/web/app.js", "status": "modified"}],
         "actions/workflows/ci.yml/runs": {"total_count": 1, "workflow_runs": [RUN]},
         "actions/runs/30": RUN, "actions/runs/30/attempts/2/jobs": {"total_count": len(jobs), "jobs": jobs},
@@ -93,9 +98,27 @@ class ObserveTest(unittest.TestCase):
             self.assertEqual(result["summary"][state], 1)
         self.assertEqual(result["summary"]["observed_success"], 0)
 
-    def test_two_attempts_cannot_be_mixed_and_run_cannot_change(self):
+    def test_partial_rerun_does_not_credit_unsupplied_or_carried_over_jobs(self):
+        for carried in (False, True):
+            with self.subTest(carried=carried):
+                data = setup()
+                rows = data["actions/runs/30/attempts/2/jobs"]
+                if carried:
+                    rows["jobs"][0]["run_attempt"] = 1
+                else:
+                    rows["jobs"].pop(0)
+                    rows["total_count"] -= 1
+                result, _ = self.observe(data)
+                requirement = result["requirements"][0]
+                self.assertEqual(requirement["status"], "missing")
+                self.assertIsNone(requirement["job"])
+                self.assertEqual(requirement["missing_reason"],
+                                 "earlier_attempt_only" if carried else "not_listed_in_latest_attempt")
+                self.assertEqual(result["summary"]["observed_success"], 3)
+
+    def test_other_run_and_attempt_are_rejected_and_latest_run_cannot_change(self):
         data = setup()
-        data["actions/runs/30/attempts/2/jobs"]["jobs"][0]["run_attempt"] = 1
+        data["actions/runs/30/attempts/2/jobs"]["jobs"][0]["run_attempt"] = 3
         with self.assertRaisesRegex(ValueError, "different run, attempt or head"):
             self.observe(data)
         data = setup()
@@ -119,6 +142,32 @@ class ObserveTest(unittest.TestCase):
         data["pulls/380"]["changed_files"] = 2
         with self.assertRaisesRegex(ValueError, "incomplete or duplicate PR file set"):
             self.observe(data)
+
+    def test_rejects_stale_base_even_when_pr_and_run_agree(self):
+        data = setup()
+        data["git/ref/heads/develop"]["object"]["sha"] = "c" * 40
+        with self.assertRaisesRegex(ValueError, "target branch moved"):
+            self.observe(data)
+
+    def test_rejects_base_moving_during_collection(self):
+        data = setup()
+        ref = "git/ref/heads/develop"
+        reads = iter((data[ref], {**data[ref], "object": {"type": "commit", "sha": "c" * 40}}))
+        with self.assertRaisesRegex(ValueError, "target branch moved"):
+            collect(lambda endpoint, **_: next(reads) if endpoint == ref else data[endpoint], **ARGS)
+
+    def test_http_diagnostics_do_not_include_headers_url_or_body(self):
+        args = ["--repo", ARGS["repo"], "--pr", str(ARGS["pr"]), "--base", BASE, "--head", HEAD]
+        for code in (403, 404, 502):
+            with self.subTest(code=code), patch("collect_pr_ci_observation.build_opener") as opener:
+                opener.return_value.open.side_effect = HTTPError(
+                    "https://example.test/hidden", code, "hidden", {}, io.BytesIO(b"hidden"),
+                )
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(main(args), 2)
+                self.assertIn(f"HTTP {code} at pulls/380", err.getvalue())
+                self.assertNotIn("hidden", err.getvalue())
 
     def test_pagination_refuses_truncation(self):
         def get(_endpoint, *, page, per_page):

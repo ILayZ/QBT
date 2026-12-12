@@ -1,0 +1,21 @@
+{
+  "rule": {
+    "schema": "qbt.rule/1", "name": "LiquidityProbe", "revision": 1, "position": "accumulate",
+    "entry": {"when": {"op": "gt", "left": {"op":"field","field":"close"}, "right": {"op":"field","field":"open"}}, "amount": 16},
+    "exit": {"when": {"op": "lt", "left": {"op":"field","field":"close"}, "right": {"op":"field","field":"open"}}}
+  },
+  "execution": {"model":"volume_capped","version":3,"participation":0.5,"remainder":{"policy":"carry","max_bars":2}},
+  "bars": [
+    {"timestamp":"2024-01-01T00:00:00Z","open":8,"high":9,"low":8,"close":9,"volume":8},
+    {"timestamp":"2024-01-01T01:00:00Z","open":8,"high":9,"low":8,"close":9,"volume":8},
+    {"timestamp":"2024-01-01T02:00:00Z","open":16,"high":16,"low":15,"close":15,"volume":2},
+    {"timestamp":"2024-01-01T03:00:00Z","open":12,"high":12,"low":12,"close":12,"volume":2},
+    {"timestamp":"2024-01-01T04:00:00Z","open":16,"high":16,"low":16,"close":16,"volume":2},
+    {"timestamp":"2024-01-01T05:00:00Z","open":8,"high":8,"low":8,"close":8,"volume":0}
+  ],
+  "trades": [
+    {"entry_time":"2024-01-01T01:00:00Z","exit_time":"2024-01-01T03:00:00Z","entry_price":9,"exit_price":10.5,"quantity":1,"pnl":1.5},
+    {"entry_time":"2024-01-01T01:00:00Z","exit_time":"2024-01-01T04:00:00Z","entry_price":9,"exit_price":14,"quantity":1,"pnl":5},
+    {"entry_time":"2024-01-01T02:00:00Z","exit_time":"2024-01-01T05:00:00Z","entry_price":18,"exit_price":7,"quantity":1,"pnl":-11}
+  ]
+}
