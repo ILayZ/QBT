@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from acceptance_freeze import verify_signed
-from acceptance_replay import IMAGE, isolated, load_cases, now, pin, source
+from acceptance_replay import IMAGE, InvalidModule, isolated, load_cases, now, pin, source
 from check_pr_evidence import canonical, expect, identity, object_keys, stamp, strict_load
 
 
@@ -55,7 +55,12 @@ def require_image():
 def compare(module, values, cases):
     require_image()
     try:
-        actual = isolated(module, values)
+        actual = isolated(module, ["1.25", *values])
+        if len(actual) != len(values) + 1:
+            return None, "malformed_output"
+        if actual[0] != "1.25":
+            return None, "positive_control"
+        actual = actual[1:]
         failures = sum(value != case["expected"] for value, case in zip(actual, cases, strict=True))
         return failures, "mismatch" if failures else None
     except subprocess.TimeoutExpired:
@@ -90,9 +95,14 @@ def evaluate(supervisor, package, repo):
         values = [case["value"] for case in cases]
         expect(len(set(values)) == len(values), "duplicate test input")
         tree = merge_tree(repo, base, head, tested)
-        module = source(repo, tested)
         start = time.monotonic_ns()
-        failures, reason = compare(module, values, cases)
+        try:
+            module = source(repo, tested)
+        except InvalidModule:
+            module = None
+            failures, reason = None, "invalid_module"
+        else:
+            failures, reason = compare(module, values, cases)
         return dict(
             schema="qbt.signed-decimal-pilot.v2",
             **context,
@@ -103,7 +113,7 @@ def evaluate(supervisor, package, repo):
             reason=reason,
             key_fingerprints={role: fingerprint(key) for role, key in keys.items()},
             keys_sha256=pin(keys),
-            module_sha256=hashlib.sha256(module).hexdigest(),
+            module_sha256=hashlib.sha256(module).hexdigest() if module is not None else None,
             image=IMAGE,
             signatures_verified=True,
             independent=False,

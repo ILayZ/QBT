@@ -96,19 +96,27 @@ assertion makes the bundle unavailable rather than partially verified.
 The bundle is not an attestation of the E2E binary digest or exact test tool
 versions, and does not contain candidate payloads.
 
-For a non-documentation bundle, `public-replay-observation.json` records the
+After the core upload a separate one-minute step writes the optional public-replay-observation artifact. For a non-documentation bundle, `public-replay-observation.json` records the
 RES-04 public rehearsal separately. The observer queries GitHub metadata only.
 It joins the latest matching PR run to the same base, head and tested merge,
 checks the replay workflow against the observer revision, checks both fresh
 jobs and the successful SHA-labelled replay step, and retains the two artifact
 IDs and GitHub archive digests. These are archive hashes, not manifest pins.
-No candidate artifacts are downloaded. A workflow or candidate-controlled
-script can simulate a successful rehearsal. The observation always carries
+No candidate artifacts are downloaded. The v2 observer compares the full
+Git trees for scripts and verification/acceptance plus the executable example
+in docs/independent-acceptance.md on the tested merge with the trusted observer
+revision. Even unrelated changes within these trees yield `tools_changed`.
+The workflow itself must match at both base and merge for its step label
+to bind the tested SHA. The pinned tools still exercise candidate-controlled
+code that can simulate fixture answers. The observation always carries
 `independent=false` and contributes no approval or verification credit.
 
 `not_observed` means no matching run was visible (including path filters).
-`pending` and `unsuccessful` describe run status. A changed workflow, stale
-job, or unavailable metadata cannot produce `observed_success`. If the replay
+`pending` and `unsuccessful` describe run status. Failed or skipped jobs yield `unsuccessful`, old jobs yield `stale`. A changed workflow, stale
+job, or unavailable metadata cannot produce `replay_observed`. For unavailable
+observations the summary and record include a fixed reason. Check metadata
+access for `api`, local workflow readability for `local_io`, response shape for `schema`, or identity and consistency
+checks for `binding`. Raw errors are omitted. If the replay
 finishes after the CI observer, rerun the observer for the same current CI
 attempt. After a replay retry use a full rerun so both jobs and artifacts
 belong to the new attempt. An unavailable replay leaves the RES-03 gate intact.

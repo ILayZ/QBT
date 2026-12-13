@@ -2,7 +2,7 @@
 
 Use the **RES-04 historical controls** Actions run for the exact PR revision
 and its historical-controls-ATTEMPT artifact as the primary execution record.
-The hosted job compares every baseline count, before/after outcome, revision,
+The actions block distinguishes QBT_PR_HEAD and QBT_PR_BASE from the tested GITHUB_SHA merge. The Dockerfile base lacks the deployed agent layers. The hosted job compares every baseline count, before/after outcome, revision,
 test-tree ID, test diff stat and both script hashes against local.json.
 It fails on drift. Verify the run and artifact against GitHub before relying
 on the report. A PR author controls both the workflow and the reference.
@@ -15,13 +15,13 @@ including repeated gate tests). This is a retrospective assay of five known
 changes across four PRs. The designer saw the fixes and their tests. The sample
 cannot estimate blind discovery rates or agent performance.
 
-| PR and fix | Boundary | Original tests passed | Parent observation | Fixed observation | Local baseline / before / after (ms) |
+| PR and fix | Boundary | Original tests passed | Parent observation | Fixed observation | Unverified local baseline / before / after (ms) |
 | --- | --- | ---: | --- | --- | ---: |
-| [223](https://github.com/ILayZ/QBT/pull/223) · 5b48993 | Same timestamp across windows | 5 | Accepted | Rejected | 1.325 / 2.609 / 0.063 |
-| [223](https://github.com/ILayZ/QBT/pull/223) · 1827c4c | Contribution every third bar | 6 | Restarted at bars 7 and 16 | Stayed aligned at 9 and 18 | 1.851 / 1.071 / 1.036 |
-| [228](https://github.com/ILayZ/QBT/pull/228) · 8aeead3 | One fewer call than slots | 9 | Accepted | Rejected | 535.729 / 1.638 / 1.709 |
-| [241](https://github.com/ILayZ/QBT/pull/241) · d41ea55 | Missing final TWR observation | 4 | Diagnostic unavailable | Invalid input rejected | 320.982 / 0.046 / 0.082 |
-| [253](https://github.com/ILayZ/QBT/pull/253) · 2a1db1e | Concurrent capture during late read | 16 | Expired | Already captured | 512.225 / 3.444 / 3.128 |
+| [223](https://github.com/ILayZ/QBT/pull/223) · 5b48993 | Same timestamp across windows | 5 | Accepted | Rejected | 1.492 / 3.879 / 0.181 |
+| [223](https://github.com/ILayZ/QBT/pull/223) · 1827c4c | Contribution every third bar | 6 | Restarted at bars 7 and 16 | Stayed aligned at 9 and 18 | 1.603 / 1.039 / 1.314 |
+| [228](https://github.com/ILayZ/QBT/pull/228) · 8aeead3 | One fewer call than slots | 9 | Accepted | Rejected | 590.654 / 1.507 / 1.520 |
+| [241](https://github.com/ILayZ/QBT/pull/241) · d41ea55 | Missing final TWR observation | 4 | Diagnostic unavailable | Invalid input rejected | 290.310 / 0.052 / 0.138 |
+| [253](https://github.com/ILayZ/QBT/pull/253) · 2a1db1e | Concurrent capture during late read | 16 | Expired | Already captured | 578.964 / 5.335 / 5.382 |
 
 ## Reproduction
 
@@ -33,7 +33,7 @@ python3 verification/acceptance/history/run.py history.json --docker
 ```
 
 The hosted job uses 15 disposable containers with no network and a read-only
-snapshot. All pairs use the same current deployment image, not the image
+snapshot. All pairs use the same current deployment base image, not the image
 from each historical parent. Each stage records its Python version. The
 hosted Python 3.15 environment can differ from the local Python 3.12 run.
 Runtime fields and timings are excluded from the comparison. For trusted local history only, omitting --docker runs historical
@@ -48,8 +48,8 @@ Historical tests use fixture transports. No live trading or provider calls.
 
 ## Interpretation
 
-[Local measurements](local.json) are a single Python 3.12.16 run. Outer wall
-time was 2.785 seconds including extraction and Python startup. Table timings
+[Local measurements](local.json) are an author-reported, unverified Python 3.12.16 run. Outer wall
+time was 2.841 seconds including extraction and Python startup. Table timings
 measure test or probe execution after imports. The baseline exercises a whole
 module while each probe covers one boundary. These are different workloads.
 The expected model call count is zero by fixture design. It is not metered. Model usage and cost for designing the

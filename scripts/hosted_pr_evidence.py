@@ -212,8 +212,38 @@ def source_label(hint):
     return f"PR #{pr or 'unknown'} · source run {run or 'unknown'}/{attempt or 'unknown'} · {head or 'unknown head'}"
 
 
+def summarize(line):
+    print(line)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        try:
+            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
+                print(line, file=output)
+        except OSError:
+            print("Step summary unavailable.", file=sys.stderr)
+
+
+def replay_only(directory):
+    path = directory / "verification-evidence.json"
+    if not path.exists():
+        return 0
+    repo = os.environ["GITHUB_REPOSITORY"]
+    report = strict_load(path)
+    expect(repo.lower() == "ilayz/qbt" and report["repository"] == repo, "wrong replay repository")
+    replay = observe_replay(github_getter(repo), report, workflow_blob, datetime.now(timezone.utc),
+                            os.environ["QBT_OBSERVER_SHA"])
+    with (directory / "public-replay-observation.json").open("x", encoding="utf-8") as output:
+        output.write(canonical(replay))
+    summary = f"RES-04 public replay {replay['status']} (independent=false)"
+    if "reason" in replay:
+        summary += f" [{replay['reason']}]"
+    summarize(summary)
+    return 0
+
+
 def main():
     directory = Path(sys.argv[1])
+    if sys.argv[2:] == ["--replay-only"]:
+        return replay_only(directory)
     try:
         # The workflow supplies a fresh, private mktemp directory. Never overwrite an existing bundle.
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -252,6 +282,7 @@ def main():
             allowed = frozenset()
             config_blocker = "reviewer-config"
 
+        phase = "local_workflow"
         snapshot, report, observation, provenance = collect_hosted(
             get, event=event, repo=repo, expected_ci_blob_sha=workflow_blob(Path(WORKFLOW)),
             observer_sha=sha, now=datetime.now(timezone.utc),
@@ -261,6 +292,8 @@ def main():
         # Only fixed codes and numeric/hash identifiers are retained, never exception contents.
         code = ("transport_error" if isinstance(exc, (OSError, HTTPException))
                 else "invalid_or_unavailable_metadata")
+        if phase == "local_workflow" and isinstance(exc, OSError):
+            code = "local_io"
         (directory / "unavailable.json").write_text(canonical({
             "schema": "qbt.hosted-ci-unavailable.v1", **hint, "phase": phase, "reason": code,
         }), encoding="utf-8")
@@ -277,21 +310,15 @@ def main():
         else:
             output = (("trusted-snapshot", snapshot), ("verification-evidence", report),
                       ("github-pr-observation", observation), ("provenance", provenance))
-            replay = observe_replay(get, report, workflow_blob, datetime.now(timezone.utc))
-            output += (("public-replay-observation", replay),)
             gate = provenance["gate"]
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
             summary += f"; gate {gate['verdict']}"
             if gate["blockers"]:
                 summary += " (" + ", ".join(gate["blockers"]) + ")"
-            summary += f"; public replay {replay['status']} (independent=false)"
         for name, value in output:
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"
-    print(line)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
-            print(line, file=output)
+    summarize(line)
     return 0
 
 

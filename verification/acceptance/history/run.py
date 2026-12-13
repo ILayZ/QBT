@@ -194,6 +194,7 @@ def run(image):
 
 
 def deployment_image(dockerfile):
+    image = None
     for line in dockerfile.splitlines():
         parts = line.split()
         if not parts or parts[0].upper() != "FROM":
@@ -203,7 +204,11 @@ def deployment_image(dockerfile):
             args = args[1:]
         if not args or not re.fullmatch(r"python:[a-zA-Z0-9_.-]+@sha256:[0-9a-f]{64}", args[0]):
             raise ValueError("first FROM must specify a digest-pinned Python image")
-        return args[0]
+        if image is not None:
+            raise ValueError("multi-stage Dockerfile requires explicit base selection")
+        image = args[0]
+    if image is not None:
+        return image
     raise ValueError("no FROM instruction in agent Dockerfile")
 
 
@@ -227,7 +232,7 @@ def compare_reference(report, reference):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--docker", action="store_true", help="Use the deployed agent image in isolated containers")
+    parser.add_argument("--docker", action="store_true", help="Use the deployment base image in isolated containers")
     args = parser.parse_args()
     image = None
     if args.docker:
@@ -246,6 +251,8 @@ if __name__ == "__main__":
                     "GITHUB_RUN_ID",
                     "GITHUB_RUN_ATTEMPT",
                     "QBT_WORKFLOW_SHA",
+                    "QBT_PR_HEAD",
+                    "QBT_PR_BASE",
                 )
             }
     with args.output.open("x") as stream:

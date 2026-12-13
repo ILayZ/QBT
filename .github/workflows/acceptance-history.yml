@@ -24,6 +24,8 @@ jobs:
       - name: Replay five pinned historical pairs
         env:
           QBT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          QBT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QBT_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 verification/acceptance/history/run.py "$RUNNER_TEMP/history.json" --docker

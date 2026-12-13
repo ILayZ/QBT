@@ -5,7 +5,7 @@
   "image": null,
   "host_python": "3.12.16",
   "probe_sha256": "9172ca13a4d8c1e238771980e60a6a51ec1f913a4fe66bd7c2ab1fdda2e96ff5",
-  "runner_sha256": "fe7da1b5de576c0d2a2821fc66ecbfe727dc2b62a2fc7b8b78b3ccec2ba70164",
+  "runner_sha256": "5d261f1e29661e5257980713e753500485dc0e669d6df8d1f569ee3d167074bd",
   "cases": [
     {
       "case": "timestamps",
@@ -21,17 +21,17 @@
       "baseline": {
         "value": 5,
         "python": "3.12.16",
-        "elapsed_ns": 1324847
+        "elapsed_ns": 1491617
       },
       "before": {
         "value": "accepted",
         "python": "3.12.16",
-        "elapsed_ns": 2609045
+        "elapsed_ns": 3879111
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 63284
+        "elapsed_ns": 181471
       }
     },
     {
@@ -50,7 +50,7 @@
       "baseline": {
         "value": 6,
         "python": "3.12.16",
-        "elapsed_ns": 1851493
+        "elapsed_ns": 1602523
       },
       "before": {
         "value": [
@@ -63,7 +63,7 @@
           22
         ],
         "python": "3.12.16",
-        "elapsed_ns": 1071440
+        "elapsed_ns": 1038681
       },
       "after": {
         "value": [
@@ -75,7 +75,7 @@
           21
         ],
         "python": "3.12.16",
-        "elapsed_ns": 1036156
+        "elapsed_ns": 1313962
       }
     },
     {
@@ -91,17 +91,17 @@
       "baseline": {
         "value": 9,
         "python": "3.12.16",
-        "elapsed_ns": 535728543
+        "elapsed_ns": 590654341
       },
       "before": {
         "value": "accepted",
         "python": "3.12.16",
-        "elapsed_ns": 1638476
+        "elapsed_ns": 1506859
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 1709481
+        "elapsed_ns": 1520300
       }
     },
     {
@@ -117,17 +117,17 @@
       "baseline": {
         "value": 4,
         "python": "3.12.16",
-        "elapsed_ns": 320982113
+        "elapsed_ns": 290309730
       },
       "before": {
         "value": "unavailable",
         "python": "3.12.16",
-        "elapsed_ns": 45558
+        "elapsed_ns": 51567
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 81972
+        "elapsed_ns": 137986
       }
     },
     {
@@ -143,7 +143,7 @@
       "baseline": {
         "value": 16,
         "python": "3.12.16",
-        "elapsed_ns": 512224859
+        "elapsed_ns": 578964307
       },
       "before": {
         "value": [
@@ -151,7 +151,7 @@
           1
         ],
         "python": "3.12.16",
-        "elapsed_ns": 3444131
+        "elapsed_ns": 5335126
       },
       "after": {
         "value": [
@@ -159,11 +159,11 @@
           1
         ],
         "python": "3.12.16",
-        "elapsed_ns": 3128189
+        "elapsed_ns": 5381681
       }
     }
   ],
-  "wall_ns": 2785445375,
+  "wall_ns": 2840673781,
   "expected_model_calls_during_replay": 0,
   "design_cost_usd": null
 }

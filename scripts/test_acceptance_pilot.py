@@ -14,7 +14,7 @@ from unittest.mock import patch
 import acceptance_pilot as pilot
 from acceptance_freeze import digest, freeze
 from acceptance_replay import FIXTURE, pin
-from check_pr_evidence import canonical, policy
+from check_pr_evidence import canonical, policy, strict_load
 
 
 def prepare(control, package, context):
@@ -51,6 +51,9 @@ def prepare(control, package, context):
         )
         key.unlink()
     (control / "keys.json").write_text(canonical(keys))
+
+
+ANSWERS = [case["expected"] for case in strict_load(FIXTURE / "cases.json")]
 
 
 class PilotTests(unittest.TestCase):
@@ -103,7 +106,7 @@ class PilotTests(unittest.TestCase):
             with (
                 patch.object(pilot, "merge_tree", return_value="d" * 40),
                 patch.object(pilot, "source", return_value=b"test"),
-                patch.object(pilot, "isolated", return_value=[first, "invalid", "invalid", "invalid"]),
+                patch.object(pilot, "isolated", return_value=["1.25", first, *ANSWERS[1:]]),
             ):
                 report = pilot.evaluate(*self.args)
             self.assertEqual(report["failures"], int(first == "invalid"))
@@ -167,10 +170,29 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.evaluate(*self.args)
 
+    def test_invalid_module_exit(self):
+        with (
+            patch.object(pilot, "merge_tree", return_value="e" * 40),
+            patch.object(pilot, "source", side_effect=pilot.InvalidModule()),
+            patch.object(pilot, "isolated") as probe,
+            patch.object(sys, "argv", ["cli", *map(str, self.args)]),
+            redirect_stdout(StringIO()) as out,
+        ):
+            self.assertEqual(pilot.main(), 1)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["reason"], "invalid_module")
+            self.assertIsNone(report["failures"])
+            probe.assert_not_called()
+
+    def test_invalid_only(self):
+        with patch.object(pilot, "isolated", return_value=["invalid", "invalid"]):
+            self.assertEqual(pilot.compare(b"test", ["-1"], [{"expected": "invalid"}]), (None, "positive_control"))
+
     def test_cli(self):
         for outcome, code, reason in [
-            (["0.00000001", "invalid", "invalid", "invalid"], 0, None),
-            (["invalid"] * 4, 1, "mismatch"),
+            (["1.25", *ANSWERS], 0, None),
+            (["1.25", "invalid", *ANSWERS[1:]], 1, "mismatch"),
+            (["invalid"] * (len(ANSWERS) + 1), 1, "positive_control"),
             ([], 1, "malformed_output"),
             (ValueError("probe failed"), 1, "crash"),
             (ValueError("probe timeout"), 1, "timeout"),
@@ -228,7 +250,7 @@ def hosted_smoke():
             report["verdict"] != "passed"
             or report["independent"] is not False
             or report["signatures_verified"] is not True
-            or report["cases"] != 4
+            or report["cases"] != len(ANSWERS)
             or any(report[key] != value for key, value in context.items())
         ):
             raise RuntimeError("unexpected rehearsal report")

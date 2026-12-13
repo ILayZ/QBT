@@ -40,3 +40,21 @@ jobs:
           path: ${{ env.QBT_EVIDENCE_DIR }}/
           retention-days: 14
           if-no-files-found: error
+
+      - name: Observe optional public replay after retaining core evidence
+        id: optional_replay
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          QBT_OBSERVER_SHA: ${{ github.workflow_sha }}
+        run: python3 scripts/hosted_pr_evidence.py "$QBT_EVIDENCE_DIR" --replay-only
+
+      - name: Retain optional public replay separately
+        if: steps.optional_replay.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-replay-observation
+          path: ${{ env.QBT_EVIDENCE_DIR }}/public-replay-observation.json
+          retention-days: 14
+          if-no-files-found: ignore

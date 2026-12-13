@@ -76,15 +76,25 @@ def load_cases(path):
     return cases
 
 
+class InvalidModule(ValueError):
+    """The candidate did not provide a usable regular parser blob."""
+
+
 def source(repo, sha):
     expect(SHA.fullmatch(sha), "invalid candidate SHA")
     git = ["git", "--no-replace-objects", "-C", str(repo)]
     actual = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     expect(actual == sha, "wrong checkout")
-    blob = sha + ":apps/agents/paper.py"
-    size = int(subprocess.check_output([*git, "cat-file", "-s", blob]))
-    expect(0 < size <= 512 * 1024, "invalid module size")
-    return subprocess.check_output([*git, "cat-file", "blob", blob])
+    entry = subprocess.check_output([*git, "ls-tree", "-l", sha, "--", "apps/agents/paper.py"], text=True).split()
+    if (
+        len(entry) != 5
+        or entry[0] not in ("100644", "100755")
+        or entry[1] != "blob"
+        or not entry[3].isdigit()
+        or not 0 < int(entry[3]) <= 512 * 1024
+    ):
+        raise InvalidModule("missing or invalid parser")
+    return subprocess.check_output([*git, "cat-file", "blob", entry[2]])
 
 
 def isolated(module, values):
@@ -177,6 +187,8 @@ def main():
             stream.write(canonical(record))
         print("pin=" + pin(record))
         return
+    for name in ("GITHUB_EVENT_NAME", "GITHUB_REF", "TOOL_SHA", "REGISTRATION_ID", "GITHUB_SHA"):
+        expect(os.environ.get(name), f"missing {name}")
     event = os.environ["GITHUB_EVENT_NAME"]
     ref = os.environ["GITHUB_REF"]
     tool = os.environ["TOOL_SHA"]
