@@ -1,0 +1,97 @@
+name: RES-04 public replay
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/acceptance-replay.yml'
+      - 'apps/agents/paper.py'
+      - 'scripts/check_pr_evidence.py'
+      - 'scripts/*acceptance*.py'
+      - 'verification/acceptance/**'
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full fetchable candidate SHA (no branch membership check)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+  CANDIDATE: ${{ inputs.candidate || github.sha }}
+
+jobs:
+  register:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pin: ${{ steps.freeze.outputs.pin }}
+      artifact: ${{ steps.store.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            docs
+            verification/acceptance
+      - name: Check registration and replay tests
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          python3 -m unittest discover -s scripts -p 'test_acceptance*.py' -v
+      - id: freeze
+        run: |
+          python3 scripts/acceptance_replay.py register "$BASE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registration-${{ github.run_attempt }}
+          path: registration.json
+          retention-days: 14
+          if-no-files-found: error
+
+  replay:
+    needs: register
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            docs
+            verification/acceptance
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.register.outputs.artifact }}
+          merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+          sparse-checkout: apps/agents/paper.py
+          sparse-checkout-cone-mode: false
+      - name: Replay pinned candidate and seeded control
+        env:
+          PIN: ${{ needs.register.outputs.pin }}
+          REGISTRATION_ID: ${{ needs.register.outputs.artifact }}
+          TOOL_SHA: ${{ github.workflow_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/acceptance_replay.py replay "$BASE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            --repo candidate --candidate "$CANDIDATE" --pin "$PIN"
+      - if: always() && hashFiles('replay.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-replay-${{ github.run_attempt }}
+          path: replay.json
+          retention-days: 14
+          if-no-files-found: error
