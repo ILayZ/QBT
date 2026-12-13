@@ -1,0 +1,145 @@
+{
+  "schema": "qbt.historical-replay.v1",
+  "independent": false,
+  "method": "retrospective_known_fix",
+  "image": null,
+  "host_python": "3.12.16",
+  "probe_sha256": "9172ca13a4d8c1e238771980e60a6a51ec1f913a4fe66bd7c2ab1fdda2e96ff5",
+  "runner_sha256": "7c2d6f1d8ce172a6474e0f39f7046fdb2c2d9cf0a769108b334b3529aa8b6c7f",
+  "cases": [
+    {
+      "case": "timestamps",
+      "pr": 223,
+      "module": "test_lab_gate",
+      "parent": "2c78ca1580c512914df42258518785e9c84ec5fa",
+      "fix": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
+      "baseline": {
+        "value": 5,
+        "python": "3.12.16",
+        "elapsed_ns": 1176726
+      },
+      "before": {
+        "value": "accepted",
+        "python": "3.12.16",
+        "elapsed_ns": 3811190
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 80590
+      }
+    },
+    {
+      "case": "calendar",
+      "pr": 223,
+      "module": "test_lab_gate",
+      "parent": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
+      "fix": "1827c4c3f20d29011d662c56dfbe17e885ec6bbb",
+      "baseline": {
+        "value": 6,
+        "python": "3.12.16",
+        "elapsed_ns": 1548151
+      },
+      "before": {
+        "value": [
+          0,
+          3,
+          7,
+          10,
+          16,
+          19,
+          22
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 984850
+      },
+      "after": {
+        "value": [
+          0,
+          3,
+          9,
+          12,
+          18,
+          21
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 1031740
+      }
+    },
+    {
+      "case": "budget",
+      "pr": 228,
+      "module": "test_lab_collector",
+      "parent": "6334832294af07d5d7fa8d3989f2e7436f242614",
+      "fix": "8aeead382c65dda58f6aafefb48ecf147d85b382",
+      "baseline": {
+        "value": 9,
+        "python": "3.12.16",
+        "elapsed_ns": 537827087
+      },
+      "before": {
+        "value": "accepted",
+        "python": "3.12.16",
+        "elapsed_ns": 1083137
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 1009878
+      }
+    },
+    {
+      "case": "twr",
+      "pr": 241,
+      "module": "test_lab_bootstrap",
+      "parent": "349aa8faaa9d425f30252deb8ba4d9e4278e94c2",
+      "fix": "d41ea5581ba3ee846ec5858d7e7aa637f30024e0",
+      "baseline": {
+        "value": 4,
+        "python": "3.12.16",
+        "elapsed_ns": 304718220
+      },
+      "before": {
+        "value": "unavailable",
+        "python": "3.12.16",
+        "elapsed_ns": 43174
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 76334
+      }
+    },
+    {
+      "case": "race",
+      "pr": 253,
+      "module": "test_lab_feed",
+      "parent": "5524dd73d84cec9336d92f09ef5202198346d733",
+      "fix": "2a1db1e78cd9ee1c17f10448c9f7610998222b5c",
+      "baseline": {
+        "value": 16,
+        "python": "3.12.16",
+        "elapsed_ns": 471658006
+      },
+      "before": {
+        "value": [
+          "slot_expired",
+          1
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 3392464
+      },
+      "after": {
+        "value": [
+          "already_captured",
+          1
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 3473346
+      }
+    }
+  ],
+  "wall_ns": 2510995819,
+  "model_calls_during_replay": 0,
+  "design_cost_usd": null
+}
