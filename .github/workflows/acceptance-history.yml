@@ -1,7 +1,7 @@
 name: RES-04 historical controls
 on:
   pull_request:
-    branches: [develop, res-04/replay-observer]
+    branches: [develop]
     paths:
       - 'verification/acceptance/history/**'
       - '.github/workflows/acceptance-history.yml'

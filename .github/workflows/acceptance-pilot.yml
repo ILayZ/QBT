@@ -1,7 +1,7 @@
 name: RES-04 signed pilot rehearsal
 on:
   pull_request:
-    branches: [develop, res-04/historical-pilot]
+    branches: [develop]
     paths:
       - '.github/workflows/acceptance-pilot.yml'
       - 'scripts/*acceptance*.py'
