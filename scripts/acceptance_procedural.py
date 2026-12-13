@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -90,33 +91,63 @@ def score(directory, cases):
     return sum(value != case["expected"] for value, case in zip(lines, cases, strict=True))
 
 
+def runtime():
+    expect(sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12), "requires CPython 3.12")
+    return {"implementation": sys.implementation.name, "version": platform.python_version()}
+
+
+def measure(call, name, phase, times, errors):
+    start = time.monotonic_ns()
+    try:
+        return call()
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError) as exc:
+        reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "probe_error"
+        print(f"{name} {phase} {reason}", file=sys.stderr)
+        if name == "original":
+            raise ValueError("invalid original") from exc
+        errors[phase] = reason
+        return None
+    finally:
+        times[phase] = time.monotonic_ns() - start
+
+
+def units(root):
+    run = subprocess.run(
+        [sys.executable, "-IB", "-c", UNIT], cwd=root, env=ENV, capture_output=True, timeout=60, check=True
+    )
+    return json.loads(run.stdout)
+
+
+def baseline_pin(report):
+    # Only durations and compiler/build text may vary between matching runtimes.
+    return pin({k: v for k, v in report.items() if k not in ("timings_ns", "sys_version")})
+
+
 def baseline():
+    interpreter = runtime()
     rows = []
+    times = {}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        start = time.monotonic_ns()
         panel = snapshot(root)
+        times["snapshot"] = time.monotonic_ns() - start
         public = load_cases(PUBLIC)
         for name, module in panel.items():
             (root / PARSER).write_bytes(module)
-            run = subprocess.run(
-                [sys.executable, "-IB", "-c", UNIT], cwd=root, env=ENV, capture_output=True, timeout=60, check=True
-            )
-            result = json.loads(run.stdout)
-            rows.append(
-                dict(
-                    name=name,
-                    module_sha256=sha(module),
-                    unit=result,
-                    public_mismatches=score((root / PARSER).parent, public),
-                )
-            )
+            errors = {}
+            times[name] = {}
+            result = measure(lambda: units(root), name, "unit", times[name], errors)
+            count = measure(lambda: score((root / PARSER).parent, public), name, "public", times[name], errors)
+            rows.append(dict(name=name, module_sha256=sha(module), unit=result, public_mismatches=count, errors=errors))
     expect(
         not any(rows[0]["unit"][k] for k in ("errors", "failures")) and rows[0]["public_mismatches"] == 0,
         "original failed",
     )
-    expect(rows[-1]["public_mismatches"] > 0, "positive control missed")
+    control = rows[-1]["public_mismatches"]
+    expect(control is None or control > 0, "positive control missed")
     return dict(
-        schema="qbt.procedural-baseline.v1",
+        schema="qbt.procedural-baseline.v2",
         mode="procedural",
         independent=False,
         enforcement="observe_only",
@@ -125,6 +156,9 @@ def baseline():
         probe_sha256=sha(PROBE.encode()),
         public_sha256=sha(PUBLIC.read_bytes()),
         rows=rows,
+        runtime=interpreter,
+        sys_version=sys.version,
+        timings_ns=times,
     )
 
 
@@ -157,42 +191,52 @@ def private_cases(folder):
         return cases, manifest
 
 
-def private_report(folder, baseline_pin):
+def private_report(folder, expected_pin, run_id, attempt, pr_head):
     expect(not os.environ.get("GITHUB_ACTIONS"), "private scoring is offline only")
+    expect(type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0, "invalid hosted run")
+    checkout = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    expect(checkout == pr_head, "wrong supervisor checkout")
     public = baseline()
-    expect(pin(public) == baseline_pin, "hosted baseline mismatch")
+    expect(baseline_pin(public) == expected_pin, "hosted baseline mismatch")
     cases, manifest = private_cases(folder)
     public_values = {x["value"] for x in load_cases(PUBLIC)} | {"1.25"}
     extra = [x for x in cases if x["value"] not in public_values]
     expect(extra, "no additional inputs")
     rows = []
-    start = time.monotonic_ns()
+    times = public["timings_ns"]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for (name, module), row in zip(snapshot(root).items(), public["rows"], strict=True):
+        start = time.monotonic_ns()
+        panel = snapshot(root)
+        times["private_snapshot"] = time.monotonic_ns() - start
+        for (name, module), row in zip(panel.items(), public["rows"], strict=True):
             expect(row["module_sha256"] == sha(module) and name == row["name"], "panel mismatch")
             (root / PARSER).write_bytes(module)
-            rows.append(
-                dict(
-                    **row,
-                    private_mismatches=score((root / PARSER).parent, cases),
-                    additional_mismatches=score((root / PARSER).parent, extra),
-                )
-            )
+            errors = dict(row["errors"])
+            full = measure(lambda: score((root / PARSER).parent, cases), name, "private", times[name], errors)
+            additional = measure(lambda: score((root / PARSER).parent, extra), name, "additional", times[name], errors)
+            rows.append(row | dict(private_mismatches=full, additional_mismatches=additional, errors=errors))
     return dict(
-        schema="qbt.procedural-score.v1",
+        schema="qbt.procedural-score.v2",
         mode="procedural",
         independent=False,
         signatures_verified=False,
         enforcement="observe_only",
         base_sha=BASE,
         manifest_sha256=pin(manifest),
-        baseline_sha256=baseline_pin,
-        frozen_at=manifest["frozen_at"],
+        operator_supplied_baseline_sha256=expected_pin,
+        operator_supplied_run=dict(id=run_id, attempt=attempt, pr_head=pr_head),
+        supervisor_checkout=checkout,
+        runtime=public["runtime"],
+        sys_version=sys.version,
+        chronology_verified=False,
+        designer_isolation_verified=False,
+        supervisor_saw_private_cases_before_protocol=True,
+        claimed_frozen_at=manifest["frozen_at"],
         case_count=len(cases),
         additional_inputs=len(extra),
         rows=rows,
-        private_panel_ns=time.monotonic_ns() - start,
+        timings_ns=times,
         design_cost_usd=None,
     )
 
@@ -204,15 +248,18 @@ def main():
     private = sub.add_parser("score")
     private.add_argument("folder", type=Path)
     private.add_argument("baseline_pin")
+    private.add_argument("--run-id", required=True, type=int)
+    private.add_argument("--attempt", required=True, type=int)
+    private.add_argument("--pr-head", required=True)
     args = parser.parse_args()
     if args.mode == "baseline":
         report = baseline()
         print(canonical(report))
-        print("RES04_BASELINE_SHA256=" + pin(report))
+        print("RES04_BASELINE_SHA256=" + baseline_pin(report))
         return 0
-    report = private_report(args.folder, args.baseline_pin)
+    report = private_report(args.folder, args.baseline_pin, args.run_id, args.attempt, args.pr_head)
     print(canonical(report))
-    return int(report["rows"][0]["private_mismatches"] > 0)
+    return int(any(report["rows"][0][k] for k in ("private_mismatches", "additional_mismatches")))
 
 
 if __name__ == "__main__":

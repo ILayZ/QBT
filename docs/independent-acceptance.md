@@ -200,45 +200,68 @@ at da2db11ee0efff1e73a1222df2a6690b831d92d5. It is never a fallback for
 failed signed verification. It cannot grant approval or affect the RES-03
 verdict. No key, signature or access-time assertion is required or inferred.
 
-### Protocol locked before scoring
+### Retrospective protocol and selection bias
 
-Compare the unmodified snapshot with every legal single +1 or -1 edit to a
+The supervisor saw the **private cases.json**, the implementation, developer
+tests and public cases before choosing the decimal-bound mutation family.
+The first public baseline ran before scoring but after that exposure. There
+was no independent preregistration. Designer blindness is an unverified
+process assertion based on a fresh conversation and a contract-only brief.
+The reported differences are descriptive, with no unbiased estimate of
+incremental detection or evidence of independent discovery.
+
+The panel compares the original with every legal single +1 or -1 edit to a
 finite repetition bound in FIXED_DECIMAL and the existing zero-value control.
-Retain all variants including easy ones. The designer worked from the contract
-in a fresh conversation. The supervisor saw the suite and implementation
-before choosing this mutation family. This is a retrospective, designer-blind
-mutation experiment. No independently blinded developer or separate custody
-service participated. Do not treat 8 mutants as 8 independent PRs.
+Retain all variants. This is one experiment. The eight mutants share a parser.
 
-1. The RES-04 procedural baseline workflow runs only public data. It measures
-   the eight original test_paper tests on each separate Python process and
-   the public cases against the same parser. Preserve the PR SHA, run ID,
-   attempt and RES04_BASELINE_SHA256 marker from the successful job. The
-   artifact archive digest is different from the canonical report pin.
-2. On a private supervisor host, use reviewed code with complete Git history
-   and Python 3.12. Confirm the selected task, input and manifest pins against
-   the original private handoff. Never run PR-supplied scripts on private data.
-   Use an owner-only directory outside the checkout. The folder contains
-   supervisor/task.json, supervisor/selection.json, package/inputs,
-   package/manifest.json and package/cases.json. Never put them into Actions.
-3. Run the command below. The private command first reconstructs the public
-   baseline locally and rejects any mismatch before opening the private data.
-   It verifies the freeze and scores the identical parser bytes. The local
-   child processes use the reviewed snapshot and deterministic edits only.
-   This is not a sandbox for arbitrary PRs. A guard rejects scoring in Actions.
-   Use an independent supervisor machine with no developer access for stronger
-   separation. Keep all private results off the repository.
+### Reproduce a v2 score
+
+1. Use a clean, reviewed supervisor checkout of the exact PR head with full
+   history. Keep it separate from the PR runner. Never run unreviewed code
+   with private inputs. Actions measures only public data. Both modes require
+   CPython 3.12. The baseline pin includes the exact patch version, script,
+   probe and fixture hashes, variant identities and outcomes. Use the same
+   patch as the hosted workflow (3.12.16). Full build strings and timings are
+   recorded separately and excluded from the pin.
+2. Before scoring, publish the public baseline marker, PR head, successful
+   Actions run ID and attempt in a timestamped PR comment. Verify them in
+   GitHub and retain the comment URL privately. Supply those exact values
+   below. The CLI checks HEAD and recomputes the baseline. Run metadata is
+   operator supplied and unauthenticated. A later repeat cannot establish
+   earlier blindness. In future experiments, register the mutation rule
+   before the supervisor sees any hidden case.
+3. Use the supervisor archive with supervisor/task.json, supervisor/selection.json,
+   package/inputs, package/cases.json and package/manifest.json under PRIVATE_FOLDER.
+   A flat custody transfer is incomplete. Copy its three package files into
+   package/ without reformatting. Obtain the current task from the supervisor
+   registry. After independently verifying the selected canonical manifest
+   digest against that registry, create supervisor/selection.json with exactly
+   one field, e.g. `{"manifest_sha256":"<64 lowercase hex characters>"}`.
+   Never trust a PR-supplied selection or derive the trusted pin solely from
+   an unverified handoff. The unsigned check recomputes the manifest and
+   compares the supplied selection. It detects drift. No custody, access
+   chronology or protection against a dishonest supervisor is verified.
+4. Keep the folder and output private and outside the checkout. The shared
+   loader permits 1–64 unique values and 1–64 printable ASCII characters per
+   field. Require valid and invalid controls and at least one additional input.
+   The private runner handles only the reviewed pinned snapshot and its
+   deterministic edits. It is not a general sandbox.
 
 ```bash
 umask 077
-python3 scripts/acceptance_procedural.py score "$PRIVATE_FOLDER" "$BASELINE_PIN" > "$PRIVATE_REPORT"
+python3 scripts/acceptance_procedural.py score "$PRIVATE_FOLDER" "$BASELINE_PIN" \
+  --run-id "$RUN_ID" --attempt "$ATTEMPT" --pr-head "$PR_HEAD" > "$PRIVATE_REPORT"
 ```
 
-Exit 0 means the original passed, 1 means the original disagreed with the
-suite, and 2 means unavailable. A failed original invalidates positive claims
-until reviewed. Treat unit failures and errors as baseline detections.
-Compare full private detections with additional detections after removing
-public inputs and the pilot sanity value. Count a unique detection only once
-per mutant missed by both public layers. Record false alerts on the original,
-timing, missing model cost data and residual risk. This measures a narrow
-test module, not full CI, novel production defects or profitability.
+Exit 0 means the original matched, 1 means a private disagreement on the
+original and 2 means invalid evidence or unavailable execution. Original
+execution errors invalidate the experiment. A mutant layer timeout or probe
+error leaves a null outcome and a redacted per-layer error. Report those
+separately from semantic mismatches. Do not count incomplete layers as
+passes or unique detections. Check the zero control completed successfully
+before interpreting results. Compare counts per mutant, excluding public
+inputs and the sanity value from the additional layer. Measurements in
+timings_ns separate snapshots from unit, public, private and additional
+subprocess durations. Timings include process startup. The unit module
+has a different workload from either fixture set. Compare within the same
+host and never treat these timings as model spend or full CI latency.
