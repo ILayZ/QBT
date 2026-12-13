@@ -61,7 +61,11 @@ def validate(record, expected_pin, base, run, attempt, access):
     expect(manifest["session"] == current["session"] and manifest["model"] == current["model"], "wrong run")
     receipt = dict(recorded_at=record["recorded_at"], manifest_sha256=record["manifest_sha256"], first_access_at=access)
     verify(current["task"], FIXTURE / "contract.txt", FIXTURE / "cases.json", manifest, receipt)
-    cases = strict_load(FIXTURE / "cases.json")
+    return load_cases(FIXTURE / "cases.json")
+
+
+def load_cases(path):
+    cases = strict_load(path)
     expect(isinstance(cases, list) and 0 < len(cases) <= 64, "invalid case count")
     for case in cases:
         object_keys(case, "value expected", "case")
@@ -72,15 +76,25 @@ def validate(record, expected_pin, base, run, attempt, access):
     return cases
 
 
+class InvalidModule(ValueError):
+    """The candidate did not provide a usable regular parser blob."""
+
+
 def source(repo, sha):
     expect(SHA.fullmatch(sha), "invalid candidate SHA")
-    git = ["git", "-C", str(repo)]
+    git = ["git", "--no-replace-objects", "-C", str(repo)]
     actual = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     expect(actual == sha, "wrong checkout")
-    blob = sha + ":apps/agents/paper.py"
-    size = int(subprocess.check_output([*git, "cat-file", "-s", blob]))
-    expect(0 < size <= 512 * 1024, "invalid module size")
-    return subprocess.check_output([*git, "cat-file", "blob", blob])
+    entry = subprocess.check_output([*git, "ls-tree", "-l", sha, "--", "apps/agents/paper.py"], text=True).split()
+    if (
+        len(entry) != 5
+        or entry[0] not in ("100644", "100755")
+        or entry[1] != "blob"
+        or not entry[3].isdigit()
+        or not 0 < int(entry[3]) <= 512 * 1024
+    ):
+        raise InvalidModule("missing or invalid parser")
+    return subprocess.check_output([*git, "cat-file", "blob", entry[2]])
 
 
 def isolated(module, values):

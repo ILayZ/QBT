@@ -1,0 +1,35 @@
+name: RES-04 signed pilot rehearsal
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/acceptance-pilot.yml'
+      - 'scripts/*acceptance*.py'
+      - 'scripts/check_pr_evidence.py'
+      - 'apps/agents/paper.py'
+      - 'verification/acceptance/**'
+
+permissions:
+  contents: read
+
+jobs:
+  signed-pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run signed pilot unit tests
+        run: python3 -m unittest discover -s scripts -p "test_acceptance_pilot.py" -v
+      - name: Exercise signed pilot with public fixtures and disposable keys
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          image=$(PYTHONPATH=scripts python3 -c 'from acceptance_replay import IMAGE; print(IMAGE)')
+          docker pull "$image"
+          python3 scripts/test_acceptance_pilot.py

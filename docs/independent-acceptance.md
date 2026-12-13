@@ -119,3 +119,76 @@ Check provenance against GitHub before use because PR code can forge every
 field. A retained report can describe a failed comparison. Require a passed
 verdict and successful jobs. The probe uses the Python 3.15 image pinned by
 apps/agents/deploy/Dockerfile. Main CI runs the replay unit tests on 3.12.
+
+## RES-04.6 signed pilot and enforcement decision
+
+**Keep observe-only mode.** Five known historical differences were reproduced
+with the benefit of seeing the fixes. The hosted signed rehearsal uses public
+cases and two throwaway keys created by one job. Neither establishes independent
+discovery. No private suite or persistent signing material belongs in PR CI.
+The signed pilot currently covers only the positive decimal parser contract.
+
+### Procedure for an unseen case
+
+1. The supervisor supplies the current task and approved input bytes to a
+   fresh designer workspace. Disable repository, developer context and network
+   access. Record the actual model, session, design time and metered spend.
+2. Freeze a private JSON array of 1–64 unique inputs using the freeze CLI.
+   Each object has value and expected strings (1–64 printable ASCII characters).
+   Expected output is fixed-point text preserving scale, or invalid. Lock the
+   canonical manifest SHA-256 in the supervisor registry before implementation
+   access. The custodian and access service issue separate signed records using
+   the namespaces above. Never give the runner either private key.
+3. On a trusted Linux runner use reviewed tools outside the candidate checkout.
+   Pre-pull the exact IMAGE digest in scripts/acceptance_replay.py. Fetch the
+   tested merge and its two parents into a clean supervisor-managed Git checkout.
+   Verify live GitHub metadata independently before issuing candidate.json.
+4. Run `python3 scripts/acceptance_pilot.py SUPERVISOR PACKAGE REPO`. Keep
+   all directories immutable and private. Use a separate output directory.
+   Exit 0 means all cases matched, 1 means a comparison failed, and 2 means
+   evidence or execution was unavailable. Never retry with unsigned records.
+
+| Directory | Contents |
+| --- | --- |
+| SUPERVISOR | task.json and keys.json as above, selection.json containing only manifest_sha256, and candidate.json containing repository, pull_request, base_sha, head_sha and tested_sha |
+| PACKAGE | manifest.json, inputs, cases.json, custody, custody.sig, access and access.sig (regular files up to 64 KiB each) |
+| REPO | Checkout at tested_sha with parents base_sha and head_sha in that order |
+
+The container receives the parser and input values. Expected answers, keys,
+and signed statements stay outside. Treat counts, hashes and timing as private
+because repeated queries could leak information. The report binds the selected
+manifest and candidate but does not authenticate the supervisor, prove service
+independence, verify the absence of earlier access or prove that cases are novel.
+
+An independent reviewer must reconcile the frozen criteria with the full
+baseline, disposition each discrepancy and record residual risk. Before
+reconsidering enforcement, collect 3–5 unseen cases with externally verifiable
+access records, reviewer attribution, unique defects, false positives, elapsed
+time and actual model spend or a documented measurement gap. Keep any
+protection change subject to separate maintainer authorization.
+
+### Signed pilot v2 review notes
+
+Use Git 2.38+ with complete history and a disposable, writable Git object
+database. The checked-out revision and supervisor files must stay immutable.
+Git reconstructs a clean merge with merge-tree --write-tree and checks both
+ordered parents and the entire tree. Conflicts, incomplete history or differing
+merge strategies make the result unavailable. The runner stages all eleven
+input files as regular files of at most 64 KiB without following final symlinks.
+
+Compare the reported OpenSSH SHA256 fingerprints against the current external
+registry for both roles. The supervisor must remove expired or revoked keys
+before issuing keys.json. The CLI verifies the supplied pins only. Neither a
+self-reported record timestamp nor a signature establishes current key validity.
+
+Exit 1 includes mismatches, crashes, timeouts and malformed responses. The
+failure count is null when the probe could not return a usable comparison.
+Exit 2 includes invalid evidence, an unverifiable merge and a failed Docker
+image preflight. Ambiguous nonzero container exits after preflight count as
+failures. Neither nonzero status grants acceptance credit. The signed smoke
+runs in its own workflow and does not participate in the public replay join.
+
+A missing, non-regular, empty or oversized parser is a failed candidate
+(`invalid_module`). Its module digest and mismatch count are null. Each
+execution also checks that 1.25 parses successfully outside the private
+case count. A reject-all parser fails with `positive_control`.

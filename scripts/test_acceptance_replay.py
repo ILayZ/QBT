@@ -58,10 +58,17 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(policy([path])[0], "high")
 
     def test_source_size(self):
-        for size in (0, 512 * 1024 + 1):
+        for entry in (
+            "",
+            "040000 tree abc - path",
+            "160000 commit abc - path",
+            "120000 blob abc 4 path",
+            "100644 blob abc 0 path",
+            "100644 blob abc 524289 path",
+        ):
             with (
-                patch.object(runner.subprocess, "check_output", side_effect=[self.base, str(size)]),
-                self.assertRaises(ValueError),
+                patch.object(runner.subprocess, "check_output", side_effect=[self.base, entry]),
+                self.assertRaises(runner.InvalidModule),
             ):
                 runner.source(".", self.base)
 
