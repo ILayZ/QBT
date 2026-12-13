@@ -7,6 +7,9 @@ on:
       - 'apps/agents/paper.py'
       - 'scripts/check_pr_evidence.py'
       - 'scripts/*acceptance*.py'
+      - 'scripts/hosted_pr_evidence.py'
+      - 'scripts/collect_pr_ci_observation.py'
+      - 'scripts/test_hosted_pr_evidence.py'
       - 'verification/acceptance/**'
   workflow_dispatch:
     inputs:
@@ -37,6 +40,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts
+            .github/workflows
             docs
             verification/acceptance
       - name: Check registration and replay tests
@@ -44,6 +48,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           python3 -m unittest discover -s scripts -p 'test_acceptance*.py' -v
+          python3 -m unittest discover -s scripts -p "test_hosted_pr_evidence.py" -v
       - id: freeze
         run: |
           python3 scripts/acceptance_replay.py register "$BASE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -66,6 +71,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts
+            .github/workflows
             docs
             verification/acceptance
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -79,7 +85,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: apps/agents/paper.py
           sparse-checkout-cone-mode: false
-      - name: Replay pinned candidate and seeded control
+      - name: Replay pinned candidate ${{ env.CANDIDATE }} and seeded control
         env:
           PIN: ${{ needs.register.outputs.pin }}
           REGISTRATION_ID: ${{ needs.register.outputs.artifact }}
