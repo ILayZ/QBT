@@ -83,12 +83,13 @@ def policy(paths):
         "scripts/acceptance_freeze.py",
         "scripts/acceptance_replay.py",
         "scripts/acceptance_observation.py", "scripts/test_acceptance_observation.py",
+        "scripts/test_acceptance_replay.py",
         "scripts/test_acceptance_freeze.py", "docs/independent-acceptance.md",
         "scripts/check_pr_evidence.py", "scripts/collect_pr_ci_observation.py",
         "scripts/hosted_pr_evidence.py", "scripts/pr_evidence_gate.py",
         "docs/examples/pr-evidence/verification-evidence.schema.json",
     }
-    high = any(requires_e2e(p) or p in evidence_controls for p in paths)
+    high = any(requires_e2e(p) or p in evidence_controls or p.startswith("verification/acceptance/") for p in paths)
     docs = all(p.endswith(".md") and (p.startswith("docs/") or "/" not in p) for p in paths)
     if high:
         return "high", (PYTHON, BUILD, SUPPLY, E2E)

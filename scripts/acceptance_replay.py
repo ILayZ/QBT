@@ -14,6 +14,7 @@ from pathlib import Path
 from acceptance_freeze import digest, freeze, verify
 from check_pr_evidence import DIGEST, SHA, canonical, expect, object_keys, strict_load
 
+REHEARSAL_ISSUED_AT = "2026-12-13T00:00:00Z"  # Synthetic, not a registry timestamp.
 FIXTURE = Path(__file__).resolve().parents[1] / "verification/acceptance"
 IMAGE = "python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c"
 PROBE = """
@@ -44,7 +45,7 @@ def register(base, run, attempt):
         repository="ILayZ/QBT",
         issue=376,
         revision=1,
-        issued_at="2026-12-13T00:00:00Z",
+        issued_at=REHEARSAL_ISSUED_AT,
         base_sha=base,
         inputs_sha256=digest(contract),
     )
@@ -172,18 +173,42 @@ def main():
             stream.write(canonical(record))
         print("pin=" + pin(record))
         return
+    event = os.environ["GITHUB_EVENT_NAME"]
+    ref = os.environ["GITHUB_REF"]
+    tool = os.environ["TOOL_SHA"]
+    artifact_id = int(os.environ["REGISTRATION_ID"])
+    expect(SHA.fullmatch(tool) and tool == os.environ["GITHUB_SHA"], "unexpected tool revision")
+    expect(artifact_id > 0, "invalid registration artifact")
+    if event == "workflow_dispatch":
+        expect(ref == "refs/heads/develop" and args.base == tool, "unexpected dispatch context")
+    else:
+        expect(
+            event == "pull_request"
+            and args.candidate == tool
+            and ref.startswith("refs/pull/")
+            and ref.endswith("/merge"),
+            "unexpected PR context",
+        )
     access = now()
     cases = validate(strict_load(path), args.pin, args.base, args.run, args.attempt, access)
     module = source(args.repo, args.candidate)
     subprocess.run(["docker", "pull", IMAGE], check=True, timeout=120)
     failures = replay(module, cases)
+    expected = {"candidate": [], "seeded": [1]}
     report = dict(
-        schema="qbt.public-replay.v1",
+        schema="qbt.public-replay.v2",
+        event=event,
+        ref=ref,
+        tool_sha=tool,
+        registration_artifact_id=artifact_id,
+        custody="unsigned-runner-clock",
+        expected_failures=expected,
+        verdict="passed" if failures == expected else "failed",
         independent=False,
         registration=args.pin,
         run=args.run,
         attempt=args.attempt,
-        base_sha=args.base,
+        candidate_base=args.base if event == "pull_request" else None,
         tested_sha=args.candidate,
         replay_started_at=access,
         image=IMAGE,
@@ -191,7 +216,7 @@ def main():
         failed_indices=failures,
     )
     Path("replay.json").write_text(canonical(report))
-    expect(failures == {"candidate": [], "seeded": [1]}, "unexpected acceptance outcome")
+    expect(failures == expected, "unexpected acceptance outcome")
 
 
 if __name__ == "__main__":
