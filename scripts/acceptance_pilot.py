@@ -1,6 +1,7 @@
 """Run signed, data-only decimal acceptance cases against one supervisor-selected merge."""
 
 import argparse
+import base64
 import hashlib
 import os
 import stat
@@ -24,18 +25,61 @@ def stage(path, target):
     target.write_bytes(data)
 
 
+def merge_tree(repo, base, head, tested):
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(repo), *args], text=True, stderr=subprocess.DEVNULL, timeout=30
+        ).strip()
+
+    expect(git("show", "-s", "--format=%P", tested).split() == [base, head] and base != head, "merge parents mismatch")
+    tree = git("rev-parse", tested + "^{tree}")
+    expect(git("merge-tree", "--write-tree", base, head) == tree, "merge tree mismatch")
+    return tree
+
+
+def fingerprint(key):
+    digest = hashlib.sha256(base64.b64decode(key, validate=True)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def require_image():
+    subprocess.run(
+        ["docker", "image", "inspect", IMAGE],
+        check=True,
+        timeout=15,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def compare(module, values, cases):
+    require_image()
+    try:
+        actual = isolated(module, values)
+        failures = sum(value != case["expected"] for value, case in zip(actual, cases, strict=True))
+        return failures, "mismatch" if failures else None
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except BrokenPipeError:
+        return None, "crash"
+    except ValueError as error:
+        return None, {"probe timeout": "timeout", "probe failed": "crash"}.get(str(error), "malformed_output")
+
+
 def evaluate(supervisor, package, repo):
-    task = strict_load(supervisor / "task.json")
-    selected = strict_load(supervisor / "selection.json")
-    object_keys(selected, "manifest_sha256", "selection")
-    keys = strict_load(supervisor / "keys.json")
-    context = strict_load(supervisor / "candidate.json")
-    object_keys(context, "repository pull_request base_sha head_sha tested_sha", "candidate")
-    base, head, tested = (context[k] for k in ("base_sha", "head_sha", "tested_sha"))
-    identity(context["repository"], context["pull_request"], base, head, tested)
-    expect(context["repository"] == task["repository"] and base == task["base_sha"], "task mismatch")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
+        for name in ("task.json", "selection.json", "keys.json", "candidate.json"):
+            stage(supervisor / name, root / name)
+        task = strict_load(root / "task.json")
+        selected = strict_load(root / "selection.json")
+        object_keys(selected, "manifest_sha256", "selection")
+        keys = strict_load(root / "keys.json")
+        context = strict_load(root / "candidate.json")
+        object_keys(context, "repository pull_request base_sha head_sha tested_sha", "candidate")
+        base, head, tested = (context[k] for k in ("base_sha", "head_sha", "tested_sha"))
+        identity(context["repository"], context["pull_request"], base, head, tested)
+        expect(context["repository"] == task["repository"] and base == task["base_sha"], "task mismatch")
         for name in ("manifest.json", "inputs", "cases.json", "custody", "custody.sig", "access", "access.sig"):
             stage(package / name, root / name)
         manifest = strict_load(root / "manifest.json")
@@ -45,20 +89,19 @@ def evaluate(supervisor, package, repo):
         cases = load_cases(root / "cases.json")
         values = [case["value"] for case in cases]
         expect(len(set(values)) == len(values), "duplicate test input")
-        parents = subprocess.check_output(
-            ["git", "--no-replace-objects", "-C", str(repo), "show", "-s", "--format=%P", tested], text=True, timeout=10
-        ).split()
-        expect(parents == [base, head] and base != head, "merge parents mismatch")
+        tree = merge_tree(repo, base, head, tested)
         module = source(repo, tested)
         start = time.monotonic_ns()
-        actual = isolated(module, values)
-        failures = sum(value != case["expected"] for value, case in zip(actual, cases, strict=True))
+        failures, reason = compare(module, values, cases)
         return dict(
-            schema="qbt.signed-decimal-pilot.v1",
+            schema="qbt.signed-decimal-pilot.v2",
             **context,
             issue=task["issue"],
             revision=task["revision"],
             manifest_sha256=pin(manifest),
+            tested_tree=tree,
+            reason=reason,
+            key_fingerprints={role: fingerprint(key) for role, key in keys.items()},
             keys_sha256=pin(keys),
             module_sha256=hashlib.sha256(module).hexdigest(),
             image=IMAGE,
@@ -67,7 +110,7 @@ def evaluate(supervisor, package, repo):
             enforcement="observe_only",
             cases=len(cases),
             failures=failures,
-            verdict="failed" if failures else "passed",
+            verdict="failed" if reason else "passed",
             execution_ns=time.monotonic_ns() - start,
         )
 
@@ -79,11 +122,11 @@ def main():
     args = parser.parse_args()
     try:
         report = evaluate(args.supervisor, args.package, args.repo)
-    except (ValueError, TypeError, KeyError, OSError, RecursionError, subprocess.SubprocessError):
+    except (AttributeError, ValueError, TypeError, KeyError, OSError, RecursionError, subprocess.SubprocessError):
         # No raw case data, output or service identities in the supervisor log.
         parser.exit(2, "Signed pilot unavailable. Check custody, inputs, merge and runner.\n")
     print(canonical(report), end="")
-    return int(report["failures"] > 0)
+    return int(report["verdict"] == "failed")
 
 
 if __name__ == "__main__":

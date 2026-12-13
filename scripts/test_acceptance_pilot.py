@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -67,9 +69,10 @@ class PilotTests(unittest.TestCase):
             repository="ILayZ/QBT", pull_request=1, base_sha="a" * 40, head_sha="b" * 40, tested_sha="c" * 40
         )
         prepare(self.control, self.package, self.context)
+        self.enterContext(patch.object(pilot, "require_image"))
 
     def test_reject_unverified_before_checkout(self):
-        for name in ("access.sig", "custody.sig", "cases.json"):
+        for name in ("access.sig", "custody.sig", "cases.json", "manifest.json", "inputs", "custody", "access"):
             path = self.package / name
             old = path.read_bytes()
             path.write_bytes(b"altered")
@@ -98,7 +101,7 @@ class PilotTests(unittest.TestCase):
     def test_verdict(self):
         for first in ("0.00000001", "invalid"):
             with (
-                patch.object(pilot.subprocess, "check_output", return_value="a" * 40 + " " + "b" * 40),
+                patch.object(pilot, "merge_tree", return_value="d" * 40),
                 patch.object(pilot, "source", return_value=b"test"),
                 patch.object(pilot, "isolated", return_value=[first, "invalid", "invalid", "invalid"]),
             ):
@@ -109,6 +112,100 @@ class PilotTests(unittest.TestCase):
             self.assertNotIn("fixture-only", canonical(report))
             self.assertNotIn("0.00000001", canonical(report))
         self.assertEqual(policy(["scripts/acceptance_pilot.py"])[0], "high")
+
+    def test_same_source_or_signer(self):
+        for path, field, reason in (
+            (self.package / "access", "source", "same source"),
+            (self.control / "keys.json", "access", "same signer"),
+        ):
+            original = path.read_text()
+            value = json.loads(original)
+            value[field] = value.get("custody", "custody")
+            path.write_text(canonical(value))
+            with self.assertRaisesRegex(ValueError, reason):
+                pilot.evaluate(*self.args)
+            path.write_text(original)
+
+    def test_merge_content(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c", "user.email=test@example.org", *args],
+                text=True,
+            ).strip()
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        (self.repo / "paper.py").write_text("original")
+        git("add", "paper.py")
+        git("commit", "-qm", "head")
+        head = git("rev-parse", "HEAD")
+        for rev in (head, base):
+            tree = git("rev-parse", rev + "^{tree}")
+            merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+            if rev == head:
+                self.assertEqual(pilot.merge_tree(self.repo, base, head, merge), tree)
+            else:
+                with self.assertRaisesRegex(ValueError, "tree mismatch"):
+                    pilot.merge_tree(self.repo, base, head, merge)
+
+    def test_staging(self):
+        for name in ("keys.json", "candidate.json", "selection.json", "task.json"):
+            path = self.control / name
+            original = path.rename(path.with_suffix(".saved"))
+            path.symlink_to(original)
+            with self.assertRaises(OSError):
+                pilot.evaluate(*self.args)
+            path.unlink()
+            original.rename(path)
+        path = self.package / "inputs"
+        path.write_bytes(b"x" * 65537)
+        with self.assertRaises(ValueError):
+            pilot.evaluate(*self.args)
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            pilot.evaluate(*self.args)
+
+    def test_cli(self):
+        for outcome, code, reason in [
+            (["0.00000001", "invalid", "invalid", "invalid"], 0, None),
+            (["invalid"] * 4, 1, "mismatch"),
+            ([], 1, "malformed_output"),
+            (ValueError("probe failed"), 1, "crash"),
+            (ValueError("probe timeout"), 1, "timeout"),
+            (ValueError("excess output"), 1, "malformed_output"),
+            (UnicodeDecodeError("ascii", bytes([255]), 0, 1, "invalid"), 1, "malformed_output"),
+            (subprocess.TimeoutExpired("docker", 12), 1, "timeout"),
+            (FileNotFoundError("docker"), 2, None),
+            (AttributeError("sensitive"), 2, None),
+        ]:
+            with (
+                self.subTest(outcome=outcome),
+                patch.object(pilot, "merge_tree", return_value="e" * 40),
+                patch.object(pilot, "source", return_value=b"test"),
+                patch.object(pilot, "isolated", side_effect=[outcome]),
+                patch.object(sys, "argv", ["cli", *map(str, self.args)]),
+                redirect_stdout(StringIO()) as out,
+                redirect_stderr(StringIO()) as err,
+            ):
+                if code == 2:
+                    with self.assertRaises(SystemExit) as stop:
+                        pilot.main()
+                    self.assertEqual(stop.exception.code, 2)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertNotIn("sensitive", err.getvalue())
+                else:
+                    self.assertEqual(pilot.main(), code)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["reason"], reason)
+                    self.assertEqual(report["verdict"], "failed" if code else "passed")
+                    keys = report["key_fingerprints"]
+                    self.assertNotEqual(keys["custody"], keys["access"])
+                    expected = subprocess.check_output(
+                        ["ssh-keygen", "-lf", str(self.control / "access.key.pub")], text=True
+                    )
+                    self.assertEqual(keys["access"], expected.split()[1])
 
 
 def hosted_smoke():
@@ -125,7 +222,7 @@ def hosted_smoke():
         control.mkdir()
         package.mkdir()
         prepare(control, package, context)
-        command = [sys.executable, str(Path(pilot.__file__)), str(control), str(package), "candidate"]
+        command = [sys.executable, str(Path(pilot.__file__)), str(control), str(package), "."]
         report = json.loads(subprocess.check_output(command, timeout=60))
         if (
             report["verdict"] != "passed"

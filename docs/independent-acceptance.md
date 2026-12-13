@@ -162,3 +162,24 @@ reconsidering enforcement, collect 3–5 unseen cases with externally verifiable
 access records, reviewer attribution, unique defects, false positives, elapsed
 time and actual model spend or a documented measurement gap. Keep any
 protection change subject to separate maintainer authorization.
+
+### Signed pilot v2 review notes
+
+Use Git 2.38+ with complete history and a disposable, writable Git object
+database. The checked-out revision and supervisor files must stay immutable.
+Git reconstructs a clean merge with merge-tree --write-tree and checks both
+ordered parents and the entire tree. Conflicts, incomplete history or differing
+merge strategies make the result unavailable. The runner stages all eleven
+input files as regular files of at most 64 KiB without following final symlinks.
+
+Compare the reported OpenSSH SHA256 fingerprints against the current external
+registry for both roles. The supervisor must remove expired or revoked keys
+before issuing keys.json. The CLI verifies the supplied pins only. Neither a
+self-reported record timestamp nor a signature establishes current key validity.
+
+Exit 1 includes mismatches, crashes, timeouts and malformed responses. The
+failure count is null when the probe could not return a usable comparison.
+Exit 2 includes invalid evidence, an unverifiable merge and a failed Docker
+image preflight. Ambiguous nonzero container exits after preflight count as
+failures. Neither nonzero status grants acceptance credit. The signed smoke
+runs in its own workflow and does not participate in the public replay join.
