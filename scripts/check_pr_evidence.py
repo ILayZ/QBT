@@ -80,6 +80,8 @@ def policy(paths):
 
     # Changes to the trust implementation also require the stronger review tier.
     evidence_controls = {
+        "scripts/acceptance_freeze.py",
+        "scripts/test_acceptance_freeze.py", "docs/independent-acceptance.md",
         "scripts/check_pr_evidence.py", "scripts/collect_pr_ci_observation.py",
         "scripts/hosted_pr_evidence.py", "scripts/pr_evidence_gate.py",
         "docs/examples/pr-evidence/verification-evidence.schema.json",
