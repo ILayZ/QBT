@@ -192,3 +192,76 @@ A missing, non-regular, empty or oversized parser is a failed candidate
 (`invalid_module`). Its module digest and mismatch count are null. Each
 execution also checks that 1.25 parses successfully outside the private
 case count. A reject-all parser fails with `positive_control`.
+
+## Procedural experiment 1
+
+Use this explicit research mode only for the pinned, reviewed paper parser
+at da2db11ee0efff1e73a1222df2a6690b831d92d5. It is never a fallback for
+failed signed verification. It cannot grant approval or affect the RES-03
+verdict. No key, signature or access-time assertion is required or inferred.
+
+### Retrospective protocol and selection bias
+
+The supervisor saw the **private cases.json**, the implementation, developer
+tests and public cases before choosing the decimal-bound mutation family.
+The first public baseline ran before scoring but after that exposure. There
+was no independent preregistration. Designer blindness is an unverified
+process assertion based on a fresh conversation and a contract-only brief.
+The reported differences are descriptive, with no unbiased estimate of
+incremental detection or evidence of independent discovery.
+
+The panel compares the original with every legal single +1 or -1 edit to a
+finite repetition bound in FIXED_DECIMAL and the existing zero-value control.
+Retain all variants. This is one experiment. The eight mutants share a parser.
+
+### Reproduce a v2 score
+
+1. Use a clean, reviewed supervisor checkout of the exact PR head with full
+   history. Keep it separate from the PR runner. Never run unreviewed code
+   with private inputs. Actions measures only public data. Both modes require
+   CPython 3.12. The baseline pin includes the exact patch version, script,
+   probe and fixture hashes, variant identities and outcomes. Use the same
+   patch as the hosted workflow (3.12.16). Full build strings and timings are
+   recorded separately and excluded from the pin.
+2. Before scoring, publish the public baseline marker, PR head, successful
+   Actions run ID and attempt in a timestamped PR comment. Verify them in
+   GitHub and retain the comment URL privately. Supply those exact values
+   below. The CLI checks HEAD and recomputes the baseline. Run metadata is
+   operator supplied and unauthenticated. A later repeat cannot establish
+   earlier blindness. In future experiments, register the mutation rule
+   before the supervisor sees any hidden case.
+3. Use the supervisor archive with supervisor/task.json, supervisor/selection.json,
+   package/inputs, package/cases.json and package/manifest.json under PRIVATE_FOLDER.
+   A flat custody transfer is incomplete. Copy its three package files into
+   package/ without reformatting. Obtain the current task from the supervisor
+   registry. After independently verifying the selected canonical manifest
+   digest against that registry, create supervisor/selection.json with exactly
+   one field, e.g. `{"manifest_sha256":"<64 lowercase hex characters>"}`.
+   Never trust a PR-supplied selection or derive the trusted pin solely from
+   an unverified handoff. The unsigned check recomputes the manifest and
+   compares the supplied selection. It detects drift. No custody, access
+   chronology or protection against a dishonest supervisor is verified.
+4. Keep the folder and output private and outside the checkout. The shared
+   loader permits 1–64 unique values and 1–64 printable ASCII characters per
+   field. Require valid and invalid controls and at least one additional input.
+   The private runner handles only the reviewed pinned snapshot and its
+   deterministic edits. It is not a general sandbox.
+
+```bash
+umask 077
+python3 scripts/acceptance_procedural.py score "$PRIVATE_FOLDER" "$BASELINE_PIN" \
+  --run-id "$RUN_ID" --attempt "$ATTEMPT" --pr-head "$PR_HEAD" > "$PRIVATE_REPORT"
+```
+
+Exit 0 means the original matched, 1 means a private disagreement on the
+original and 2 means invalid evidence or unavailable execution. Original
+execution errors invalidate the experiment. A mutant layer timeout or probe
+error leaves a null outcome and a redacted per-layer error. Report those
+separately from semantic mismatches. Do not count incomplete layers as
+passes or unique detections. Check the zero control completed successfully
+before interpreting results. Compare counts per mutant, excluding public
+inputs and the sanity value from the additional layer. Measurements in
+timings_ns separate snapshots from unit, public, private and additional
+subprocess durations. Timings include process startup. The unit module
+has a different workload from either fixture set. Compare within the same
+host and never treat these timings as model spend or full CI latency.
