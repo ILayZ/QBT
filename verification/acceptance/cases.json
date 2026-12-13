@@ -2,5 +2,8 @@
   {"value":"0.00000001","expected":"0.00000001"},
   {"value":"0.00000000","expected":"invalid"},
   {"value":"-1","expected":"invalid"},
-  {"value":"0.000000001","expected":"invalid"}
+  {"value":"0.000000001","expected":"invalid"},
+  {"value":"999999999999","expected":"999999999999"},
+  {"value":"1000000000000","expected":"invalid"},
+  {"value":"01","expected":"invalid"}
 ]

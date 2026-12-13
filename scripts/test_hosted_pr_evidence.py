@@ -400,6 +400,14 @@ class GateTest(unittest.TestCase):
             ) as mock_dt:
                 mock_dt.now.return_value = ARGS["now"]
                 self.assertEqual(main(), 0)
+                core = {path: path.read_bytes() for path in directory.iterdir()}
+                self.assertEqual(len(core), 4)
+                argv.append("--replay-only")
+                interrupted = patch("hosted_pr_evidence.observe_replay", side_effect=KeyboardInterrupt)
+                with interrupted, self.assertRaises(KeyboardInterrupt):
+                    main()
+                self.assertEqual(core, {path: path.read_bytes() for path in directory.iterdir()})
+                self.assertEqual(main(), 0)
             self.assertFalse((directory / "unavailable.json").exists())
             self.assertTrue((directory / "trusted-snapshot.json").exists())
             replay = json.loads((directory / "public-replay-observation.json").read_text())

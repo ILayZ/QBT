@@ -133,3 +133,35 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(report["expected_failures"], {"candidate": [], "seeded": [1]})
                 self.assertEqual(report["custody"], "unsigned-runner-clock")
                 self.assertEqual((report["event"], report["ref"], report["tool_sha"]), (event, ref, tool))
+
+    def test_reject_context_before_reading_registration(self):
+        sha = "a" * 40
+        env = dict(
+            GITHUB_EVENT_NAME="pull_request",
+            GITHUB_REF="refs/pull/391/merge",
+            TOOL_SHA=sha,
+            GITHUB_SHA=sha,
+            REGISTRATION_ID="1",
+        )
+        dispatch = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/develop")
+        for change in (
+            dict(TOOL_SHA="b" * 40),
+            dict(TOOL_SHA="z" * 40, GITHUB_SHA="z" * 40),
+            dict(GITHUB_EVENT_NAME="workflow_dispatch"),
+            dispatch | dict(TOOL_SHA="b" * 40, GITHUB_SHA="b" * 40),
+            dict(TOOL_SHA="b" * 40, GITHUB_SHA="b" * 40),
+            dict(GITHUB_REF="refs/heads/develop"),
+            dict(GITHUB_EVENT_NAME="push"),
+            dict(REGISTRATION_ID="0"),
+            dict(REGISTRATION_ID=""),
+        ):
+            with (
+                self.subTest(change=change),
+                tempfile.TemporaryDirectory() as d,
+                chdir(d),
+                patch.dict(os.environ, env | change, clear=True),
+                patch("sys.argv", ["cli", "replay", sha, "42", "1", "--candidate", sha]),
+            ):
+                with self.assertRaises(ValueError):
+                    runner.main()
+                self.assertFalse(Path("replay.json").exists())

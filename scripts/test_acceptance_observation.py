@@ -145,3 +145,15 @@ class PublicReplayTests(unittest.TestCase):
         result = self.check("unavailable", fail)
         self.assertNotIn("sensitive", str(result))
         self.assertEqual(result["reason"], "api")
+
+    def test_local_workflow_read_failure(self):
+        def missing(path):
+            raise FileNotFoundError("private")
+
+        result = observe(self.get, self.report, missing, ARGS["now"], OBSERVER)
+        self.assertEqual(result["reason"], "local_io")
+
+    def test_failed_and_skipped_jobs(self):
+        for conclusion in ("failure", "skipped"):
+            self.jobs[0]["conclusion"] = conclusion
+            self.check("unsuccessful")

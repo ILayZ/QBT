@@ -96,7 +96,7 @@ assertion makes the bundle unavailable rather than partially verified.
 The bundle is not an attestation of the E2E binary digest or exact test tool
 versions, and does not contain candidate payloads.
 
-For a non-documentation bundle, `public-replay-observation.json` records the
+After the core upload a separate one-minute step writes the optional public-replay-observation artifact. For a non-documentation bundle, `public-replay-observation.json` records the
 RES-04 public rehearsal separately. The observer queries GitHub metadata only.
 It joins the latest matching PR run to the same base, head and tested merge,
 checks the replay workflow against the observer revision, checks both fresh
@@ -112,10 +112,10 @@ code that can simulate fixture answers. The observation always carries
 `independent=false` and contributes no approval or verification credit.
 
 `not_observed` means no matching run was visible (including path filters).
-`pending` and `unsuccessful` describe run status. A changed workflow, stale
+`pending` and `unsuccessful` describe run status. Failed or skipped jobs yield `unsuccessful`, old jobs yield `stale`. A changed workflow, stale
 job, or unavailable metadata cannot produce `replay_observed`. For unavailable
 observations the summary and record include a fixed reason. Check metadata
-access for `api`, response shape for `schema`, or identity and consistency
+access for `api`, local workflow readability for `local_io`, response shape for `schema`, or identity and consistency
 checks for `binding`. Raw errors are omitted. If the replay
 finishes after the CI observer, rerun the observer for the same current CI
 attempt. After a replay retry use a full rerun so both jobs and artifacts

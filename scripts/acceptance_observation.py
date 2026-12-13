@@ -77,7 +77,10 @@ def collect(get, context, workflow_blob, now, observer_sha):
         return dict(info, status="pending")
     if run["conclusion"] != "success":
         return dict(info, status="unsuccessful")
-    trusted = workflow_blob(Path(WORKFLOW))
+    try:
+        trusted = workflow_blob(Path(WORKFLOW))
+    except OSError:
+        return dict(info, status="unavailable", reason="local_io")
     if any(get(f"contents/{WORKFLOW}", ref=ref)["sha"] != trusted for ref in (base, tested)):
         return dict(info, status="workflow_changed")
     pins = tool_pins(get, observer_sha)
@@ -91,7 +94,7 @@ def collect(get, context, workflow_blob, now, observer_sha):
     for job in jobs:
         row = bind_job(job, run_id=rid, attempt=attempt, head=head, now=now)
         if row["status"] != "observed_success":
-            return dict(info, status=row["status"])
+            return dict(info, status=row["status"] if row["status"] in ("pending", "stale") else "unsuccessful")
         if job["name"] == "replay":
             # Only the pinned workflow binds the label to the candidate passed to the pinned runner.
             steps = [s for s in job["steps"] if s["name"].startswith("Replay pinned candidate ")]
