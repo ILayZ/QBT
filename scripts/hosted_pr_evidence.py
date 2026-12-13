@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 
+from acceptance_observation import observe as observe_replay
 from check_pr_evidence import SHA, SNAPSHOT, build, canonical, expect, identity, strict_load, text
 from collect_pr_ci_observation import (
     WORKFLOW,
@@ -276,11 +277,14 @@ def main():
         else:
             output = (("trusted-snapshot", snapshot), ("verification-evidence", report),
                       ("github-pr-observation", observation), ("provenance", provenance))
+            replay = observe_replay(get, report, workflow_blob, datetime.now(timezone.utc))
+            output += (("public-replay-observation", replay),)
             gate = provenance["gate"]
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
             summary += f"; gate {gate['verdict']}"
             if gate["blockers"]:
                 summary += " (" + ", ".join(gate["blockers"]) + ")"
+            summary += f"; public replay {replay['status']} (independent=false)"
         for name, value in output:
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"

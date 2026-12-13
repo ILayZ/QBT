@@ -84,11 +84,11 @@ def require_current_base(get, base_ref, base):
     expect(branch["object"]["sha"] == base, "target branch moved; refresh the PR and CI before observing")
 
 
-def run_matches(run, pr, base, head, bound):
+def run_matches(run, pr, base, head, bound, *, workflow=WORKFLOW):
     pr_id, repo_id, base_ref, head_repo_id, _ = bound
     return (
         run["repository"]["id"] == repo_id and run["head_repository"]["id"] == head_repo_id
-        and run["event"] == "pull_request" and run["path"] == WORKFLOW and run["head_sha"] == head
+        and run["event"] == "pull_request" and run["path"] == workflow and run["head_sha"] == head
         and any(
             x["id"] == pr_id and x["number"] == pr and x["base"]["sha"] == base
             and x["base"]["repo"]["id"] == repo_id and x["base"]["ref"] == base_ref
