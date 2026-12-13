@@ -1,0 +1,6 @@
+[
+  {"value":"0.00000001","expected":"0.00000001"},
+  {"value":"0.00000000","expected":"invalid"},
+  {"value":"-1","expected":"invalid"},
+  {"value":"0.000000001","expected":"invalid"}
+]

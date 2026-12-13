@@ -48,3 +48,31 @@ The pin covers the canonical RES-03 JSON serialization including its final newli
 ## Remaining pilot work
 
 Collect trusted receipts and run 3–5 historical cases against both ordinary and independently designed suites. Include a seeded mismatch that passes developer tests and a correct control. Run untrusted code without secrets or write privileges, reject empty discovery and bind results to base, head and tested merge SHA in the trusted observer. Compare unique defects, false positives, elapsed time and model spend per case. Record limitations and a rollout recommendation before considering enforcement. No protection changes without maintainer authorization.
+
+## Public registration and replay rehearsal
+
+The RES-04 public replay workflow exercises the paper decimal contract in
+`verification/acceptance`. The registration job freezes the public files, publishes
+a 14-day registration artifact and passes its artifact ID and canonical SHA-256
+to a fresh runner. The runner rechecks the contract, cases, base and run attempt.
+Rerun all jobs together. A partial retry deliberately rejects the older registration.
+
+PR runs use the synthetic merge revision for both tools and candidate and are
+untrusted. Once installed on the default branch, dispatch from reviewed develop
+with a full candidate commit SHA in this repository to separate the tool and
+candidate revisions. Check the workflow SHA, run ID, attempt and artifact ID in
+Actions. A dispatch is a module comparison and makes no PR merge claim.
+
+Only the candidate module from the exact Git blob enters a read-only, unprivileged,
+network-disabled container. The host compares bounded output with expected values.
+The ordinary example is 1.25. Both variants must pass it. The seeded variant
+relaxes the positive guard and must fail only case index 1 (zero). A changed guard,
+missing Docker, unavailable digest, malformed response or unexpected outcome fails
+the job. Inspect the job log for infrastructure errors and replay.json for completed
+comparisons. A fixture-aware candidate can fake answers.
+
+These fixtures are public. The registration time is a runner clock sample and
+the replay start records job ordering only. Neither establishes first access by
+a designer. Reports explicitly set independent=false. Keep confidential suites
+out of Actions artifacts accessible to developers. Private suite custody, an
+external access log and independent review remain prerequisites for blind use.

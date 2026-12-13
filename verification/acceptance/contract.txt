@@ -1,0 +1,3 @@
+apps.agents.paper.parse_decimal(value, field, positive=True) returns a Decimal
+for a positive fixed-point string with at most eight fractional places.
+Reject zero, negative values and excess precision with InvalidInput.
