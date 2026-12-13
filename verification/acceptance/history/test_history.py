@@ -18,6 +18,8 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(
             deployment_image(f"# syntax=docker/dockerfile:1\n\nFROM --platform=linux/amd64 {image} AS run"), image
         )
+        with self.assertRaisesRegex(ValueError, "multi-stage"):
+            deployment_image(f"FROM {image}\nFROM {image}")
         for invalid in ("", "FROM", "FROM python:latest", "FROM python:3@sha256:abc"):
             with self.assertRaises(ValueError):
                 deployment_image(invalid)

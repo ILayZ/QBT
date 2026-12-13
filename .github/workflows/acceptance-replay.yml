@@ -1,7 +1,7 @@
 name: RES-04 public replay
 on:
   pull_request:
-    branches: [develop, res-04/acceptance-freeze, res-04/registered-replay]
+    branches: [develop, res-04/registered-replay]
     paths:
       - '.github/workflows/acceptance-replay.yml'
       - 'apps/agents/paper.py'
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Full candidate commit SHA in ILayZ/QBT
+        description: Full fetchable candidate SHA (no branch membership check)
         required: true
         type: string
 
