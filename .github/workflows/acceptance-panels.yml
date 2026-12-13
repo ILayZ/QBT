@@ -1,0 +1,35 @@
+name: RES-04 component baselines
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'verification/acceptance/panels/**'
+      - '.github/workflows/acceptance-panels.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.16'
+      - name: Run pinned public test modules
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m unittest discover -s verification/acceptance/panels -v
+          python verification/acceptance/panels/runner.py baseline | tee "$RUNNER_TEMP/panels.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: component-baseline-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/panels.txt
+          retention-days: 14
+          if-no-files-found: error
