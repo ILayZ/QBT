@@ -56,7 +56,10 @@ a symlink. The supervisor must also secure parent directories against writes.
 Run `python scripts/acceptance_freeze.py TASK INPUTS BUNDLE verify-signed MANIFEST CUSTODY ACCESS KEYS`.
 The keys JSON maps `custody` and `access` to distinct Ed25519 public keys
 (the base64 field of each OpenSSH public key). Each service signs its own
-canonical JSON bytes using `ssh-keygen -Y sign -f PRIVATE_KEY -n NAMESPACE RECORD`
+canonical bytes using RES-03 canonical() (Python json.dumps with sort_keys=True,
+indent=2, ensure_ascii=True and allow_nan=False, followed by a single LF,
+encoded as UTF-8). Sign these exact
+bytes using `ssh-keygen -Y sign -f PRIVATE_KEY -n NAMESPACE RECORD`
 in its own environment. Supply the resulting detached signatures beside
 the records with the suffix `.sig`. Never pass private keys to this tool.
 

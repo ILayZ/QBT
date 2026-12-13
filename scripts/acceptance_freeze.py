@@ -92,7 +92,7 @@ def verify_signed(task, inputs, bundle, manifest, custody_path, access_path, key
             allowed.write_text(f"{role} ssh-ed25519 {key}\n")
             result = subprocess.run(
                 [
-                    "ssh-keygen",
+                    "/usr/bin/ssh-keygen",
                     "-Y",
                     "verify",
                     "-f",
@@ -106,6 +106,7 @@ def verify_signed(task, inputs, bundle, manifest, custody_path, access_path, key
                 ],
                 input=canonical(record).encode(),
                 capture_output=True,
+                env={"LC_ALL": "C"},
                 timeout=10,
             )
             expect(result.returncode == 0, f"invalid {role} signature")
