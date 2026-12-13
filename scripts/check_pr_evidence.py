@@ -82,6 +82,7 @@ def policy(paths):
     evidence_controls = {
         "scripts/acceptance_freeze.py",
         "scripts/acceptance_replay.py",
+        "scripts/acceptance_pilot.py", "scripts/test_acceptance_pilot.py",
         "scripts/acceptance_observation.py", "scripts/test_acceptance_observation.py",
         "scripts/test_acceptance_replay.py",
         "scripts/test_acceptance_freeze.py", "docs/independent-acceptance.md",
