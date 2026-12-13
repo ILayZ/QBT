@@ -30,7 +30,7 @@ printf 'Pending orders survive restart' > "$d/inputs"
 printf 'restart test' > "$d/bundle"
 spec=$(sha256sum "$d/inputs" | cut -d' ' -f1)
 cat > "$d/task" <<EOF
-{"repository":"ILayZ/QBT","issue":376,"revision":1,
+{"repository":"ILayZ/QBT","issue":376,"revision":1,"issued_at":"2026-12-13T00:59:00Z",
  "base_sha":"$(git rev-parse HEAD)","inputs_sha256":"$spec"}
 EOF
 tool=(python scripts/acceptance_freeze.py "$d/task" "$d/inputs" "$d/bundle")
@@ -44,6 +44,33 @@ EOF
 ```
 
 The pin covers the canonical RES-03 JSON serialization including its final newline. Use the exact freeze output. Whole-second UTC ties between storage and access fail closed. Use immutable regular files in an isolated workspace. Anyone controlling both the task and receipt can fabricate a consistent history. This tool cannot prove isolation, suite quality or provenance.
+
+## Signed records
+
+The supervisor supplies the current task including registry issuance time
+`issued_at` and the trusted public keys outside PR control. The issuance time
+must be no later than the freeze. Use Linux with OpenSSH and immutable files.
+Inputs and bundle must be regular files. The final path component cannot be
+a symlink. The supervisor must also secure parent directories against writes.
+
+Run `python scripts/acceptance_freeze.py TASK INPUTS BUNDLE verify-signed MANIFEST CUSTODY ACCESS KEYS`.
+The keys JSON maps `custody` and `access` to distinct Ed25519 public keys
+(the base64 field of each OpenSSH public key). Each service signs its own
+canonical JSON bytes using `ssh-keygen -Y sign -f PRIVATE_KEY -n NAMESPACE RECORD`
+in its own environment. Supply the resulting detached signatures beside
+the records with the suffix `.sig`. Never pass private keys to this tool.
+
+| Record | Namespace | Required fields |
+| --- | --- | --- |
+| Custody | qbt-custody-v1 | source, session, manifest_sha256, recorded_at |
+| Access | qbt-access-v1 | source, session, manifest_sha256, first_access_at |
+
+The two sources must differ. Both records must identify the frozen session
+and manifest. The access service must report the earliest grant for that session.
+Signatures authenticate statements. They cannot establish log completeness,
+ownership of the two keys by independent parties or truthful service clocks.
+The unsigned `verify` example above is for consistency rehearsals only.
+Never fall back to it after a signed verification failure.
 
 ## Remaining pilot work
 
