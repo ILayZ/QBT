@@ -103,3 +103,15 @@ the replay start records job ordering only. Neither establishes first access by
 a designer. Reports explicitly set independent=false. Keep confidential suites
 out of Actions artifacts accessible to developers. Private suite custody, an
 external access log and independent review remain prerequisites for blind use.
+
+### Reading public replay reports
+
+The v2 report includes event, ref, tool SHA, registration artifact ID, tested
+SHA, expected failures and verdict. A dispatch leaves candidate_base null.
+Its registration task uses the tool revision as the fixture reference and
+makes no ancestry claim. The fixed issuance time is synthetic. Custody is
+always unsigned-runner-clock. This rehearsal never attempts signed verification.
+Check provenance against GitHub before use because PR code can forge every
+field. A retained report can describe a failed comparison. Require a passed
+verdict and successful jobs. The probe uses the Python 3.15 image pinned by
+apps/agents/deploy/Dockerfile. Main CI runs the replay unit tests on 3.12.

@@ -4,6 +4,8 @@ on:
     branches: [develop, res-04/acceptance-freeze]
     paths:
       - '.github/workflows/acceptance-replay.yml'
+      - 'apps/agents/paper.py'
+      - 'scripts/check_pr_evidence.py'
       - 'scripts/*acceptance*.py'
       - 'verification/acceptance/**'
   workflow_dispatch:
@@ -80,6 +82,8 @@ jobs:
       - name: Replay pinned candidate and seeded control
         env:
           PIN: ${{ needs.register.outputs.pin }}
+          REGISTRATION_ID: ${{ needs.register.outputs.artifact }}
+          TOOL_SHA: ${{ github.workflow_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scripts/acceptance_replay.py replay "$BASE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
