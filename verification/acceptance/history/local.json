@@ -1,0 +1,169 @@
+{
+  "schema": "qbt.historical-replay.v2",
+  "independent": false,
+  "method": "retrospective_known_fix",
+  "image": null,
+  "host_python": "3.12.16",
+  "probe_sha256": "9172ca13a4d8c1e238771980e60a6a51ec1f913a4fe66bd7c2ab1fdda2e96ff5",
+  "runner_sha256": "5d261f1e29661e5257980713e753500485dc0e669d6df8d1f569ee3d167074bd",
+  "cases": [
+    {
+      "case": "timestamps",
+      "pr": 223,
+      "module": "test_lab_gate",
+      "parent": "2c78ca1580c512914df42258518785e9c84ec5fa",
+      "fix": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
+      "parent_tests_tree": "308aef57a43b540e9fdcf767cbd351c71cf8254b",
+      "test_changes": [
+        "46\t0\tapps/agents/tests/test_lab_e2e.py",
+        "8\t0\tapps/agents/tests/test_lab_gate.py"
+      ],
+      "baseline": {
+        "value": 5,
+        "python": "3.12.16",
+        "elapsed_ns": 1491617
+      },
+      "before": {
+        "value": "accepted",
+        "python": "3.12.16",
+        "elapsed_ns": 3879111
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 181471
+      }
+    },
+    {
+      "case": "calendar",
+      "pr": 223,
+      "module": "test_lab_gate",
+      "parent": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
+      "fix": "1827c4c3f20d29011d662c56dfbe17e885ec6bbb",
+      "parent_tests_tree": "c6be6be50e1482015765dd5e01b7e8d6c3582374",
+      "test_changes": [
+        "39\t1\tapps/agents/tests/test_lab.py",
+        "19\t0\tapps/agents/tests/test_lab_e2e.py",
+        "64\t4\tapps/agents/tests/test_lab_gate.py",
+        "40\t5\tapps/agents/tests/test_lab_report.py"
+      ],
+      "baseline": {
+        "value": 6,
+        "python": "3.12.16",
+        "elapsed_ns": 1602523
+      },
+      "before": {
+        "value": [
+          0,
+          3,
+          7,
+          10,
+          16,
+          19,
+          22
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 1038681
+      },
+      "after": {
+        "value": [
+          0,
+          3,
+          9,
+          12,
+          18,
+          21
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 1313962
+      }
+    },
+    {
+      "case": "budget",
+      "pr": 228,
+      "module": "test_lab_collector",
+      "parent": "6334832294af07d5d7fa8d3989f2e7436f242614",
+      "fix": "8aeead382c65dda58f6aafefb48ecf147d85b382",
+      "parent_tests_tree": "6983e2856ae8c916305970e5850e98c26afe29e9",
+      "test_changes": [
+        "14\t7\tapps/agents/tests/test_lab_collector.py"
+      ],
+      "baseline": {
+        "value": 9,
+        "python": "3.12.16",
+        "elapsed_ns": 590654341
+      },
+      "before": {
+        "value": "accepted",
+        "python": "3.12.16",
+        "elapsed_ns": 1506859
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 1520300
+      }
+    },
+    {
+      "case": "twr",
+      "pr": 241,
+      "module": "test_lab_bootstrap",
+      "parent": "349aa8faaa9d425f30252deb8ba4d9e4278e94c2",
+      "fix": "d41ea5581ba3ee846ec5858d7e7aa637f30024e0",
+      "parent_tests_tree": "aacba341148505df976d0b9b0cc3fc6a2da9ff5c",
+      "test_changes": [
+        "32\t2\tapps/agents/tests/test_lab_bootstrap.py"
+      ],
+      "baseline": {
+        "value": 4,
+        "python": "3.12.16",
+        "elapsed_ns": 290309730
+      },
+      "before": {
+        "value": "unavailable",
+        "python": "3.12.16",
+        "elapsed_ns": 51567
+      },
+      "after": {
+        "value": "rejected",
+        "python": "3.12.16",
+        "elapsed_ns": 137986
+      }
+    },
+    {
+      "case": "race",
+      "pr": 253,
+      "module": "test_lab_feed",
+      "parent": "5524dd73d84cec9336d92f09ef5202198346d733",
+      "fix": "2a1db1e78cd9ee1c17f10448c9f7610998222b5c",
+      "parent_tests_tree": "335f9e3908dbe034c665726cbb18d0ace45a5ebc",
+      "test_changes": [
+        "15\t0\tapps/agents/tests/test_lab_feed.py"
+      ],
+      "baseline": {
+        "value": 16,
+        "python": "3.12.16",
+        "elapsed_ns": 578964307
+      },
+      "before": {
+        "value": [
+          "slot_expired",
+          1
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 5335126
+      },
+      "after": {
+        "value": [
+          "already_captured",
+          1
+        ],
+        "python": "3.12.16",
+        "elapsed_ns": 5381681
+      }
+    }
+  ],
+  "wall_ns": 2840673781,
+  "expected_model_calls_during_replay": 0,
+  "design_cost_usd": null
+}

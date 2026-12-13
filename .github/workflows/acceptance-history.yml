@@ -1,0 +1,37 @@
+name: RES-04 historical controls
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'verification/acceptance/history/**'
+      - '.github/workflows/acceptance-history.yml'
+      - 'apps/agents/deploy/Dockerfile'
+
+permissions:
+  contents: read
+
+jobs:
+  historical-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check reference comparison and review policy
+        run: PYTHONPATH=scripts python3 -m unittest discover -s verification/acceptance/history -v
+      - name: Replay five pinned historical pairs
+        env:
+          QBT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          QBT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QBT_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 verification/acceptance/history/run.py "$RUNNER_TEMP/history.json" --docker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: historical-controls-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/history.json
+          retention-days: 14
+          if-no-files-found: error
