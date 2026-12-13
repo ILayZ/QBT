@@ -1,3 +1,5 @@
-apps.agents.paper.parse_decimal(value, field, positive=True) returns a Decimal
-for a positive fixed-point string with at most eight fractional places.
-Reject zero, negative values and excess precision with InvalidInput.
+apps.agents.paper.parse_decimal(value, field, positive=True) accepts only
+positive canonical ASCII fixed-point strings. The integer part is 0 or
+1–12 digits without leading zeros. An optional decimal point must be
+followed by 1–8 digits. Return Decimal preserving scale. Reject zero,
+signs, whitespace, exponents and noncanonical values with InvalidInput.

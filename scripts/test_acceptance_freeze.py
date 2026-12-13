@@ -121,7 +121,7 @@ class FreezeTests(unittest.TestCase):
         )
         self.assertIn("Unsigned consistency only", out)
 
-    def test_signed(self):
+    def signed_fixture(self):
         keys = {}
         paths = []
         for role, field in (("custody", "recorded_at"), ("access", "first_access_at")):
@@ -139,6 +139,10 @@ class FreezeTests(unittest.TestCase):
                 capture_output=True,
             )
         args = (self.task, self.inputs, self.bundle, self.manifest, *paths)
+        return args, keys, paths, record
+
+    def test_signed(self):
+        args, keys, paths, record = self.signed_fixture()
         verify_signed(*args, keys)
         with self.assertRaisesRegex(ValueError, "same signer"):
             verify_signed(*args, dict.fromkeys(keys, keys["access"]))
@@ -151,3 +155,39 @@ class FreezeTests(unittest.TestCase):
             paths[1].write_text(canonical(record | change))
             with self.assertRaisesRegex(ValueError, reason):
                 verify_signed(*args, keys)
+
+    def test_signature_boundaries(self):
+        args, keys, paths, _ = self.signed_fixture()
+        custody = paths[0]
+        raw = custody.read_bytes()
+        custody.write_bytes(raw.replace(b"01:00:01", b"01:00:00"))
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, PATH=""), self.assertRaisesRegex(ValueError, "invalid custody signature"):
+            verify_signed(*args, keys)
+        custody.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "invalid custody signature"):
+            verify_signed(*args, dict(access=keys["custody"], custody=keys["access"]))
+        sig = custody.with_suffix(".sig")
+        sig.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            verify_signed(*args, keys)
+        sig.unlink()
+        with self.assertRaises(ValueError):
+            verify_signed(*args, keys)
+        subprocess.run(
+            [
+                "ssh-keygen",
+                "-Y",
+                "sign",
+                "-f",
+                str(self.bundle.with_name("custody-key")),
+                "-n",
+                "qbt-access-v1",
+                str(custody),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with self.assertRaisesRegex(ValueError, "invalid custody signature"):
+            verify_signed(*args, keys)

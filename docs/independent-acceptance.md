@@ -56,7 +56,10 @@ a symlink. The supervisor must also secure parent directories against writes.
 Run `python scripts/acceptance_freeze.py TASK INPUTS BUNDLE verify-signed MANIFEST CUSTODY ACCESS KEYS`.
 The keys JSON maps `custody` and `access` to distinct Ed25519 public keys
 (the base64 field of each OpenSSH public key). Each service signs its own
-canonical JSON bytes using `ssh-keygen -Y sign -f PRIVATE_KEY -n NAMESPACE RECORD`
+canonical bytes using RES-03 canonical() (Python json.dumps with sort_keys=True,
+indent=2, ensure_ascii=True and allow_nan=False, followed by a single LF,
+encoded as UTF-8). Sign these exact
+bytes using `ssh-keygen -Y sign -f PRIVATE_KEY -n NAMESPACE RECORD`
 in its own environment. Supply the resulting detached signatures beside
 the records with the suffix `.sig`. Never pass private keys to this tool.
 
@@ -86,7 +89,8 @@ Rerun all jobs together. A partial retry deliberately rejects the older registra
 
 PR runs use the synthetic merge revision for both tools and candidate and are
 untrusted. Once installed on the default branch, dispatch from reviewed develop
-with a full candidate commit SHA in this repository to separate the tool and
+with any fetchable full candidate commit SHA. No branch reachability or review
+claim is made, including for fork objects. This separates the tool and
 candidate revisions. Check the workflow SHA, run ID, attempt and artifact ID in
 Actions. A dispatch is a module comparison and makes no PR merge claim.
 

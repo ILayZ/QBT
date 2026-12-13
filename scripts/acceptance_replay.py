@@ -173,6 +173,8 @@ def main():
             stream.write(canonical(record))
         print("pin=" + pin(record))
         return
+    for name in ("GITHUB_EVENT_NAME", "GITHUB_REF", "TOOL_SHA", "REGISTRATION_ID", "GITHUB_SHA"):
+        expect(os.environ.get(name), f"missing {name}")
     event = os.environ["GITHUB_EVENT_NAME"]
     ref = os.environ["GITHUB_REF"]
     tool = os.environ["TOOL_SHA"]
