@@ -192,3 +192,53 @@ A missing, non-regular, empty or oversized parser is a failed candidate
 (`invalid_module`). Its module digest and mismatch count are null. Each
 execution also checks that 1.25 parses successfully outside the private
 case count. A reject-all parser fails with `positive_control`.
+
+## Procedural experiment 1
+
+Use this explicit research mode only for the pinned, reviewed paper parser
+at da2db11ee0efff1e73a1222df2a6690b831d92d5. It is never a fallback for
+failed signed verification. It cannot grant approval or affect the RES-03
+verdict. No key, signature or access-time assertion is required or inferred.
+
+### Protocol locked before scoring
+
+Compare the unmodified snapshot with every legal single +1 or -1 edit to a
+finite repetition bound in FIXED_DECIMAL and the existing zero-value control.
+Retain all variants including easy ones. The designer worked from the contract
+in a fresh conversation. The supervisor saw the suite and implementation
+before choosing this mutation family. This is a retrospective, designer-blind
+mutation experiment. No independently blinded developer or separate custody
+service participated. Do not treat 8 mutants as 8 independent PRs.
+
+1. The RES-04 procedural baseline workflow runs only public data. It measures
+   the eight original test_paper tests on each separate Python process and
+   the public cases against the same parser. Preserve the PR SHA, run ID,
+   attempt and RES04_BASELINE_SHA256 marker from the successful job. The
+   artifact archive digest is different from the canonical report pin.
+2. On a private supervisor host, use reviewed code with complete Git history
+   and Python 3.12. Confirm the selected task, input and manifest pins against
+   the original private handoff. Never run PR-supplied scripts on private data.
+   Use an owner-only directory outside the checkout. The folder contains
+   supervisor/task.json, supervisor/selection.json, package/inputs,
+   package/manifest.json and package/cases.json. Never put them into Actions.
+3. Run the command below. The private command first reconstructs the public
+   baseline locally and rejects any mismatch before opening the private data.
+   It verifies the freeze and scores the identical parser bytes. The local
+   child processes use the reviewed snapshot and deterministic edits only.
+   This is not a sandbox for arbitrary PRs. A guard rejects scoring in Actions.
+   Use an independent supervisor machine with no developer access for stronger
+   separation. Keep all private results off the repository.
+
+```bash
+umask 077
+python3 scripts/acceptance_procedural.py score "$PRIVATE_FOLDER" "$BASELINE_PIN" > "$PRIVATE_REPORT"
+```
+
+Exit 0 means the original passed, 1 means the original disagreed with the
+suite, and 2 means unavailable. A failed original invalidates positive claims
+until reviewed. Treat unit failures and errors as baseline detections.
+Compare full private detections with additional detections after removing
+public inputs and the pilot sanity value. Count a unique detection only once
+per mutant missed by both public layers. Record false alerts on the original,
+timing, missing model cost data and residual risk. This measures a narrow
+test module, not full CI, novel production defects or profitability.

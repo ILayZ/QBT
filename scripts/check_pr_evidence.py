@@ -83,6 +83,7 @@ def policy(paths):
         "scripts/acceptance_freeze.py",
         "scripts/acceptance_replay.py",
         "scripts/acceptance_pilot.py", "scripts/test_acceptance_pilot.py",
+        "scripts/acceptance_procedural.py", "scripts/test_acceptance_procedural.py",
         "scripts/acceptance_observation.py", "scripts/test_acceptance_observation.py",
         "scripts/test_acceptance_replay.py",
         "scripts/test_acceptance_freeze.py", "docs/independent-acceptance.md",
