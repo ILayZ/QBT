@@ -40,7 +40,14 @@ def pin(value):
 
 def register(base, run, attempt):
     contract = FIXTURE / "contract.txt"
-    task = dict(repository="ILayZ/QBT", issue=376, revision=1, base_sha=base, inputs_sha256=digest(contract))
+    task = dict(
+        repository="ILayZ/QBT",
+        issue=376,
+        revision=1,
+        issued_at="2026-12-13T00:00:00Z",
+        base_sha=base,
+        inputs_sha256=digest(contract),
+    )
     manifest = freeze(task, contract, FIXTURE / "cases.json", "public-control", f"{run}/{attempt}", now())
     return {"manifest": manifest, "recorded_at": now(), "manifest_sha256": pin(manifest)}
 
