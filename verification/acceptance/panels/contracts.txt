@@ -1,0 +1,34 @@
+QBT RES-04 experiments 2–5. Base da2db11ee0efff1e73a1222df2a6690b831d92d5.
+Design black-box cases independently using only these contracts. No previous
+chat, external tools or repository access. Do not execute anything. Return
+one JSON object keyed by schedule, holdout, budget and seed. Each value is
+an array of 8 to 16 distinct [input, expected] pairs. No other fields or prose.
+If ambiguous, ask for clarification before freezing.
+
+schedule: input [size, absolute_start, interval, deferral]. A window has size
+bars numbered locally from 0. Contributions start on absolute multiples of
+interval including absolute zero. Each is due at the close deferral bars
+after its start. Include it only if the next bar after that close still
+belongs to the window. Return ordered [local_start, local_due] pairs.
+Use integers 2<=size<=40, 0<=absolute_start<=100, 1<=interval<=40,
+0<=deferral<=size-2. No limit of one active contribution.
+
+holdout: input [gain, drawdown_reduction, advantage_threshold,
+improvement_threshold, allowed_shortfall], in integer basis points.
+First two may be signed. Last three are positive. Absolute values <=10000.
+If gain meets or exceeds advantage threshold return "return_advantage".
+Otherwise if reduction meets or exceeds improvement threshold, return
+"drawdown_reduction_with_bounded_shortfall" when gain is at least negative
+allowed shortfall, else "excess_return_shortfall". Otherwise return
+"neither_threshold_met". The first two labels are passing outcomes.
+
+budget: input [input_token_cap, output_token_cap, input_price, output_price].
+Caps are positive integers up to 131072 and 4096 respectively. Each price
+is an integer from 1 to 1000000000 nano-USD per token. Return the exact
+integer reservation in nano-USD for one call if both caps are fully used.
+Only valid inputs. No actual provider requests.
+
+seed: input a JSON scalar (null, bool, string, integer or float). A bootstrap
+seed is admissible only if its type is integer and it is an unsigned 64-bit
+value. Booleans and floating-point values are distinct from integers.
+Return JSON true or false. Preserve exact JSON number types and digits.
