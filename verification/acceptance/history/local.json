@@ -1,11 +1,11 @@
 {
-  "schema": "qbt.historical-replay.v1",
+  "schema": "qbt.historical-replay.v2",
   "independent": false,
   "method": "retrospective_known_fix",
   "image": null,
   "host_python": "3.12.16",
   "probe_sha256": "9172ca13a4d8c1e238771980e60a6a51ec1f913a4fe66bd7c2ab1fdda2e96ff5",
-  "runner_sha256": "7c2d6f1d8ce172a6474e0f39f7046fdb2c2d9cf0a769108b334b3529aa8b6c7f",
+  "runner_sha256": "fe7da1b5de576c0d2a2821fc66ecbfe727dc2b62a2fc7b8b78b3ccec2ba70164",
   "cases": [
     {
       "case": "timestamps",
@@ -13,20 +13,25 @@
       "module": "test_lab_gate",
       "parent": "2c78ca1580c512914df42258518785e9c84ec5fa",
       "fix": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
+      "parent_tests_tree": "308aef57a43b540e9fdcf767cbd351c71cf8254b",
+      "test_changes": [
+        "46\t0\tapps/agents/tests/test_lab_e2e.py",
+        "8\t0\tapps/agents/tests/test_lab_gate.py"
+      ],
       "baseline": {
         "value": 5,
         "python": "3.12.16",
-        "elapsed_ns": 1176726
+        "elapsed_ns": 1324847
       },
       "before": {
         "value": "accepted",
         "python": "3.12.16",
-        "elapsed_ns": 3811190
+        "elapsed_ns": 2609045
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 80590
+        "elapsed_ns": 63284
       }
     },
     {
@@ -35,10 +40,17 @@
       "module": "test_lab_gate",
       "parent": "5b48993b5f009ffc12dc28e65c3e3e8f366ebba2",
       "fix": "1827c4c3f20d29011d662c56dfbe17e885ec6bbb",
+      "parent_tests_tree": "c6be6be50e1482015765dd5e01b7e8d6c3582374",
+      "test_changes": [
+        "39\t1\tapps/agents/tests/test_lab.py",
+        "19\t0\tapps/agents/tests/test_lab_e2e.py",
+        "64\t4\tapps/agents/tests/test_lab_gate.py",
+        "40\t5\tapps/agents/tests/test_lab_report.py"
+      ],
       "baseline": {
         "value": 6,
         "python": "3.12.16",
-        "elapsed_ns": 1548151
+        "elapsed_ns": 1851493
       },
       "before": {
         "value": [
@@ -51,7 +63,7 @@
           22
         ],
         "python": "3.12.16",
-        "elapsed_ns": 984850
+        "elapsed_ns": 1071440
       },
       "after": {
         "value": [
@@ -63,7 +75,7 @@
           21
         ],
         "python": "3.12.16",
-        "elapsed_ns": 1031740
+        "elapsed_ns": 1036156
       }
     },
     {
@@ -72,20 +84,24 @@
       "module": "test_lab_collector",
       "parent": "6334832294af07d5d7fa8d3989f2e7436f242614",
       "fix": "8aeead382c65dda58f6aafefb48ecf147d85b382",
+      "parent_tests_tree": "6983e2856ae8c916305970e5850e98c26afe29e9",
+      "test_changes": [
+        "14\t7\tapps/agents/tests/test_lab_collector.py"
+      ],
       "baseline": {
         "value": 9,
         "python": "3.12.16",
-        "elapsed_ns": 537827087
+        "elapsed_ns": 535728543
       },
       "before": {
         "value": "accepted",
         "python": "3.12.16",
-        "elapsed_ns": 1083137
+        "elapsed_ns": 1638476
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 1009878
+        "elapsed_ns": 1709481
       }
     },
     {
@@ -94,20 +110,24 @@
       "module": "test_lab_bootstrap",
       "parent": "349aa8faaa9d425f30252deb8ba4d9e4278e94c2",
       "fix": "d41ea5581ba3ee846ec5858d7e7aa637f30024e0",
+      "parent_tests_tree": "aacba341148505df976d0b9b0cc3fc6a2da9ff5c",
+      "test_changes": [
+        "32\t2\tapps/agents/tests/test_lab_bootstrap.py"
+      ],
       "baseline": {
         "value": 4,
         "python": "3.12.16",
-        "elapsed_ns": 304718220
+        "elapsed_ns": 320982113
       },
       "before": {
         "value": "unavailable",
         "python": "3.12.16",
-        "elapsed_ns": 43174
+        "elapsed_ns": 45558
       },
       "after": {
         "value": "rejected",
         "python": "3.12.16",
-        "elapsed_ns": 76334
+        "elapsed_ns": 81972
       }
     },
     {
@@ -116,10 +136,14 @@
       "module": "test_lab_feed",
       "parent": "5524dd73d84cec9336d92f09ef5202198346d733",
       "fix": "2a1db1e78cd9ee1c17f10448c9f7610998222b5c",
+      "parent_tests_tree": "335f9e3908dbe034c665726cbb18d0ace45a5ebc",
+      "test_changes": [
+        "15\t0\tapps/agents/tests/test_lab_feed.py"
+      ],
       "baseline": {
         "value": 16,
         "python": "3.12.16",
-        "elapsed_ns": 471658006
+        "elapsed_ns": 512224859
       },
       "before": {
         "value": [
@@ -127,7 +151,7 @@
           1
         ],
         "python": "3.12.16",
-        "elapsed_ns": 3392464
+        "elapsed_ns": 3444131
       },
       "after": {
         "value": [
@@ -135,11 +159,11 @@
           1
         ],
         "python": "3.12.16",
-        "elapsed_ns": 3473346
+        "elapsed_ns": 3128189
       }
     }
   ],
-  "wall_ns": 2510995819,
-  "model_calls_during_replay": 0,
+  "wall_ns": 2785445375,
+  "expected_model_calls_during_replay": 0,
   "design_cost_usd": null
 }

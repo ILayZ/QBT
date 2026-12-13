@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -153,6 +154,23 @@ def run(image):
                 module="test_lab_" + module,
                 parent=parent,
                 fix=fix,
+                parent_tests_tree=subprocess.check_output(
+                    ["git", "--no-replace-objects", "rev-parse", parent + ":apps/agents/tests"], text=True
+                ).strip(),
+                test_changes=subprocess.check_output(
+                    [
+                        "git",
+                        "--no-replace-objects",
+                        "diff",
+                        "--numstat",
+                        "--no-renames",
+                        parent,
+                        fix,
+                        "--",
+                        "apps/agents/tests",
+                    ],
+                    text=True,
+                ).splitlines(),
                 baseline=execute(parent, parent, module, "baseline", count, image),
                 before=execute(parent, parent, module, name, before, image),
                 after=execute(fix, parent, module, name, after, image),
@@ -161,7 +179,7 @@ def run(image):
     if len({r["case"] for r in rows}) != 5:
         raise ValueError("incomplete pilot")
     return dict(
-        schema="qbt.historical-replay.v1",
+        schema="qbt.historical-replay.v2",
         independent=False,
         method="retrospective_known_fix",
         image=image,
@@ -170,9 +188,40 @@ def run(image):
         runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         cases=rows,
         wall_ns=time.perf_counter_ns() - start,
-        model_calls_during_replay=0,
+        expected_model_calls_during_replay=0,
         design_cost_usd=None,
     )
+
+
+def deployment_image(dockerfile):
+    for line in dockerfile.splitlines():
+        parts = line.split()
+        if not parts or parts[0].upper() != "FROM":
+            continue
+        args = parts[1:]
+        if args and args[0].startswith("--platform="):
+            args = args[1:]
+        if not args or not re.fullmatch(r"python:[a-zA-Z0-9_.-]+@sha256:[0-9a-f]{64}", args[0]):
+            raise ValueError("first FROM must specify a digest-pinned Python image")
+        return args[0]
+    raise ValueError("no FROM instruction in agent Dockerfile")
+
+
+def stable(report):
+    # Different Python runtimes and timings are expected across local and hosted runs.
+    data = json.loads(json.dumps(report))
+    for key in ("host_python", "image", "wall_ns"):
+        del data[key]
+    for case in data["cases"]:
+        for stage in ("baseline", "before", "after"):
+            del case[stage]["elapsed_ns"]
+            del case[stage]["python"]
+    return json.dumps(data, sort_keys=True, allow_nan=False)
+
+
+def compare_reference(report, reference):
+    if stable(report) != stable(reference):
+        raise ValueError("historical results or script hashes differ from local.json")
 
 
 if __name__ == "__main__":
@@ -182,11 +231,23 @@ if __name__ == "__main__":
     args = parser.parse_args()
     image = None
     if args.docker:
-        image = Path("apps/agents/deploy/Dockerfile").read_text().splitlines()[0].split()[1]
-        if not image.startswith("python:") or "@sha256:" not in image:
-            raise ValueError("deployment image must be pinned")
+        image = deployment_image(Path("apps/agents/deploy/Dockerfile").read_text())
         subprocess.run(["docker", "pull", image], check=True, timeout=120)
     report = run(image)
+    if args.docker:
+        compare_reference(report, json.loads((ROOT / "local.json").read_text()))
+        report["reference_match"] = True
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            report["actions"] = {
+                key: os.environ[key]
+                for key in (
+                    "GITHUB_REPOSITORY",
+                    "GITHUB_SHA",
+                    "GITHUB_RUN_ID",
+                    "GITHUB_RUN_ATTEMPT",
+                    "QBT_WORKFLOW_SHA",
+                )
+            }
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")

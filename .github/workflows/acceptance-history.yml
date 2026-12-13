@@ -19,7 +19,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check reference comparison and review policy
+        run: PYTHONPATH=scripts python3 -m unittest discover -s verification/acceptance/history -v
       - name: Replay five pinned historical pairs
+        env:
+          QBT_WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 verification/acceptance/history/run.py "$RUNNER_TEMP/history.json" --docker

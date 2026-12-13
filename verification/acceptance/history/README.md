@@ -1,18 +1,27 @@
 # RES-04.5 historical controls
 
+Use the **RES-04 historical controls** Actions run for the exact PR revision
+and its historical-controls-ATTEMPT artifact as the primary execution record.
+The hosted job compares every baseline count, before/after outcome, revision,
+test-tree ID, test diff stat and both script hashes against local.json.
+It fails on drift. Verify the run and artifact against GitHub before relying
+on the report. A PR author controls both the workflow and the reference.
+This workflow is outside the RES-03 observer, which joins only the public
+replay workflow. A green history job grants no acceptance or merge credit.
+
 All five targeted checks distinguished the known parent behavior from the fix.
 The original affected test modules passed on each parent (40 executions,
 including repeated gate tests). This is a retrospective assay of five known
 changes across four PRs. The designer saw the fixes and their tests. The sample
 cannot estimate blind discovery rates or agent performance.
 
-| PR and fix | Boundary | Original tests passed | Parent observation | Fixed observation | Baseline / before / after (ms) |
+| PR and fix | Boundary | Original tests passed | Parent observation | Fixed observation | Local baseline / before / after (ms) |
 | --- | --- | ---: | --- | --- | ---: |
-| [223](https://github.com/ILayZ/QBT/pull/223) · 5b48993 | Same timestamp across windows | 5 | Accepted | Rejected | 1.177 / 3.811 / 0.081 |
-| [223](https://github.com/ILayZ/QBT/pull/223) · 1827c4c | Contribution every third bar | 6 | Restarted at bars 7 and 16 | Stayed aligned at 9 and 18 | 1.548 / 0.985 / 1.032 |
-| [228](https://github.com/ILayZ/QBT/pull/228) · 8aeead3 | One fewer call than slots | 9 | Accepted | Rejected | 537.827 / 1.083 / 1.010 |
-| [241](https://github.com/ILayZ/QBT/pull/241) · d41ea55 | Missing final TWR observation | 4 | Diagnostic unavailable | Invalid input rejected | 304.718 / 0.043 / 0.076 |
-| [253](https://github.com/ILayZ/QBT/pull/253) · 2a1db1e | Concurrent capture during late read | 16 | Expired | Already captured | 471.658 / 3.392 / 3.473 |
+| [223](https://github.com/ILayZ/QBT/pull/223) · 5b48993 | Same timestamp across windows | 5 | Accepted | Rejected | 1.325 / 2.609 / 0.063 |
+| [223](https://github.com/ILayZ/QBT/pull/223) · 1827c4c | Contribution every third bar | 6 | Restarted at bars 7 and 16 | Stayed aligned at 9 and 18 | 1.851 / 1.071 / 1.036 |
+| [228](https://github.com/ILayZ/QBT/pull/228) · 8aeead3 | One fewer call than slots | 9 | Accepted | Rejected | 535.729 / 1.638 / 1.709 |
+| [241](https://github.com/ILayZ/QBT/pull/241) · d41ea55 | Missing final TWR observation | 4 | Diagnostic unavailable | Invalid input rejected | 320.982 / 0.046 / 0.082 |
+| [253](https://github.com/ILayZ/QBT/pull/253) · 2a1db1e | Concurrent capture during late read | 16 | Expired | Already captured | 512.225 / 3.444 / 3.128 |
 
 ## Reproduction
 
@@ -24,20 +33,26 @@ python3 verification/acceptance/history/run.py history.json --docker
 ```
 
 The hosted job uses 15 disposable containers with no network and a read-only
-snapshot. For trusted local history only, omitting --docker runs historical
+snapshot. All pairs use the same current deployment image, not the image
+from each historical parent. Each stage records its Python version. The
+hosted Python 3.15 environment can differ from the local Python 3.12 run.
+Runtime fields and timings are excluded from the comparison. For trusted local history only, omitting --docker runs historical
 code directly in separate processes. Never use that mode on an untrusted PR.
 Each case checks its Git parent, reconstructs apps/agents, and overlays the
-same parent tests and fixture helpers for both probes. A baseline failure,
+same parent tests and fixture helpers for both probes. Every fix touched
+test files. See test_changes in each case for Git numstat (added lines,
+removed lines, path). Fix-side helper changes are excluded by design,
+so a future incompatible helper could invalidate a comparison. A baseline failure,
 skip, unexpected count, exception or changed outcome fails the run.
 Historical tests use fixture transports. No live trading or provider calls.
 
 ## Interpretation
 
 [Local measurements](local.json) are a single Python 3.12.16 run. Outer wall
-time was 2.511 seconds including extraction and Python startup. Table timings
+time was 2.785 seconds including extraction and Python startup. Table timings
 measure test or probe execution after imports. The baseline exercises a whole
 module while each probe covers one boundary. These are different workloads.
-Model calls during replay were zero. Model usage and cost for designing the
+The expected model call count is zero by fixture design. It is not metered. Model usage and cost for designing the
 checks were unavailable. No cost advantage can be inferred.
 
 Five behavioral differences escaped the selected original modules. No fixed
