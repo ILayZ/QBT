@@ -1,7 +1,7 @@
 name: RES-04 public replay
 on:
   pull_request:
-    branches: [develop, res-04/acceptance-freeze, res-04/registered-replay]
+    branches: [develop, res-04/registered-replay]
     paths:
       - '.github/workflows/acceptance-replay.yml'
       - 'apps/agents/paper.py'

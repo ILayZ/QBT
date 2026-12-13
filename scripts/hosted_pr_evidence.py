@@ -277,7 +277,7 @@ def main():
         else:
             output = (("trusted-snapshot", snapshot), ("verification-evidence", report),
                       ("github-pr-observation", observation), ("provenance", provenance))
-            replay = observe_replay(get, report, workflow_blob, datetime.now(timezone.utc))
+            replay = observe_replay(get, report, workflow_blob, datetime.now(timezone.utc), sha)
             output += (("public-replay-observation", replay),)
             gate = provenance["gate"]
             summary = ", ".join(f"{count} {state}" for state, count in observation["summary"].items() if count)
@@ -285,6 +285,8 @@ def main():
             if gate["blockers"]:
                 summary += " (" + ", ".join(gate["blockers"]) + ")"
             summary += f"; public replay {replay['status']} (independent=false)"
+            if "reason" in replay:
+                summary += f" [{replay['reason']}]"
         for name, value in output:
             (directory / f"{name}.json").write_text(canonical(value), encoding="utf-8")
     line = f"RES-03 advisory ({source_label(hint)}): {summary}"

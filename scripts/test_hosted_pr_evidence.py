@@ -11,6 +11,7 @@ from unittest.mock import patch
 from check_pr_evidence import build
 from hosted_pr_evidence import TEST_STEPS, WORKFLOW, collect_hosted, main
 from pr_evidence_gate import EXCEPTION, MARKER, reviewer_ids
+from test_acceptance_observation import replay_fixture
 from test_collect_pr_ci_observation import ARGS, BASE, HEAD, REPO, setup
 
 MERGE = "c" * 40
@@ -146,7 +147,7 @@ class HostedEvidenceTest(unittest.TestCase):
                    "GH_TOKEN": "unused-secret"}
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), patch(
                 "hosted_pr_evidence.github_getter"
-            ) as getter:
+            ) as getter, patch("hosted_pr_evidence.workflow_blob", return_value=WORKFLOW_BLOB):
                 getter.return_value.side_effect = IncompleteRead(b"private-data")
                 self.assertEqual(main(), 0)
                 getter.assert_called_once_with(ARGS["repo"])
@@ -370,7 +371,14 @@ class GateTest(unittest.TestCase):
         self.assertEqual(provenance["gate"]["verdict"], "blocked")
         self.assertEqual(provenance["gate"]["blockers"], ["gate-evaluation-error"])
 
+    def test_main_records_replay_without_changing_gate(self):
+        self.data.update(replay_fixture())
+        self.check_main_replay("replay_observed")
+
     def test_malformed_reviewer_ids_in_main_retains_ci_bundle(self):
+        self.check_main_replay("unavailable")
+
+    def check_main_replay(self, status):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root) / "evidence"
             directory.mkdir()
@@ -395,7 +403,14 @@ class GateTest(unittest.TestCase):
             self.assertFalse((directory / "unavailable.json").exists())
             self.assertTrue((directory / "trusted-snapshot.json").exists())
             replay = json.loads((directory / "public-replay-observation.json").read_text())
-            self.assertEqual(replay["status"], "unavailable")
+            self.assertEqual(replay["status"], status)
+            self.assertIn(f"public replay {status}", summary.read_text())
+            if status == "replay_observed":
+                self.assertEqual(replay["artifacts"]["public-replay"]["id"], 2)
+                self.assertEqual(replay["tested_sha"], MERGE)
+            else:
+                self.assertEqual(replay["reason"], "schema")
+                self.assertIn("[schema]", summary.read_text())
             self.assertIs(replay["independent"], False)
             provenance = json.loads((directory / "provenance.json").read_text())
             self.assertEqual(provenance["gate"]["verdict"], "blocked")
