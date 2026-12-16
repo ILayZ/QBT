@@ -1,0 +1,63 @@
+name: QBT timing experiment
+on:
+  workflow_dispatch:
+    inputs:
+      holdout_base64:
+        description: Frozen CSV, base64 (public candle data only; never a key)
+        type: string
+        required: true
+      execute_paid:
+        description: Run the 111 paid model calls after preflight
+        type: boolean
+        default: false
+      confirm_freeze:
+        description: Exact freeze SHA-256 printed by preflight (required only for paid execution)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qbt-timing-experiment
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    if: github.repository == 'ILayZ/QBT' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m scripts.qbt_timing_collect --event "$GITHUB_EVENT_PATH"
+
+  collect:
+    needs: dry-run
+    if: >-
+      github.repository == 'ILayZ/QBT' &&
+      github.ref == 'refs/heads/develop' &&
+      github.actor == 'ILayZ' &&
+      github.triggering_actor == 'ILayZ' &&
+      github.run_attempt == 1 &&
+      inputs.execute_paid &&
+      inputs.confirm_freeze == 'f0eb1a3185d9f331d5a7e979450192e41e73eb68f4e37d47b8d6051ea610a061'
+    environment: qbt-timing-lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect and score the fixed cohort
+        env:
+          QBT_LAB_AB_API_KEY: ${{ secrets.QBT_LAB_AB_API_KEY }}
+        run: python3 -m scripts.qbt_timing_collect --event "$GITHUB_EVENT_PATH" --live
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('qbt-timing-results/journal.jsonl') != ''
+        with:
+          name: qbt-timing-journal
+          path: qbt-timing-results/journal.jsonl
+          retention-days: 7
+          if-no-files-found: error
