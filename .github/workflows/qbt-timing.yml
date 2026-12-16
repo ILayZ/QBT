@@ -1,0 +1,26 @@
+name: QBT timing experiment
+on:
+  workflow_dispatch:
+    inputs:
+      holdout_base64:
+        description: Frozen CSV, base64 (public candle data only; never a key)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qbt-timing-experiment
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    if: github.repository == 'ILayZ/QBT' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m scripts.qbt_timing_collect --event "$GITHUB_EVENT_PATH"
