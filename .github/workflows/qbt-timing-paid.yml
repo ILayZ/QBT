@@ -1,9 +1,13 @@
-name: QBT timing experiment (paid, one shot)
+name: QBT timing experiment (signed verification only)
 on:
   workflow_dispatch:
     inputs:
       holdout_base64:
         description: Exact public CSV used in the no-key dry run, base64
+        type: string
+        required: true
+      approval_issued_utc:
+        description: Signed approval issuance time (YYYY-MM-DDTHH:MM:SSZ)
         type: string
         required: true
       approval_expires_utc:
@@ -37,30 +41,3 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - run: python3 -m scripts.qbt_timing_paid --event "$GITHUB_EVENT_PATH"
-
-  collect:
-    needs: verify
-    if: >-
-      github.repository == 'ILayZ/QBT' &&
-      github.ref == 'refs/heads/develop' &&
-      github.run_number == 1 &&
-      github.run_attempt == 1
-    environment: qbt-timing-lab
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Recheck signature and spend cap, then collect
-        env:
-          QBT_LAB_AB_API_KEY: ${{ secrets.QBT_LAB_AB_API_KEY }}
-        run: python3 -m scripts.qbt_timing_paid --event "$GITHUB_EVENT_PATH" --execute
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && hashFiles('qbt-timing-paid-results/journal.jsonl') != ''
-        with:
-          name: qbt-timing-paid-journal
-          path: qbt-timing-paid-results/journal.jsonl
-          retention-days: 7
-          if-no-files-found: error
