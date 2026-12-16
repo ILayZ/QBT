@@ -58,6 +58,33 @@ class ReplayTest(unittest.TestCase):
         positive_control = self.run_cli("replay","--decisions",path)
         self.assertTrue(positive_control["descriptive_gate"])
         print("Synthetic positive control:",positive_control)
+    def test_cutoff_accepts_exact_dip_but_not_just_above(self):
+        self.rows[5][2] = "99.51"
+        self.save()
+        freeze = self.run_cli("freeze")
+        ids = {x["id"] for x in freeze["observations"]}
+        self.assertNotIn(self.rows[5][0], ids)
+        self.assertIn(self.rows[11][0], ids)
+        self.assertEqual(len(ids), 39)
+
+    def test_exit_uses_third_open_not_second_close(self):
+        self.rows[8][1:] = ["102", "102"]
+        self.save()
+        baseline = self.run_cli("replay")["mean_net_return_bps"]
+        self.assertEqual(baseline["always_buy"], "-24.970030")
+        self.assertEqual(baseline["always_wait"], "-24.022282")
+
+    def test_gate_requires_advantage_over_both_baselines(self):
+        for i in range(7, len(self.rows), 6):
+            self.rows[i][1:] = ["99", "99"]
+        self.save()
+        freeze = self.run_cli("freeze")
+        path = self.write_choices(freeze, lambda _: "wait")
+        score = self.run_cli("replay", "--decisions", path)
+        self.assertGreater(float(score["candidate_advantage_bps"]["always_buy"]), 5)
+        self.assertEqual(score["candidate_advantage_bps"]["always_wait"], "0.000000")
+        self.assertFalse(score["descriptive_gate"])
+
     def test_observation_has_no_future_bars(self):
         before = self.run_cli("freeze")
         event = before["observations"][0]
