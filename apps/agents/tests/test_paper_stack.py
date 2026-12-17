@@ -80,6 +80,21 @@ class PaperStackTests(TestCase):
         self.assertEqual(rt.record_model_receipt(one, "bar-3", replace(receipt, config_sha256="b" * 64)), "unmatched")
         self.assertTrue(rt.reserve_model_call(one, "bar-4", *policy))
         self.assertFalse(rt.reserve_model_call(one, "bar-5", *policy))  # No refund within the same epoch.
+        before = rt.journal(sid)
+        first = rt.model_recovery_evidence(sid, limit=1)
+        self.assertEqual(first["lease_epoch"], one.epoch)
+        self.assertEqual(first["entries"], [{
+            "seq": first["next_after"], "observation_id": "bar-2", "config_sha256": owner,
+            "reserved_nano_usd": 10, "reservation_epoch": one.epoch, "receipt_status": "usage_unknown",
+            "request_sha256": "c" * 64, "failure": Failure.PROVIDER_ERROR.value, "epoch_relation": "same",
+        }])
+        last = rt.model_recovery_evidence(sid, after=first["next_after"])
+        self.assertIsNone(last["next_after"])
+        self.assertEqual([(r["observation_id"], r["receipt_status"], r["request_sha256"]) for r in last["entries"]],
+                         [("bar-3", "unmatched", None), ("bar-4", None, None)])
+        with self.assertRaisesRegex(GuardError, "sequence cursor"):
+            rt.model_recovery_evidence(sid, after=1 << 63)
+        self.assertEqual(rt.journal(sid), before)
         rt.release(one)
 
         # A separate runtime and lease cannot settle a predecessor's orphan.
@@ -91,6 +106,17 @@ class PaperStackTests(TestCase):
             restarted.record_model_receipt(two, "bar-4", receipt)
         self.assertFalse(restarted.reserve_model_call(two, "bar-4", *policy))
         self.assertFalse(restarted.reserve_model_call(two, "bar-5", *policy))
+        before = rt.journal(sid)
+        evidence = subprocess.check_output(
+            [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only",
+             "model-recovery-evidence", "--limit", "1", "--after", str(first["next_after"])],
+            env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+        )
+        page = json.loads(evidence)
+        self.assertEqual(page["lease_epoch"], two.epoch)
+        self.assertEqual(page["entries"][0]["epoch_relation"], "different")
+        self.assertEqual(page["entries"][0]["observation_id"], "bar-3")
+        self.assertEqual(rt.journal(sid), before)
         report = subprocess.check_output(
             [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", "model-budget"],
             env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,

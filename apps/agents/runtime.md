@@ -323,6 +323,38 @@ replace the order. Recheck the broker and reconcile a verified report. If a
 valid report resolves uncertainty, verify the dedicated account's balances
 before explicitly resuming; the command does not lift pause or quarantine.
 
+For a timed-out or legacy submission with neither valid local unsent proof
+nor a matching venue report, record the case as unresolved and keep the
+affected session paused. If corroboration never arrives, retain the session,
+journal, and reservation as quarantine evidence. Do not treat silence or
+retirement as reconciliation, substitute a new order, or reuse the affected
+paper account without accounting for outstanding orders and fills.
+
+**Model-spend incident evidence.** With only the paper database connection,
+run:
+
+```sh
+python -m apps.agents.operator --session "$SESSION" --confirm-paper-only model-recovery-evidence --limit 100
+```
+
+Continue with `--after NEXT_AFTER` until `next_after` is null. Each page is a
+read-only snapshot, not an export frozen across pages; stop the worker for a
+stable incident inventory. The report lists reservations with missing,
+unknown, unmatched, timeout or overage evidence. It shows the durable
+observation, configuration and lease epoch, reserved amount, and any
+persisted receipt status or request hash. A missing request hash is not
+evidence that a call was never sent. This command neither changes budget
+nor clears a latch or pause.
+
+A configuration digest is not a provider-account identity, and a local
+reservation is not a provider invoice. Keep the full reservation charged
+against the session limit. Do not retry an orphan, replenish or rotate the
+budget, or accept a receipt as applicable just because its configuration
+matches. Audited continuation still requires verifiable account/request
+identity, explicit authority for the remaining budget, separate handling
+by lease epoch, and a fenced, idempotent settlement that cannot replay or
+refund the original reservation.
+
 If the worker observes a pause **before** its own venue submit in the second
 dispatch transaction, it cancels that known-unsent order locally and records
 `dispatch_unmarked`. It won't reuse that decision, and a fresh observation

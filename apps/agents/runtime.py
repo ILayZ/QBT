@@ -864,6 +864,45 @@ class PaperRuntime:
                 counts[key] = int(counts[key])
         return counts
 
+    def model_recovery_evidence(self, session_id: str, *, limit: int = 100, after: int = 0) -> dict:
+        """Read a bounded snapshot of anomalous reservations; never authorize recovery."""
+        sid = _identifier(session_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_HISTORY_PAGE:
+            raise GuardError(f"history page size must be 1..{MAX_HISTORY_PAGE}")
+        if type(after) is not int or not 0 <= after <= (1 << 63) - 1:
+            raise GuardError("invalid journal sequence cursor")
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            rows = db.execute(
+                """
+                SELECT r.seq, r.payload->>'observation_id' AS observation_id,
+                       r.payload->>'config' AS config_sha256,
+                       (r.payload->>'amount')::bigint AS reserved_nano_usd,
+                       (r.payload->>'lease_epoch')::bigint AS reservation_epoch,
+                       s.payload->>'status' AS receipt_status,
+                       s.payload->>'request_sha256' AS request_sha256,
+                       s.payload->>'failure' AS failure
+                FROM agents_journal AS r
+                LEFT JOIN agents_journal AS s
+                  ON s.session_id=r.session_id AND s.kind='model_receipt'
+                  AND s.payload->>'observation_id'=r.payload->>'observation_id'
+                WHERE r.session_id=%s AND r.kind='model_reserved' AND r.seq>%s
+                  AND (s.seq IS NULL OR s.payload->>'status' IN ('usage_unknown', 'unmatched', 'overage')
+                       OR s.payload->>'failure'='timeout')
+                ORDER BY r.seq LIMIT %s
+                """, (sid, after, limit + 1),
+            ).fetchall()
+        entries = rows[:limit]
+        for row in entries:
+            epoch = row["reservation_epoch"]
+            row["epoch_relation"] = (
+                "legacy" if epoch is None else "same" if epoch == session["lease_epoch"] else "different"
+            )
+        return {
+            "session": sid, "lease_epoch": session["lease_epoch"], "paused": session["paused"],
+            "entries": entries, "next_after": entries[-1]["seq"] if len(rows) > limit else None,
+        }
+
     def observation_seen(self, session_id: str, observation_id: str) -> bool:
         with self._bounded(snapshot=True) as db:
             return self._decision(db, _identifier(session_id), _identifier(observation_id)) is not None
