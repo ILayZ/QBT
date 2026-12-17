@@ -167,6 +167,15 @@ def provision_roles():
     return passwords, dsn
 
 
+def close_bootstrap_sessions():
+    # Keep the application guard strict: explicitly close any old fixture
+    # connections, and wait for them to disappear before starting services.
+    admin_sql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+              "WHERE usename = 'qbt' AND backend_type = 'client backend';", role=FIXTURE_ADMIN)
+    remaining = admin_sql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'qbt';", role=FIXTURE_ADMIN)
+    assert remaining.strip() == "0", "Bootstrap role still has active sessions after retirement"
+
+
 def migrate_and_bootstrap(dsn, admin_dsn, *, migrated_volume):
     """Use only the disposable administrator before the bootstrap role is disabled."""
     verify = {"QBT_DB_SCHEMA_MODE": "verify"}
@@ -207,6 +216,7 @@ def migrate_and_bootstrap(dsn, admin_dsn, *, migrated_volume):
     admin_sql(f"CREATE ROLE {FIXTURE_ADMIN} LOGIN SUPERUSER;")
     assert admin_sql("SELECT current_user;", role=FIXTURE_ADMIN).strip() == FIXTURE_ADMIN
     admin_sql("ALTER ROLE qbt NOLOGIN PASSWORD NULL;", role=FIXTURE_ADMIN)
+    close_bootstrap_sessions()
     for role in ("qbt_api", "qbt_worker"):
         accepted = one_off(dsn[role], *probe, role, env=strict)
         assert accepted.returncode == 0, redact(accepted.stderr.decode())
