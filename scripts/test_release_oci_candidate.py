@@ -18,7 +18,7 @@ def digest(body):
 
 
 def make_candidate(path, *, stored_layer=b"test layer", configured_layer=b"test layer", architecture="amd64",
-                   corrupt_blob=False, duplicate=False):
+                   corrupt_blob=False, duplicate=False, source=SOURCE):
     with tarfile.open(path, "w") as archive:
         def add(name, data):
             body = json.dumps(data).encode() if isinstance(data, dict) else data
@@ -37,7 +37,7 @@ def make_candidate(path, *, stored_layer=b"test layer", configured_layer=b"test 
             add("oci-layout", {"imageLayoutVersion": "1.0.0"})
         layer = blob(gzip.compress(stored_layer), "application/vnd.oci.image.layer.v1.tar+gzip", corrupt=corrupt_blob)
         config = blob({
-            "os": "linux", "architecture": architecture, "config": {"Labels": {SOURCE_LABEL: SOURCE}},
+            "os": "linux", "architecture": architecture, "config": {"Labels": {SOURCE_LABEL: source}},
             "rootfs": {"type": "layers", "diff_ids": [digest(configured_layer)]},
         }, CONFIG)
         manifest = blob({"schemaVersion": 2, "config": config, "layers": [layer]}, MANIFEST)

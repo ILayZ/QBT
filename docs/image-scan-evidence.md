@@ -127,3 +127,13 @@ This helper does **not** close #343. The release wiring still needs to:
    on ambiguous registry errors.
 
 A helper pass must not be interpreted as permission to publish.
+
+The separate `publish_approved_oci` library function rehearses the digest
+reconciliation in step 3. It rechecks archive/config/manifest identity, the
+GitHub source and lack of an existing release, and the registry tag. It
+copies with digest preservation only on confirmed tag absence and refuses
+a differing manifest even if its image config is the same. It is not
+called by the release CLI or GitHub Actions. Its tests use a fake registry;
+actual GHCR transport and check-then-copy concurrency against other writers
+remain unverified. Keep promotion serialized and do not enable this helper
+until a private, independently attributable maintainer review handoff exists.
