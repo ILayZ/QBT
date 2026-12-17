@@ -191,15 +191,35 @@ def require_database_role(db, role):
         raise RuntimeError(f"Expected PostgreSQL role {role} without cluster privileges")
 
 
+def require_disabled_bootstrap_login(db):
+    row = db.execute("""
+        SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_roles WHERE rolname = 'qbt' AND rolcanlogin
+        ) AS enabled, EXISTS (
+            SELECT FROM pg_catalog.pg_stat_activity WHERE usename = 'qbt'
+        ) AS active
+    """).fetchone()
+    if not row or row["enabled"] or row["active"]:
+        raise RuntimeError(
+            "Shared Compose requires the bootstrap PostgreSQL role qbt to be NOLOGIN "
+            "and all old sessions to be closed; changing the initialization password does not update an existing volume"
+        )
+
+
 def initialize_runtime(role):
     mode = os.environ.get("QBT_DB_SCHEMA_MODE", "auto")
+    require_nologin = os.environ.get("QBT_REQUIRE_BOOTSTRAP_NOLOGIN", "0") == "1"
     if mode == "auto":
+        if require_nologin:
+            raise RuntimeError("Shared bootstrap verification requires QBT_DB_SCHEMA_MODE=verify")
         initialize()
         return
     if mode != "verify":
         raise RuntimeError("Set QBT_DB_SCHEMA_MODE to auto or verify")
     with connect() as db:
         require_database_role(db, role)
+        if require_nologin:
+            require_disabled_bootstrap_login(db)
         found = db.execute("SELECT to_regclass('public.qbt_schema_migrations') AS ledger").fetchone()
         if found["ledger"] is None:
             raise RuntimeError("Platform schema is missing; run the shared database migrator")

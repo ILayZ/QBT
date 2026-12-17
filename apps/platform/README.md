@@ -213,7 +213,20 @@ database-level tenant isolation: the API still enforces project access.
    `create-project`, retention, object maintenance, and operator imports.
    When an operator command needs object storage, pass the trusted bucket
    settings and the operator's bucket credentials as well.
-5. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
+5. Before starting shared services, verify that a separately secured
+   PostgreSQL administrator can log in and manage the dedicated cluster.
+   Retire the bundled `qbt` bootstrap login using that administrator:
+   `ALTER ROLE qbt NOLOGIN PASSWORD NULL;`. With services stopped, close any
+   remaining sessions authenticated as `qbt` before proceeding. Keep the
+   replacement administrator credential out of application containers, and
+   restrict administrator access at the database network/authentication layer.
+   This change persists in the volume. Do not rely on a Compose environment
+   change to rotate an initialized database, and do not re-enable the old role
+   as a fallback for API or worker access.
+6. Set `QBT_SHARED_DB_INIT_PASSWORD` to a non-default generated value from
+   private secrets. This is passed to the PostgreSQL container only and used
+   for empty-volume initialization; setting it does not change existing role
+   attributes. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
    to the corresponding role DSNs and use this invocation on every shared start
    (do not fall back to base Compose). Never commit the secrets or share the
    output of `docker compose config` with resolved credentials.
@@ -224,6 +237,11 @@ database-level tenant isolation: the API still enforces project access.
 
    API and worker start in schema-verification mode: they fail rather than
    applying migrations, accepting a newer schema, or accepting the wrong role.
+   Shared Compose also refuses startup while the bundled `qbt` role can log
+   in or has a leftover connection. For an empty shared volume, first bring
+   up only `postgres` with the shared override (also supply the two required
+   DSN placeholders for Compose interpolation). Provision and migrate before
+   starting API/worker; `qbt` is initially an administrator until step 5.
    An external orchestrator can configure the same settings on each service
    (`QBT_DB_SCHEMA_MODE=verify` and the separate `DATABASE_URL` values;
    also `QBT_SHARED_ACCESS=1` on API). The Local owner is still required; an
@@ -255,7 +273,10 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
   "$base/v1/project/members/$MEMBER_ACCOUNT_ID?project=$PROJECT_ID"
 ```
 
-`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. The role lifecycle test is `apps/platform/test_shared_roles.py` and requires an administrator on a disposable PostgreSQL instance. `apps/platform/check_shared_compose.py` runs the shared Compose procedure above end to end against a Docker daemon, starting from local-mode data: it completes a local run, stops API and worker, provisions roles, migrates as `qbt_migrator`, bootstraps the owner as `qbt_maintenance`, starts `compose.shared.yaml` with only the API and worker DSNs, checks that the local run's artifacts are unchanged and owner-only, completes an authenticated run, and checks role refusals and denied DDL. CI runs it in the Compose workflow under a separate disposable project. It refuses the default `qbt` project and any project that already has containers or volumes; run it locally only with a fresh `COMPOSE_PROJECT_NAME` after building the image, and remove that project's volume afterwards.
+`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. The role lifecycle test is `apps/platform/test_shared_roles.py` and requires an administrator on a disposable PostgreSQL instance. `apps/platform/check_shared_compose.py` runs the shared Compose procedure above end to end against a Docker daemon, starting from local-mode data: it completes a local run, stops API and worker, provisions roles, migrates as `qbt_migrator`, bootstraps the owner as `qbt_maintenance`, starts `compose.shared.yaml` with only the API and worker DSNs, checks that the local run's artifacts are unchanged and owner-only, completes an authenticated run, and checks role refusals and denied DDL. It repeats bootstrap preflight and a
+network authentication denial from both services on a separate fresh shared
+volume; only the secondary verified-disposable project is cleaned up by the
+script. CI runs it in the Compose workflow under a separate disposable project. It refuses the default `qbt` project and any project that already has containers or volumes; run it locally only with a fresh `COMPOSE_PROJECT_NAME` after building the image, and remove that project's volume afterwards.
 
 ## Import Binance spot candles
 
