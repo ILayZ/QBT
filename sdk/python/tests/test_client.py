@@ -1,5 +1,6 @@
 import base64
 import json
+from unittest.mock import patch
 from uuid import UUID
 
 import httpx
@@ -87,6 +88,43 @@ def test_versions():
     with Client(transport=httpx.MockTransport(respond)) as client:
         raises(UnsupportedServer, client.run_options)
         raises(UnsupportedServer, lambda: client.get_run("run"))
+
+
+def test_authenticated_transport_policy():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"strategy_catalog": {"version": 1}})
+
+    transport = httpx.MockTransport(respond)
+    credentials = {"account_id": "test-account", "token": "test-fixture", "transport": transport}
+    with patch("qbt_client.client.httpx.Client") as constructor:
+        for url in ("http://example.test", "http://localhost.example.test"):
+            error = raises(ValueError, lambda url=url: Client(url, **credentials))
+            assert "HTTPS" in str(error) and "test-fixture" not in str(error)
+        raises(ValueError, lambda: Client("http://example.test", **credentials, allow_insecure="false"))
+        raises(ValueError, lambda: Client("http://test-account:test-fixture@example.test", transport=transport))
+        constructor.assert_not_called()
+
+    http_client = httpx.Client
+    with patch("qbt_client.client.httpx.Client", wraps=http_client) as constructor:
+        for url in ("http://localhost:8765", "http://127.0.0.1:8765", "http://[::1]:8765"):
+            with Client(url, **credentials) as client:
+                client.run_options()
+            assert constructor.call_args.kwargs["trust_env"] is False
+        with Client("https://example.test", **credentials) as client:
+            client.run_options()
+        assert constructor.call_args.kwargs["trust_env"] is True
+
+    with Client("http://example.test", **credentials, allow_insecure=True) as client:
+        client.run_options()
+    assert len(requests) == 5
+    assert all(request.headers["Authorization"].startswith("Basic ") for request in requests)
+
+    with Client("http://example.test", transport=transport) as client:
+        client.run_options()
+    assert "Authorization" not in requests[-1].headers
 
 
 def test_shared(tmp_path):
@@ -241,6 +279,7 @@ if __name__ == "__main__":
     test_retry()
     test_failures()
     test_versions()
+    test_authenticated_transport_policy()
     test_fastapi_422_detail()
     test_retry_after()
     test_local_writes_send_write_header()

@@ -10,6 +10,7 @@ _FORMATS = {"csv": "text/csv", "parquet": "application/vnd.apache.parquet"}
 _RETRYABLE = {429, 502, 503, 504}
 _RETRY_AFTER_STATUSES = {429, 503}
 _MAX_RETRY_AFTER = 60.0
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _format_detail(detail, fallback: str) -> str:
@@ -76,12 +77,18 @@ class Timeout(QBTError):
 class Client:
     def __init__(self, base_url="http://127.0.0.1:8765", *, account_id=None,
                  token=None, project=None, timeout=30.0, retries=3,
-                 backoff=0.5, transport=None, sleep=sleep, clock=monotonic):
+                 backoff=0.5, transport=None, sleep=sleep, clock=monotonic,
+                 allow_insecure: bool = False):
         if (account_id is None) != (token is None):
             raise ValueError("account_id and token must be supplied together")
         if retries < 0 or backoff < 0:
             raise ValueError("retries and backoff must be nonnegative")
         self._shared = account_id is not None
+        url = httpx.URL(base_url)
+        authenticated_http = (self._shared or bool(url.userinfo)) and url.scheme == "http"
+        if authenticated_http and url.host not in _LOOPBACK_HOSTS and allow_insecure is not True:
+            raise ValueError("Credentials require HTTPS for non-loopback hosts; "
+                             "allow_insecure=True explicitly permits cleartext")
         self._project = project
         self._retries = retries
         self._backoff = backoff
@@ -89,7 +96,9 @@ class Client:
         self._clock = clock
         self._options = None
         self._http = httpx.Client(
-            base_url=base_url, timeout=timeout, transport=transport,
+            base_url=url, timeout=timeout, transport=transport,
+            # Keep credentialed loopback HTTP local even if an ambient proxy is configured.
+            trust_env=not (authenticated_http and url.host in _LOOPBACK_HOSTS),
             auth=(str(account_id), token) if self._shared else None,
         )
 
