@@ -77,3 +77,30 @@ full digest and source SHA, and actual UTC times; the following is schematic:
   evidence freshness independent of declared dates, or whether the next
   patched release is known. A competent maintainer must verify those facts.
   The command does not query any network, scan an image, or publish a release.
+
+## Exact OCI candidate verification (preflight helper, not a publication gate)
+
+After the packaged-byte CLI smoke has passed, retain its tested Docker config
+image ID while preparing a single-platform OCI archive. Generate a Syft JSON
+inventory from that OCI archive, not from a Docker tag or source checkout:
+
+```bash
+syft scan "oci-archive:$archive" -o "syft-json=$sbom"
+python3 scripts/release_oci_candidate.py \
+  --archive "$archive" --sbom "$sbom" \
+  --tested-config "$smoke_image_id" --source "$release_commit" > candidate.json
+```
+
+The helper checks the OCI manifest, config and stored layer bytes against their
+descriptors; it also checks decompressed layer digests against the smoke-tested
+config's `diff_ids`. It requires Linux AMD64, the queued source revision and
+both Debian and Python entries in Syft's inventory from the same manifest and
+config. The receipt binds the OCI archive and SBOM SHA-256s. The config ID must
+come from the earlier packaged-byte smoke, not a fresh inspection of the
+proposed OCI archive. An SBOM is inventory evidence, not vulnerability evidence.
+
+This helper does **not** close #343. Remaining release wiring must analyze that
+inventory with a pinned scanner and fresh database, validate the vulnerability
+result (including trusted approval of any exceptions), and refuse publication
+unless the exact scanned manifest is promoted and verified by digest. A helper
+pass must not be interpreted as permission to publish.
