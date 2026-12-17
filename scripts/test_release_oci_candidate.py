@@ -5,9 +5,10 @@ import json
 import tarfile
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from release_oci_candidate import CONFIG, MANIFEST, SOURCE_LABEL, candidate, file_digest, inventory
+from release_oci_candidate import CONFIG, MANIFEST, SOURCE_LABEL, candidate, file_digest, inventory, validate_report
 
 SOURCE = "4" * 40
 
@@ -90,6 +91,71 @@ class OCIReleaseCandidateTests(unittest.TestCase):
         config, _ = make_candidate(self.archive, duplicate=True)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             candidate(self.archive, SOURCE, config)
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+        self.started = self.now - timedelta(seconds=2)
+        self.record = {"image_digest": digest(b"image"), "config_digest": digest(b"config")}
+        self.report = {
+            "source": {"type": "image", "target": {
+                "imageID": self.record["config_digest"], "manifestDigest": self.record["image_digest"],
+            }},
+            "matches": [],
+            "descriptor": {
+                "name": "grype", "version": "0.122.1", "timestamp": self.now.isoformat(),
+                "configuration": {
+                    "only-fixed": False, "only-notfixed": False, "ignore-wontfix": "", "ignore": None,
+                    "exclude": [], "vex-documents": None, "vex-add": [],
+                    "include-matcher-suppressions": True,
+                },
+                "db": {"status": {"valid": True, "schemaVersion": "6.1.4",
+                                  "built": (self.now - timedelta(hours=12)).isoformat()}},
+            },
+        }
+
+    def validate(self):
+        return validate_report(self.record, self.report, self.started, self.now)
+
+    def test_clean_and_medium(self):
+        self.assertEqual(self.validate()["findings"]["high"], 0)
+        self.report["matches"] = [{"vulnerability": {"severity": "Medium"}}]
+        self.assertEqual(self.validate()["findings"]["medium"], 1)
+
+    def test_denies_blocking_unknown_or_filtered(self):
+        for severity in ("High", "Critical", "Unknown"):
+            self.report["matches"] = [{"vulnerability": {"severity": severity}}]
+            with self.subTest(severity=severity), self.assertRaises(ValueError):
+                self.validate()
+        self.report["matches"] = []
+        self.report["ignoredMatches"] = [{"test": "ignored"}]
+        with self.assertRaisesRegex(ValueError, "suppressed"):
+            self.validate()
+        self.report.pop("ignoredMatches")
+        self.report["descriptor"]["configuration"]["only-fixed"] = True
+        with self.assertRaisesRegex(ValueError, "suppresses"):
+            self.validate()
+
+    def test_denies_wrong_image_and_stale_database_or_replayed_report(self):
+        self.report["source"]["target"]["manifestDigest"] = digest(b"other image")
+        with self.assertRaisesRegex(ValueError, "exact OCI"):
+            self.validate()
+        self.report["source"]["target"]["manifestDigest"] = self.record["image_digest"]
+        self.report["descriptor"]["timestamp"] = (self.started - timedelta(seconds=2)).isoformat()
+        with self.assertRaisesRegex(ValueError, "current scan"):
+            self.validate()
+        self.report["descriptor"]["timestamp"] = self.now.isoformat()
+        self.report["descriptor"]["db"]["status"]["built"] = (self.now - timedelta(hours=25)).isoformat()
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.validate()
+
+    def test_missing_matches_does_not_count_as_clean(self):
+        del self.report["matches"]
+        with self.assertRaises(KeyError):
+            self.validate()
+
+
 
 
 if __name__ == "__main__":

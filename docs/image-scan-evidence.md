@@ -99,8 +99,31 @@ config. The receipt binds the OCI archive and SBOM SHA-256s. The config ID must
 come from the earlier packaged-byte smoke, not a fresh inspection of the
 proposed OCI archive. An SBOM is inventory evidence, not vulnerability evidence.
 
-This helper does **not** close #343. Remaining release wiring must analyze that
-inventory with a pinned scanner and fresh database, validate the vulnerability
-result (including trusted approval of any exceptions), and refuse publication
-unless the exact scanned manifest is promoted and verified by digest. A helper
-pass must not be interpreted as permission to publish.
+For a local, non-publishing vulnerability check, supply the pinned official
+Grype v0.122.1 Linux AMD64 binary and a cache prepared with
+`GRYPE_DB_CACHE_DIR="$db_cache" grype db update`. Add
+`--grype "$grype" --database-cache "$db_cache" --report-out "$report"`
+to the verifier command above. The verifier checks the binary SHA-256, runs
+Grype itself against the exact checked SBOM in a fresh explicit configuration,
+and binds the raw report hash in the receipt. Missing, stale, filtered,
+suppressed, unrated or High/Critical results block; the helper makes no
+exceptions and approves no Medium/Low/Negligible triage. The report file
+must not already exist. Keep raw reports private until reviewed for sharing.
+
+This helper does **not** close #343. The release wiring still needs to:
+1. Run in a read-only job after the packaged-byte CLI smoke, starting from
+   its transferred Docker archive and recorded config ID. Convert once to a
+   single-platform OCI archive, generate the Syft inventory from that
+   archive with a pinned scanner, and run the pinned Grype verifier.
+2. Transfer the OCI archive, SBOM, raw scan, and receipt to the publisher,
+   with the receipt hash carried independently in a job output. Recheck
+   the source tag, receipt/asset hashes, database age and any independently
+   approved triage or exceptions immediately before publication.
+3. Preserve the verified OCI manifest digest during upload (e.g. with
+   `skopeo copy --preserve-digests`); reuse a pre-existing tag only if
+   the exact digest matches. Verify the tag, immutable manifest, and
+   config remotely before attestation or drafting release assets. No
+   Docker push that reserializes the approved manifest or silent retries
+   on ambiguous registry errors.
+
+A helper pass must not be interpreted as permission to publish.
