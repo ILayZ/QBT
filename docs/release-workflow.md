@@ -216,3 +216,41 @@ Not pinned: GitHub-hosted runner images (`ubuntu-latest`, `ubuntu-22.04`,
 `windows-latest`) and the tools they ship (`docker`, `gh`, `jq`, `rustup`),
 Debian packages installed with `apt-get`, the Python patch release chosen by
 `setup-python` for `'3.12'`, and `pip-audit` itself in CI.
+
+## Required checks on the exact tag commit
+
+The tag's prepare and read-only preflight jobs must pass before the package-write
+job can start. The preflight accepts only check evidence for the exact tag
+commit from the repository's own default branch:
+
+- `ci.yml`: Python lint, Supply chain, Build & Test, E2E Smoke Test, and MCP range
+  compatibility for both supported Python versions.
+- `compose.yml`: Build and verify the local stack, including the actual build,
+  paired restore, and separate-role shared-mode checks.
+
+Normal required evidence is a push run. The Compose push path filter can omit
+a documentation-only commit; in that case, manually run **Compose deployment**
+on the default branch while its head is the intended release SHA. The branch
+workflow dispatch runs the full stack. A skipped PR Compose check, a run on
+another commit, or an earlier successful run superseded by a red or pending run
+does not qualify. If CI has been re-run, require a complete passing attempt
+(re-run **all** jobs if needed). TLC and Kani are explicitly advisory; the
+evidence records that they are not applicable to this gate, never as pass.
+
+Before pushing a tag, a release maintainer should check default-branch rules
+restrict unreviewed workflow changes and confirm the version-tag ruleset
+limits creation to authorized maintainers and blocks updates/deletions.
+Do not rely on the tag workflow to protect against a principal who can already
+alter the trusted workflows, create arbitrary release tags, or write to GHCR.
+Ruleset configuration remains a maintainer task; this change does not edit it.
+
+The successful preflight retains `qbt-release-ci-<run>-<attempt>` containing
+repo/SHA and platform-reported workflow, run, attempt and job IDs. Publish
+checks the artifact checksum and binding before image push. An unavailable
+API, missing evidence, unexpected skip or failed check blocks publication.
+Manual Release dry runs are non-publishing rehearsals, and are not release
+approval.
+
+Run the fixture-only failure and success tests with:
+`python -m unittest discover -s scripts -p 'test_release_ci_gate.py'`.
+No actual Git tag, GitHub Release or registry writes are needed.
