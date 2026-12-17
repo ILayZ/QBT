@@ -70,6 +70,16 @@ class ReleaseCIGateTests(unittest.TestCase):
         self.assertEqual(set(evidence["required"]), set(REQUIRED))
         self.assertEqual(evidence["not_applicable"], EXCLUDED)
 
+    def test_path_may_restate_default_ref_and_attempt_endpoint_binds_omitted_job_attempt(self):
+        for suffix in ("@develop", "@refs/heads/develop"):
+            with self.subTest(suffix=suffix):
+                self.ci_runs[0]["path"] = ".github/workflows/ci.yml" + suffix
+                self.ci_jobs[0].pop("run_attempt", None)
+                self.assertEqual(self.github.collect()["required"]["ci.yml"]["run_attempt"], 3)
+        self.ci_runs[0]["path"] = ".github/workflows/ci.yml@refs/heads/other"
+        with self.assertRaisesRegex(ValueError, "no trusted default-branch run"):
+            self.github.collect()
+
     def test_latest_red_or_pending_run_cannot_reuse_old_success(self):
         for conclusion, status in (("failure", "completed"), (None, "in_progress")):
             with self.subTest(conclusion=conclusion):

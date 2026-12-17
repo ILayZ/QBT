@@ -52,7 +52,8 @@ def exact_run(run, *, repo, repo_id, sha, branch, path, workflow_id, allowed_eve
         repository_matches(run["repository"], repo) and run["repository"]["id"] == repo_id
         and repository_matches(run["head_repository"], repo) and run["head_repository"]["id"] == repo_id
         and run["head_sha"] == sha and run["head_branch"] == branch
-        and run["path"] == path and run["workflow_id"] == workflow_id and run["event"] in allowed_events
+        and run["path"] in {path, f"{path}@{branch}", f"{path}@refs/heads/{branch}"}
+        and run["workflow_id"] == workflow_id and run["event"] in allowed_events
     )
 
 
@@ -97,7 +98,7 @@ def gather(get, *, repo, sha, branch):
             matching = [job for job in jobs if job["name"] == name]
             require(len(matching) == 1, f"{filename}: missing or duplicate required job {name}")
             job = matching[0]
-            require(positive_id(job["id"]) and job["run_id"] == run_id and job["run_attempt"] == attempt
+            require(positive_id(job["id"]) and job["run_id"] == run_id and job.get("run_attempt", attempt) == attempt
                     and job["head_branch"] == branch and job["head_sha"] == sha and completed_success(job),
                     f"{filename}: required job {name} has wrong identity or did not succeed")
             checkout = f"Assert checkout {sha}"
