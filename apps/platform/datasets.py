@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import subprocess
 import tempfile
 from contextlib import nullcontext
@@ -11,6 +10,7 @@ from pathlib import Path
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
+from cli_environment import cli_environment
 from shared import BINARY, connect
 
 OHLCV_COLUMNS = "timestamp,open,high,low,close,volume"
@@ -34,7 +34,7 @@ def inspect_dataset(content, file_format, *, cli_slot=nullcontext):
         try:
             command = [str(BINARY), "inspect-dataset", "--input", str(path)]
             settings = dict(capture_output=True, text=True, errors="replace", timeout=30,
-                            env={**os.environ, "RUST_BACKTRACE": "0"})
+                            env=cli_environment())
             with cli_slot():
                 result = subprocess.run([*command, "--timeframe", "auto"], **settings)
                 if result.returncode and result.stderr.startswith((

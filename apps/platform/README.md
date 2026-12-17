@@ -542,3 +542,13 @@ provider enabled.
 `QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
 selects a local JSON completion fixture rather than contacting a provider;
 a missing fixture disables drafting in that mode.
+
+### Platform CLI subprocess environment
+
+The API, dataset inspection and worker pass only an explicit allowlist to
+the QBT CLI. It includes executable and temporary paths, OS runtime/locale
+settings and thread controls. Only the worker injects its own per-attempt
+`QBT_PROGRESS_FILE`. Database, object-store, and model credentials are not
+passed from the parent service. This does not isolate a process from the
+filesystem or network and does not establish a resource bound for untrusted
+parsing; D-010 must still be addressed separately before shared hosting.
