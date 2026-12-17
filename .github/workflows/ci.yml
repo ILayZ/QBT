@@ -51,9 +51,7 @@ jobs:
         run: python -m unittest discover -s scripts -p 'test_bench_*.py'
 
       - name: Rehearse release publication offline
-        run: |
-          python -m unittest discover -s scripts -p 'test_release_publication.py'
-          python -m unittest discover -s scripts -p 'test_release_artifact_smoke.py'
+        run: python -m unittest discover -s scripts -p 'test_release_publication.py'
 
       - name: Test PR evidence tools offline
         run: |
@@ -66,6 +64,9 @@ jobs:
           python -m unittest discover -s scripts -p 'test_acceptance_observation.py' -v
           python -m unittest discover -s scripts -p 'test_qbt_timing_*.py' -v
           python -m unittest discover -s scripts -p 'test_collect_pr_ci_observation.py' -v
+
+      - name: Test exact release artifact smoke
+        run: python -m unittest discover -s scripts -p 'test_release_artifact_smoke.py'
 
       - name: Test offline agent replay
         run: |
