@@ -21,6 +21,7 @@ from .venue_contract import (
     VenueError,
     VenueOrder,
     VenueOrderReportUnusable,
+    VenuePreflightFailed,
     VenueRejected,
     VenueSubmissionExpired,
 )
@@ -1009,6 +1010,13 @@ class PaperRuntime:
             except VenueSubmissionExpired:
                 self._fence(db, lease)
                 self._cancel_unsent(db, current, "submission_deadline_expired")
+                return None
+            except VenuePreflightFailed as exc:
+                # The adapter positively located the failure before POST. The
+                # authorization remains ambiguous unless this proof commits
+                # under the current lease in the same transaction as release.
+                self._fence(db, lease)
+                self._cancel_unsent(db, current, f"venue_preflight_{exc.stage}")
                 return None
             except VenueRejected:
                 reply = VenueOrder(cid, order.symbol, "rejected", ZERO)

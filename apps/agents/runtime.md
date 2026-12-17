@@ -339,8 +339,17 @@ stopped before opening the POST, the fenced invocation records
 `unsent_canceled` with `submission_deadline_expired`, releases the reserve, and
 does not reuse the observation or client ID. This is not a request timeout:
 once the HTTP transport opens the POST, any unconfirmed outcome (including a
-timeout past the deadline) stays uncertain. A crash or lost lease does not
-let a successor infer that the adapter blocked the POST. To roll back this
+timeout past the deadline) stays uncertain. A failure from one of the known
+Alpaca submission reads (account, instrument, clock, or available position)
+can also prove the submission never reached the POST. The same fenced
+invocation records `unsent_canceled` with a fixed `venue_preflight_<stage>`
+reason and releases the reservation only when the transaction commits. The
+session may process a new observation, but never resends that decision.
+Read failures outside submission and ordinary confirmed rejections keep their
+existing handling. A crash, failed commit, or lost lease does not let a
+successor infer that the adapter blocked the POST. A missing broker lookup,
+including repeated 404s, is not clearance evidence for an authorized order.
+To roll back this
 version, stop the worker with the session paused, reconcile pending orders, and
 leave it paused until the older freshness behavior has been reviewed.
 

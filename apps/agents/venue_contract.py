@@ -17,6 +17,16 @@ class VenueUnavailable(VenueError):
     """The outcome is unknown or temporarily unavailable; reconcile before retry."""
 
 
+class VenuePreflightFailed(VenueUnavailable):
+    """The trusted adapter saw a read failure before opening an order POST."""
+
+    def __init__(self, stage: Literal["account", "asset", "clock", "position"]):
+        if stage not in ("account", "asset", "clock", "position"):
+            raise ValueError("Invalid submission preflight stage")
+        self.stage = stage
+        super().__init__(f"Paper submission {stage} preflight failed before POST")
+
+
 class VenueOrderReportUnusable(VenueUnavailable):
     """A pinned paper account returned the exact requested ID, but no usable order snapshot."""
 
