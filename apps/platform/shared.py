@@ -197,6 +197,9 @@ def require_disabled_bootstrap_login(db):
             SELECT FROM pg_catalog.pg_roles WHERE rolname = 'qbt' AND rolcanlogin
         ) AS enabled, EXISTS (
             SELECT FROM pg_catalog.pg_stat_activity WHERE usename = 'qbt'
+              -- The cluster's internal launcher runs as the initdb role but
+              -- has no database session. Do not ignore other backend types.
+              AND NOT (backend_type = 'logical replication launcher' AND datid IS NULL)
         ) AS active
     """).fetchone()
     if not row or row["enabled"] or row["active"]:

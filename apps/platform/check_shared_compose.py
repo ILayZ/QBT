@@ -172,7 +172,11 @@ def close_bootstrap_sessions():
     # connections, and wait for them to disappear before starting services.
     admin_sql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
               "WHERE usename = 'qbt' AND backend_type = 'client backend';", role=FIXTURE_ADMIN)
-    remaining = admin_sql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'qbt';", role=FIXTURE_ADMIN)
+    remaining = admin_sql(
+        "SELECT count(*) FROM pg_stat_activity WHERE usename = 'qbt' "
+        "AND NOT (backend_type = 'logical replication launcher' AND datid IS NULL);",
+        role=FIXTURE_ADMIN,
+    )
     assert remaining.strip() == "0", "Bootstrap role still has active sessions after retirement"
 
 
