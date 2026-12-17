@@ -288,8 +288,14 @@ jobs:
           name: platform-image-for-release
           path: ${{ runner.temp }}
 
-      - name: Verify the exact tested platform archive before promotion
+      - name: Verify every downloaded release artifact before promotion
         run: |
+          linux=x86_64-unknown-linux-gnu
+          windows=x86_64-pc-windows-msvc
+          python3 scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "assets/qbt-$VERSION-$linux" --receipt "assets/smoke-$linux.json"
+          python3 scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "assets/qbt-$VERSION-$windows.exe" --receipt "assets/smoke-$windows.json"
           python3 scripts/release_artifact_smoke.py verify-image --source "$GITHUB_SHA" \
             --artifact "$RUNNER_TEMP/qbt-platform.tar.gz" --receipt assets/smoke-platform-image.json
 

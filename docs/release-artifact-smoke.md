@@ -13,8 +13,8 @@ receipt also records the loaded image configuration ID and embedded CLI
 SHA-256. The receipt is written only after the checks succeed.
 
 Packaging verifies both executable receipts against the downloaded assets.
-The publication job checks the image receipt against the downloaded image
-archive before it can call the registry publication step. Missing receipts or
+The publication job rechecks both executable receipts and the downloaded
+image archive before attesting or publishing anything. Missing receipts or
 different bytes stop that job. The archive SHA-256 is not the registry
 manifest digest; existing registry validation must still verify the published
 artifact's configuration identity, and a digest-bound security scan is
