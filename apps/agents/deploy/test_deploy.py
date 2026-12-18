@@ -3,13 +3,13 @@
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from apps.agents.deploy import supervisor
+from apps.agents.deploy import poll_fixture, supervisor
 from apps.agents.deploy.fake_venue import FakeVenue
 from apps.agents.deploy.supervisor import LEASE_TTL, beat, healthy
 from apps.agents.venue_contract import OrderIntent, VenueRejected, VenueUnavailable
@@ -47,6 +47,33 @@ class StagingTest(unittest.TestCase):
             self.assertFalse(healthy(marker, now=1000 + LEASE_TTL))
             marker.write_text("{bad protocol")
             self.assertFalse(healthy(marker, now=1001))
+
+    def test_supervised_health_reports_model_stop_without_marking_live_worker_dead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker = directory / "poll-heartbeat.json"
+            with patch("time.time", return_value=1000):
+                poll_fixture.update_heartbeat(marker, {
+                    "event": "tick_result",
+                    "reason": "provider_failure",
+                    "model_health_available": True,
+                    "model_stop_reason": "budget_exhausted",
+                    "untrusted": "provider credential fixture",
+                })
+                with (
+                    patch.object(poll_fixture, "state_dir", return_value=directory),
+                    patch("sys.argv", ["poll_fixture", "health"]),
+                    redirect_stdout(StringIO()) as output,
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    poll_fixture.main()
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(json.loads(output.getvalue()), {
+                "heartbeat_fresh": True, "runtime_healthy": True,
+                "model_health_available": True, "model_stop_reason": "budget_exhausted",
+            })
+            self.assertNotIn("provider credential fixture", marker.read_text())
+            self.assertFalse(supervisor.health_report(marker, 1000 + LEASE_TTL)["model_health_available"])
 
     def test_synthetic_drill_diagnostics_preserve_assertion_without_exposing_other_errors(self):
         for error, expected in (

@@ -12,7 +12,7 @@ from ..alpaca import AlpacaMarketData, AlpacaPaper
 from ..model_gateway import HttpResponse, ModelConfig, ModelGateway
 from ..paper_poll import EXIT_CONFIG, EXIT_SOFTWARE, EXIT_UNHEALTHY, make_poll_runtime, run_polls
 from ..runtime import GuardError, SessionConfig
-from .supervisor import beat, healthy, runtime_dsn, state_dir
+from .supervisor import beat, health_report, runtime_dsn, state_dir
 
 SYMBOL = "AAPL"
 ACCOUNT = "staging-poll-fixture"
@@ -69,11 +69,13 @@ def fixtures():
 
 
 def update_heartbeat(marker, event):
-    """Report worker liveness without persisting any tick payload fields."""
+    """Report worker liveness and only the fixed model availability fields."""
     if event["event"] == "tick_result":
         reason = event["reason"]
         beat(marker, paused=reason in {"paused", "balance_reconciled", "repeated_failures", "venue_mismatch"},
-             braked=reason == "repeated_failures")
+             braked=reason == "repeated_failures",
+             model_health_available=event.get("model_health_available") is True,
+             model_stop_reason=event.get("model_stop_reason"))
     else:
         marker.unlink(missing_ok=True)
 
@@ -85,7 +87,9 @@ def main():
     directory = state_dir()
     marker = directory / "poll-heartbeat.json"
     if args.command == "health":
-        raise SystemExit(0 if healthy(marker) else 1)
+        report = health_report(marker)
+        print(json.dumps(report, sort_keys=True))
+        raise SystemExit(0 if report["runtime_healthy"] else 1)
 
     try:
         from psycopg import OperationalError

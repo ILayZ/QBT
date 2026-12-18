@@ -18,6 +18,7 @@ from ..runtime import (
     ControlPathUnavailable,
     GuardError,
     LeaseLost,
+    ModelStopReason,
     Observation,
     PaperRuntime,
     SessionConfig,
@@ -60,24 +61,43 @@ def prepare(runtime: PaperRuntime, session: str):
     runtime.create_session(session, CONFIG)
 
 
-def beat(path: Path, paused: bool, *, braked: bool = False):
+def beat(path: Path, paused: bool, *, braked: bool = False,
+         model_health_available: bool = False, model_stop_reason: str | None = None):
+    model_health_available = model_health_available and (
+        model_stop_reason is None or model_stop_reason in tuple(ModelStopReason)
+    )
+    if not model_health_available:
+        model_stop_reason = None
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({
         "beat_epoch": time.time(), "mode": "fake-paper", "paused": paused, "restart_braked": braked,
+        "model_health_available": model_health_available, "model_stop_reason": model_stop_reason,
     }))
     tmp.replace(path)
 
 
-def healthy(path: Path, now: float | None = None) -> bool:
+def health_report(path: Path, now: float | None = None) -> dict:
+    report = {"heartbeat_fresh": False, "runtime_healthy": False,
+              "model_health_available": False, "model_stop_reason": None}
     try:
         current = time.time() if now is None else now
         result = json.loads(path.read_text())
-        return (
-            result["mode"] == "fake-paper" and result["restart_braked"] is False
-            and 0 <= current - result["beat_epoch"] < LEASE_TTL
-        )
+        if result["mode"] != "fake-paper" or not 0 <= current - result["beat_epoch"] < LEASE_TTL:
+            return report
+        report.update(heartbeat_fresh=True, runtime_healthy=result.get("restart_braked") is False)
+        if result.get("model_health_available") is True:
+            reason = result.get("model_stop_reason")
+            if reason is None or reason in tuple(ModelStopReason):
+                report.update(model_health_available=True, model_stop_reason=reason)
     except (OSError, KeyError, TypeError, ValueError):
-        return False
+        pass
+    return report
+
+
+def healthy(path: Path, now: float | None = None) -> bool:
+    # Preserve the existing restart/liveness policy. Model stoppage is reported
+    # independently; restarting a worker does not recover unknown spend.
+    return health_report(path, now)["runtime_healthy"]
 
 
 def supervise(runtime: PaperRuntime, directory: Path, session: str):

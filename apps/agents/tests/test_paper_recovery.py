@@ -365,6 +365,17 @@ class PaperPollLoopTests(TestCase):
             sleeper=sleeper or self.sleeps.append, emit=lambda line: self.events.append(json.loads(line)),
         )
 
+    def test_live_worker_tick_reports_unresolved_prior_model_epoch(self):
+        lease = self.runtime.claim(self.sid, "predecessor")
+        self.assertTrue(self.runtime.reserve_model_call(lease, "orphaned-bar", "a" * 64, 10, 4, 100))
+        self.runtime.release(lease)
+        self.assertEqual(self.run_ticks(), 0)
+        self.assertTrue(all(event["event"] == "tick_result" for event in self.events))
+        self.assertTrue(all(event["model_health_available"] for event in self.events))
+        self.assertEqual({event["model_stop_reason"] for event in self.events}, {"unresolved_prior_epoch"})
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+        self.assertEqual(self.runtime.model_budget_status(self.sid)["reserved_nano_usd"], 10)
+
     def test_venue_unavailable_on_tick_two_does_not_stop_tick_three(self):
         def sleep(delay):
             self.sleeps.append(delay)
@@ -615,7 +626,7 @@ class PollHeartbeatTests(TestCase):
             self.assertTrue(json.loads(marker.read_text())["paused"])
             self.assertFalse(healthy(marker))
 
-    def test_any_tick_result_renews_heartbeat_and_no_payload_is_recorded(self):
+    def test_any_tick_result_renews_heartbeat_without_private_payload(self):
         with tempfile.TemporaryDirectory() as work:
             marker = Path(work) / "heartbeat.json"
             for reason in (
@@ -627,7 +638,10 @@ class PollHeartbeatTests(TestCase):
                     "client_order_id": "private value that must not reach heartbeat",
                 })
                 doc = json.loads(marker.read_text())
-                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked"})
+                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked",
+                                            "model_health_available", "model_stop_reason"})
+                self.assertFalse(doc["model_health_available"])
+                self.assertIsNone(doc["model_stop_reason"])
                 self.assertEqual(doc["paused"], reason in {"paused", "venue_mismatch"})
             update_heartbeat(marker, {"event": "tick_error", "error_class": "VenueUnavailable"})
             self.assertFalse(marker.exists())
