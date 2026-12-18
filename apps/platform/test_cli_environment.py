@@ -5,10 +5,37 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 from cli_environment import cli_environment
+
+PLATFORM_ROOT = Path(__file__).parent
+SUBPROCESS_LAUNCHERS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+# Operator/verification tools have distinct child requirements. In particular,
+# the benchmark launches an API and a worker, not just the QBT executable.
+NON_SERVICE_MODULES = {"bench_service.py", "check_paired_restore.py", "check_shared_compose.py",
+                       "conftest.py", "parity_test_support.py"}
+
+
+def subprocess_calls(module):
+    module_names = set()
+    launcher_names = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            module_names.update(a.asname or a.name for a in node.names if a.name == "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            launcher_names.update(a.asname or a.name for a in node.names if a.name in SUBPROCESS_LAUNCHERS)
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in launcher_names or (
+            isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            and func.value.id in module_names and func.attr in SUBPROCESS_LAUNCHERS
+        ):
+            yield node
 
 
 class CLIEnvironmentTests(unittest.TestCase):
@@ -48,22 +75,42 @@ class CLIEnvironmentTests(unittest.TestCase):
             "TEMP": r"C:\Temp", "RUST_BACKTRACE": "0",
         })
 
-    def test_all_platform_cli_subprocess_calls_supply_an_explicit_environment(self):
-        for file in ("api.py", "datasets.py", "worker.py"):
-            with self.subTest(file=file):
-                module = ast.parse(Path(__file__).with_name(file).read_text(encoding="utf-8"))
-                calls = [
-                    node for node in ast.walk(module)
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
-                    and node.func.attr in {"run", "Popen", "check_call", "check_output"}
-                ]
-                self.assertTrue(calls)
-                for call in calls:
-                    self.assertTrue(
-                        any(kw.arg in ("env", None) for kw in call.keywords), f"{file}:{call.lineno}",
-                    )
-                self.assertTrue(any(
-                    isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "cli_environment" for node in ast.walk(module)
-                ))
+    def test_platform_service_subprocess_calls_use_cli_environment(self):
+        seen = set()
+        for file in sorted(PLATFORM_ROOT.rglob("*.py")):
+            if file.name.startswith("test_") or file.name in NON_SERVICE_MODULES and file.parent == PLATFORM_ROOT:
+                continue
+            module = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
+            for call in subprocess_calls(module):
+                seen.add(file.relative_to(PLATFORM_ROOT).as_posix())
+                with self.subTest(file=file.name, line=call.lineno):
+                    env = next((kw.value for kw in call.keywords if kw.arg == "env"), None)
+                    self.assertIsInstance(env, ast.Call)
+                    self.assertIsInstance(env.func, ast.Name)
+                    self.assertEqual(env.func.id, "cli_environment")
+        self.assertTrue({"api.py", "datasets.py", "worker.py"} <= seen)
+
+    @unittest.skipUnless(sys.platform == "linux", "the worker launcher uses Linux prctl")
+    def test_linux_worker_launcher_finds_child_interpreter_on_allowlisted_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "qbt-fixture-python").symlink_to(sys.executable)
+            child = root / "qbt"
+            child.write_text(
+                "#!/usr/bin/env qbt-fixture-python\n"
+                "import json, os; print(json.dumps({key: os.getenv(key) for key in "
+                "('PATH', 'HOME', 'PYTHONPATH', 'QBT_PROGRESS_FILE')}))\n",
+                encoding="utf-8",
+            )
+            child.chmod(0o700)
+            progress = root / "attempt.progress"
+            env = cli_environment(progress_path=progress, environ={
+                "PATH": tmp, "HOME": "sentinel-home", "PYTHONPATH": "sentinel-imports",
+            })
+            out = subprocess.check_output(
+                [sys.executable, str(PLATFORM_ROOT / "run_cli.py"), str(os.getpid()), str(child)],
+                env=env, text=True, timeout=10,
+            )
+            self.assertEqual(json.loads(out), {
+                "PATH": tmp, "HOME": None, "PYTHONPATH": None, "QBT_PROGRESS_FILE": str(progress),
+            })
