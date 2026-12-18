@@ -116,6 +116,26 @@ class PaidApprovalTest(unittest.TestCase):
             with self.assertRaisesRegex(paid.GuardError, "Checked-out revision differs"):
                 paid.preflight(self.root / "missing.json", self.root / "candles.csv", self.ctx)
 
+    def test_cli_rejects_non_object_event_inputs_before_key_or_candles(self):
+        event = self.root / "event.json"
+        for payload in ({"inputs": None}, {"inputs": []}, {"inputs": "bad"}, {}, None, []):
+            with self.subTest(payload=payload):
+                event.write_text(json.dumps(payload))
+                with (
+                    patch.object(sys, "argv", ["qbt_timing_paid", "--event", str(event)]),
+                    patch.dict("os.environ", self.ctx, clear=True),
+                    patch.object(paid.subprocess, "check_output", return_value=SHA.encode()),
+                    patch.object(paid, "read_public_key") as key,
+                    patch.object(paid.collect, "read_event") as read,
+                    patch.object(sys, "stderr") as stderr,
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    paid.main()
+                self.assertEqual(stopped.exception.code, 1)
+                stderr.write.assert_called_once_with("Signed verification event must contain an inputs object.\n")
+                key.assert_not_called()
+                read.assert_not_called()
+
     def test_missing_key_stops_before_reading_candles(self):
         event = self.root / "event.json"
         event.write_text(json.dumps({"inputs": {}}))

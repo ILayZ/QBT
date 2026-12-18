@@ -132,7 +132,10 @@ def preflight(event, csv_path, env, *, public_path=PUBLIC_KEY):
     checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], timeout=5).decode("ascii").strip()
     if sha != checkout:
         raise GuardError("Checked-out revision differs from the signed workflow revision.")
-    inputs = json.loads(event.read_text())["inputs"]
+    payload = json.loads(event.read_text())
+    if not isinstance(payload, dict) or not isinstance(payload.get("inputs"), dict):
+        raise GuardError("Signed verification event must contain an inputs object.")
+    inputs = payload["inputs"]
     key = read_public_key(public_path)
     key_sha256 = hashlib.sha256(key).hexdigest()
     message = approval_message(
