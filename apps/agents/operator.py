@@ -55,6 +55,11 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--after", metavar="CLIENT_ORDER_ID",
                         help="continue history after this client order ID (the previous next_after)")
     commands.add_parser("model-budget", help="read durable model reservation and receipt totals")
+    model_evidence = commands.add_parser(
+        "model-recovery-evidence", help="inspect anomalous model reservations without changing their state",
+    )
+    model_evidence.add_argument("--limit", type=_page_size, default=100)
+    model_evidence.add_argument("--after", type=int, default=0, metavar="JOURNAL_SEQ")
     journal = commands.add_parser("journal", help="fingerprint the durable journal through a sequence number")
     journal.add_argument("--through-seq", type=int)
     journal.add_argument("--expected-sha256")
@@ -87,6 +92,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.action == "model-budget":
             print(json.dumps(runtime.model_budget_status(args.session), sort_keys=True))
+            return 0
+        if args.action == "model-recovery-evidence":
+            evidence = runtime.model_recovery_evidence(args.session, limit=args.limit, after=args.after)
+            print(json.dumps(evidence, sort_keys=True))
             return 0
         if args.action == "journal":
             if args.expected_sha256 is not None and args.through_seq is None:

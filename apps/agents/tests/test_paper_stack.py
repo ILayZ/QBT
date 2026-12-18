@@ -118,6 +118,19 @@ class PaperStackTests(TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(list(pool.map(lambda _: settle(), range(2))), ["reported", "reported"])
+        # Independently pin the database invariant used by the evidence join,
+        # not just the runtime's application-level idempotency check.
+        from psycopg import connect
+        from psycopg.errors import UniqueViolation
+
+        with self.assertRaises(UniqueViolation) as duplicate, connect(DSN) as db:
+            db.execute(
+                "INSERT INTO agents_journal (session_id, kind, payload) "
+                "SELECT session_id, kind, payload FROM agents_journal "
+                "WHERE session_id=%s AND kind='model_receipt' AND payload->>'observation_id'=%s",
+                (sid, "bar-1"),
+            )
+        self.assertEqual(duplicate.exception.diag.constraint_name, "agents_journal_model_receipt")
         with self.assertRaisesRegex(GuardError, "different receipt"):
             rt.record_model_receipt(one, "bar-1", replace(receipt, estimated_nano_usd=3))
         self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
@@ -128,6 +141,30 @@ class PaperStackTests(TestCase):
         self.assertEqual(rt.record_model_receipt(one, "bar-3", replace(receipt, config_sha256="b" * 64)), "unmatched")
         self.assertTrue(rt.reserve_model_call(one, "bar-4", *policy))
         self.assertFalse(rt.reserve_model_call(one, "bar-5", *policy))  # No refund within the same epoch.
+        before = rt.journal(sid)
+        first = rt.model_recovery_evidence(sid, limit=1)
+        self.assertEqual(first["lease_epoch"], one.epoch)
+        self.assertEqual(first["journal_through_seq"], before[-1]["seq"])
+        reserved, settled = (
+            row for row in before if row["payload"].get("observation_id") == "bar-2"
+        )
+        self.assertEqual(first["entries"], [{
+            "seq": first["next_after"], "observation_id": "bar-2", "config_sha256": owner,
+            "reserved_nano_usd": 10, "reservation_epoch": one.epoch, "receipt_status": "usage_unknown",
+            "request_sha256": "c" * 64, "failure": Failure.PROVIDER_ERROR.value, "epoch_relation": "same",
+            "reservation_recorded_at": reserved["recorded_at"].astimezone(timezone.utc).isoformat(),
+            "receipt_seq": settled["seq"], "receipt_recorded_at": settled["recorded_at"].astimezone(
+                timezone.utc,
+            ).isoformat(),
+            "estimated_nano_usd": None, "input_tokens": None, "output_tokens": None,
+        }])
+        last = rt.model_recovery_evidence(sid, after=first["next_after"])
+        self.assertIsNone(last["next_after"])
+        self.assertEqual([(r["observation_id"], r["receipt_status"], r["request_sha256"]) for r in last["entries"]],
+                         [("bar-3", "unmatched", None), ("bar-4", None, None)])
+        with self.assertRaisesRegex(GuardError, "sequence cursor"):
+            rt.model_recovery_evidence(sid, after=1 << 63)
+        self.assertEqual(rt.journal(sid), before)
         rt.release(one)
 
         # A separate runtime and lease cannot settle a predecessor's orphan.
@@ -139,6 +176,17 @@ class PaperStackTests(TestCase):
             restarted.record_model_receipt(two, "bar-4", receipt)
         self.assertFalse(restarted.reserve_model_call(two, "bar-4", *policy))
         self.assertFalse(restarted.reserve_model_call(two, "bar-5", *policy))
+        before = rt.journal(sid)
+        evidence = subprocess.check_output(
+            [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only",
+             "model-recovery-evidence", "--limit", "1", "--after", str(first["next_after"])],
+            env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+        )
+        page = json.loads(evidence)
+        self.assertEqual(page["lease_epoch"], two.epoch)
+        self.assertEqual(page["entries"][0]["epoch_relation"], "different")
+        self.assertEqual(page["entries"][0]["observation_id"], "bar-3")
+        self.assertEqual(rt.journal(sid), before)
         report = subprocess.check_output(
             [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", "model-budget"],
             env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
@@ -149,6 +197,57 @@ class PaperStackTests(TestCase):
             "reserved_nano_usd": 40, "estimated_nano_usd": 2, "not_sent": 0, "timeouts": 0,
             "unresolved_prior_epoch": 3,
         })
+
+    def test_legacy_timeout_and_overage_recovery_evidence_binds_to_journal_prefix(self):
+        from psycopg import connect
+
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        one = rt.claim(sid, "worker-one")
+        owner = "a" * 64
+        policy = (owner, 10, 5, 50)
+        self.assertTrue(rt.reserve_model_call(one, "bar-1", *policy))
+        self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
+        # A recorded timeout with known usage is included by the timeout
+        # predicate even though its status is not otherwise anomalous.
+        timeout = Receipt(1, "openai", "fixture", owner, "c" * 64, 1, 10, 5, 2, Failure.TIMEOUT, 9)
+        self.assertEqual(rt.record_model_receipt(one, "bar-1", timeout), "reported")
+        overage = replace(timeout, call_index=2, failure=None, estimated_nano_usd=11)
+        self.assertEqual(rt.record_model_receipt(one, "bar-2", overage), "overage")
+        first = rt.model_recovery_evidence(sid, limit=1)
+        self.assertEqual(first["entries"][0]["receipt_status"], "reported")
+        self.assertEqual(first["entries"][0]["failure"], "timeout")
+        self.assertEqual(first["entries"][0]["estimated_nano_usd"], 9)
+        self.assertIsNotNone(first["next_after"])
+        with connect(DSN) as db:
+            db.execute(
+                "INSERT INTO agents_journal (session_id, kind, payload) VALUES (%s, 'model_reserved', %s::jsonb)",
+                (sid, json.dumps({"version": 1, "observation_id": "legacy-bar", "config": owner, "amount": 10})),
+            )
+        before = rt.journal(sid)
+        command = [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only"]
+        env = {**os.environ, "QBT_AGENTS_DSN": DSN}
+        page = json.loads(subprocess.check_output(
+            [*command, "model-recovery-evidence", "--after", str(first["next_after"])], env=env, text=True,
+        ))
+        self.assertGreater(page["journal_through_seq"], first["journal_through_seq"])
+        self.assertEqual(page["journal_through_seq"], before[-1]["seq"])
+        self.assertIsNone(page["next_after"])
+        over, legacy = page["entries"]
+        self.assertEqual((over["receipt_status"], over["estimated_nano_usd"], over["input_tokens"],
+                          over["output_tokens"]), ("overage", 11, 5, 2))
+        journal_receipt = next(row for row in before if row["seq"] == over["receipt_seq"])
+        self.assertEqual(journal_receipt["payload"]["observation_id"], over["observation_id"])
+        self.assertEqual(journal_receipt["recorded_at"].astimezone(timezone.utc).isoformat(),
+                         over["receipt_recorded_at"])
+        self.assertEqual((legacy["epoch_relation"], legacy["receipt_seq"], legacy["receipt_recorded_at"]),
+                         ("legacy", None, None))
+        checkpoint = ["journal", "--through-seq", str(page["journal_through_seq"])]
+        pin = json.loads(subprocess.check_output([*command, *checkpoint], env=env, text=True))
+        subprocess.check_call([*command, *checkpoint, "--expected-sha256", pin["sha256"]], env=env)
+        self.assertEqual(rt.journal(sid), before)
 
     def test_receipt_overage_is_latched_before_the_decision_is_written(self):
         rt = PaperRuntime(DSN)
