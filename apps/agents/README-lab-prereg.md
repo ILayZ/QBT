@@ -130,3 +130,8 @@ receipt retention, and acceptance of a real team run are operational decisions.
 The verifier prints the run ID and verified receipt digests for registry checks.
 Receipt digests hash the exact signed JSON, not the detached signature file.
 Nothing is uploaded by QBT.
+
+For repeated searches, freeze and retain a common
+[experiment family and screening ledger](README-lab-family.md). Put its
+independently retained plan digest in the preregistered assumptions. A
+complete ledger is inventory, not proof of custody or eligibility to unlock.
