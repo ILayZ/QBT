@@ -136,9 +136,13 @@ the worker has time to kill/reap its child, unwind publication, and close its
 database pool. For other supervisors configure a termination grace of at
 least 35 s and forward SIGTERM to the worker. Use a supervisor stop, not an
 isolated signal that allows the restart policy to launch another worker.
+An orderly SIGTERM stop, including during startup or while idle, exits with
+status 0 rather than 143; do not alert on that clean exit as a crash.
 
 The worker makes no new claims after SIGTERM; an already-in-flight claim
 might have committed, in which case recovery waits on its existing lease.
+The deadline can also interrupt an in-flight database transaction, including
+reconcile or claim; an uncommitted transaction is rolled back.
 Normal completion does not allocate another attempt. If the drain deadline
 interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
 attempt: an ambiguous final commit may already have published; otherwise
