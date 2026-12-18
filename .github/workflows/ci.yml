@@ -53,6 +53,12 @@ jobs:
       - name: Rehearse release publication offline
         run: python -m unittest discover -s scripts -p 'test_release_publication.py'
 
+      - name: Test Exact Repeat image evidence offline
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxxhash0
+          python -m unittest discover -s scripts -p 'test_check_exact_replay_image.py' -v
+
       - name: Test PR evidence tools offline
         run: |
           python -m unittest discover -s scripts -p 'test_hosted_pr_evidence.py' -v

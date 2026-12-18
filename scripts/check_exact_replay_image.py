@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import re
 from pathlib import Path
+from sys import platform
 
 IMAGE = re.compile(r"ghcr\.io/[a-z0-9][a-z0-9-]*/qbt-platform@sha256:[a-f0-9]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -14,6 +16,29 @@ XXH3 = re.compile(r"[0-9a-f]{32}")
 CHECKSUMS = re.compile(
     rb"([0-9a-f]{64})  /usr/local/bin/qbt\n# xxh3-128 ([0-9a-f]{32})  /usr/local/bin/qbt\n"
 )
+
+
+MAX_CLI_BYTES = 256 * 1024 * 1024
+
+
+class XXH128Hash(ctypes.Structure):
+    """Match the libxxhash XXH128_hash_t ABI."""
+
+    _fields_ = [("low64", ctypes.c_uint64), ("high64", ctypes.c_uint64)]
+
+
+def xxh3_128(raw: bytes) -> str:
+    if platform != "linux":
+        raise ValueError("the identity checker requires Linux and a trusted libxxhash.so.0")
+    try:
+        # Use the system loader only, never a library from the historical image.
+        function = ctypes.CDLL("libxxhash.so.0").XXH3_128bits
+    except (OSError, AttributeError):
+        raise ValueError("install a trusted system libxxhash.so.0 with XXH3 support") from None
+    function.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+    function.restype = XXH128Hash
+    digest = function(raw, len(raw))
+    return f"{digest.high64:016x}{digest.low64:016x}"
 
 
 def read_limited(path: Path, limit: int) -> bytes:
@@ -46,15 +71,33 @@ def executable_fingerprint(raw: bytes) -> str:
         or not isinstance(manifest.get("spec"), dict)
     ):
         raise ValueError("expected a version-1 QBT replay manifest")
+    required = {"version", "executable_xxh3_128", "spec"}
+    portfolio_fields = required | {"kind", "legs"}
+    run_fields = required | {"bars_xxh3_128", "windows", "optimize", "dataset_metadata"}
     if "kind" in manifest:
         if (
-            manifest["kind"] != "portfolio"
+            manifest.keys() != portfolio_fields
+            or manifest["kind"] != "portfolio"
             or "bars_xxh3_128" in manifest
             or not isinstance(manifest.get("legs"), list)
             or not manifest["legs"]
         ):
             raise ValueError("expected a QBT portfolio replay manifest with legs")
-    elif not isinstance(manifest.get("bars_xxh3_128"), str) or not XXH3.fullmatch(manifest["bars_xxh3_128"]):
+        for leg in manifest["legs"]:
+            if (
+                not isinstance(leg, dict)
+                or not {"symbol", "bars_xxh3_128"} <= leg.keys() <= {"symbol", "bars_xxh3_128", "quote_currency"}
+                or not isinstance(leg["symbol"], str)
+                or not isinstance(leg["bars_xxh3_128"], str)
+                or not XXH3.fullmatch(leg["bars_xxh3_128"])
+                or (leg.get("quote_currency") is not None and not isinstance(leg["quote_currency"], str))
+            ):
+                raise ValueError("invalid portfolio leg in replay manifest")
+    elif (
+        not manifest.keys() <= run_fields
+        or not isinstance(manifest.get("bars_xxh3_128"), str)
+        or not XXH3.fullmatch(manifest["bars_xxh3_128"])
+    ):
         raise ValueError("expected a QBT run replay manifest with a dataset fingerprint")
     fingerprint = manifest.get("executable_xxh3_128")
     if not isinstance(fingerprint, str) or not XXH3.fullmatch(fingerprint):
@@ -67,25 +110,33 @@ def verify(args):
         raise ValueError("expected an immutable QBT platform image reference, not a tag")
     if not SHA256.fullmatch(args.expected_manifest_sha256):
         raise ValueError("expected a lowercase SHA-256 for the archived replay manifest")
+    if not SHA256.fullmatch(args.expected_platform_checksums_sha256):
+        raise ValueError("expected a lowercase SHA-256 from the trusted checksum-file record")
     manifest = read_limited(args.manifest, 16 * 1024 * 1024)
     if hashlib.sha256(manifest).hexdigest() != args.expected_manifest_sha256:
         raise ValueError("replay manifest bytes differ from the archived SHA-256")
     fingerprint = executable_fingerprint(manifest)
     if read_limited(args.platform_image, 512) != (args.expected_image + "\n").encode("ascii"):
         raise ValueError("release image file does not match the recorded immutable reference")
-    match = CHECKSUMS.fullmatch(read_limited(args.platform_checksums, 512))
+    checksums = read_limited(args.platform_checksums, 512)
+    if hashlib.sha256(checksums).hexdigest() != args.expected_platform_checksums_sha256:
+        raise ValueError("release checksum file differs from the trusted recorded SHA-256")
+    match = CHECKSUMS.fullmatch(checksums)
     if match is None:
         raise ValueError("expected one SHA-256 and one xxh3-128 entry for /usr/local/bin/qbt")
     cli_sha256, cli_xxh3 = (group.decode("ascii") for group in match.groups())
     if cli_xxh3 != fingerprint:
         raise ValueError("release does not match the original replay executable fingerprint")
-    with args.extracted_cli.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != cli_sha256:
-            raise ValueError("extracted CLI bytes differ from the release checksum")
+    cli = read_limited(args.extracted_cli, MAX_CLI_BYTES)
+    if hashlib.sha256(cli).hexdigest() != cli_sha256:
+        raise ValueError("extracted CLI bytes differ from the release checksum")
+    if xxh3_128(cli) != fingerprint:
+        raise ValueError("extracted CLI xxh3-128 differs from the replay manifest")
     return {
         "status": "identity_matched",
         "image": args.expected_image,
         "manifest_sha256": args.expected_manifest_sha256,
+        "platform_checksums_sha256": args.expected_platform_checksums_sha256,
         "cli_sha256": cli_sha256,
         "cli_xxh3_128": cli_xxh3,
         "replay_executed": False,
@@ -96,6 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-image", required=True)
     parser.add_argument("--expected-manifest-sha256", required=True)
+    parser.add_argument("--expected-platform-checksums-sha256", required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--platform-image", type=Path, required=True)
     parser.add_argument("--platform-checksums", type=Path, required=True)
