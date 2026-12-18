@@ -113,6 +113,8 @@ jobs:
           binary="qbt-${VERSION}-${TARGET}${EXTENSION}"
           cp "target/$TARGET/release/qbt${EXTENSION}" "assets/$binary"
           python scripts/release_checksums.py "assets/$binary" > "assets/checksums-$TARGET.txt"
+          python scripts/release_artifact_smoke.py smoke --artifact "assets/$binary" --source "$GITHUB_SHA" \
+            > "assets/smoke-$TARGET.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -163,6 +165,22 @@ jobs:
             /src/scripts/release_checksums.py /usr/local/bin/qbt --name /usr/local/bin/qbt \
             > assets/platform-checksums.txt
 
+      - name: Save, reload and smoke-test the exact platform image archive
+        run: |
+          archive="$RUNNER_TEMP/qbt-platform.tar.gz"
+          docker save "$IMAGE:$VERSION" | gzip > "$archive"
+          archive_sha=$(sha256sum "$archive")
+          docker image rm "$IMAGE:$VERSION"
+          docker load --input "$archive"
+          image_id=$(docker image inspect "$IMAGE:$VERSION" --format '{{.Id}}')
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env XDG_CACHE_HOME=/tmp/cache \
+            --mount "type=bind,source=$PWD/scripts/release_artifact_smoke.py,target=/release-smoke.py,readonly" \
+            --entrypoint python "$image_id" /release-smoke.py smoke \
+            --artifact /usr/local/bin/qbt --source "$GITHUB_SHA" > "$RUNNER_TEMP/platform-cli-smoke.json"
+          printf '%s\n' "$archive_sha" | sha256sum --strict --check
+          python3 scripts/release_artifact_smoke.py record-image --artifact "$archive" --image-id "$image_id" \
+            --source "$GITHUB_SHA" --receipt "$RUNNER_TEMP/platform-cli-smoke.json" > assets/smoke-platform-image.json
+
       - name: Generate platform SPDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -179,10 +197,6 @@ jobs:
           path: assets/
           if-no-files-found: error
           retention-days: 7
-
-      - name: Save tested platform image for tag publication
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: docker save "$IMAGE:$VERSION" | gzip > "$RUNNER_TEMP/qbt-platform.tar.gz"
 
       - name: Transfer the local image to the release job
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -201,6 +215,14 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the event source commit
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -217,11 +239,17 @@ jobs:
           rm "checksums-$linux.txt" "checksums-$windows.txt"
           test -s "qbt-$VERSION-$linux"
           test -s "qbt-$VERSION-$windows.exe"
+          python3 ../scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "qbt-$VERSION-$linux" --receipt "smoke-$linux.json"
+          python3 ../scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "qbt-$VERSION-$windows.exe" --receipt "smoke-$windows.json"
           for sbom in qbt-cli.cdx.json qbt-engine.cdx.json qbt-report.cdx.json; do
             jq -e '.bomFormat == "CycloneDX"' "$sbom" > /dev/null
           done
           jq -e '.spdxVersion | startswith("SPDX-")' platform.spdx.json > /dev/null
-          test -s platform-checksums.txt
+          python3 ../scripts/release_artifact_smoke.py verify-platform-checksum --source "$GITHUB_SHA" \
+            --artifact platform-checksums.txt --receipt smoke-platform-image.json
+          sha256sum "smoke-$linux.json" "smoke-$windows.json" smoke-platform-image.json >> checksums.txt
           {
             echo "Assets for $VERSION at $GITHUB_SHA:"
             find . -maxdepth 1 -type f -printf '%f\n' | sort
@@ -268,6 +296,17 @@ jobs:
       - name: Ensure tag still targets this source and release is new
         run: python3 scripts/release_publication.py check-release
 
+      - name: Verify every downloaded release artifact before promotion
+        run: |
+          linux=x86_64-unknown-linux-gnu
+          windows=x86_64-pc-windows-msvc
+          python3 scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "assets/qbt-$VERSION-$linux" --receipt "assets/smoke-$linux.json"
+          python3 scripts/release_artifact_smoke.py verify-binary --source "$GITHUB_SHA" \
+            --artifact "assets/qbt-$VERSION-$windows.exe" --receipt "assets/smoke-$windows.json"
+          python3 scripts/release_artifact_smoke.py verify-image --source "$GITHUB_SHA" \
+            --artifact "$RUNNER_TEMP/qbt-platform.tar.gz" --receipt assets/smoke-platform-image.json
+
       - name: Attest release binary provenance
         id: binaries
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -291,7 +330,9 @@ jobs:
       - name: Publish or recover the tested platform image
         id: registry
         run: |
-          digest=$(python3 scripts/release_publication.py image --archive "$RUNNER_TEMP/qbt-platform.tar.gz")
+          expected_image_id=$(jq -er .image_id assets/smoke-platform-image.json)
+          digest=$(python3 scripts/release_publication.py image --archive "$RUNNER_TEMP/qbt-platform.tar.gz" \
+            --expected-image-id "$expected_image_id")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           printf '%s@%s\n' "$IMAGE" "$digest" > assets/platform-image.txt
           printf 'Verified platform image: `%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

@@ -71,6 +71,9 @@ jobs:
           python -m unittest discover -s scripts -p 'test_qbt_timing_*.py' -v
           python -m unittest discover -s scripts -p 'test_collect_pr_ci_observation.py' -v
 
+      - name: Test exact release artifact smoke
+        run: python -m unittest discover -s scripts -p 'test_release_artifact_smoke.py'
+
       - name: Test offline agent replay
         run: |
           python -m unittest discover -s apps/agents/tests -v
