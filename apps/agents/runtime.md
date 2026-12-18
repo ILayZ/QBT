@@ -218,10 +218,20 @@ Without that journal timestamp the age is unknown. It does not require broker
 credentials. Pause and resume are audited and serialize with the session
 transaction without claiming the worker lease. They may wait for one in-flight
 venue request. The operator transaction has a 10-second lock timeout and
-15-second statement timeout; a timeout is not confirmation of a pause and
-exits 3 with `DatabaseLockTimeout`, `DatabaseStatementTimeout` or
-`DatabaseUnavailable`. Status, dry run and cancellation are bounded the same
-way (see "Bounded control-path database waits"); status takes no row lock.
+15-second statement timeout. A pause that cannot be confirmed exits 3 and
+prints JSON with `action: "pause"`, `outcome: "unconfirmed"`, a retryable
+reason (`lock_timeout`, `statement_timeout` or `connection_failed`), and no
+`paused` flag. Run `op status` before retrying; the timeout does not mean
+that the worker stopped submitting or that the session is definitely unpaused.
+A successful pause is reported only after the transaction commits. The lock
+timeout bounds waiting for the lock, not end-to-end command latency or the
+completion of the venue call already in flight. In three disposable PostgreSQL
+16.16 trials with a fake venue holding the lock, the operator received exit 3
+after 10.006–10.011 seconds (maximum observed 10.011 seconds, not an SLA).
+Status still reported unpaused while the fake venue was blocked. After the
+venue completed, retrying pause committed one audit action without another
+submission. Status, dry run and cancellation have bounded waits too (see
+"Bounded control-path database waits"); status takes no row lock.
 Confirmed cancellation still requires the order-execution lease;
 wait for a bounded poll to release it, or stop a continuously leased staging
 worker. Dry run needs neither a lease nor broker credentials. Status derives
