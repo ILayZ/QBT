@@ -3,16 +3,17 @@
 import argparse
 import json
 import signal
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from threading import Event
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 from ..alpaca import AlpacaMarketData, AlpacaPaper
 from ..model_gateway import HttpResponse, ModelConfig, ModelGateway
 from ..paper_poll import EXIT_CONFIG, EXIT_SOFTWARE, EXIT_UNHEALTHY, make_poll_runtime, run_polls
 from ..runtime import GuardError, SessionConfig
-from .supervisor import beat, health_report, runtime_dsn, state_dir
+from .supervisor import LEASE_TTL, beat, health_report, runtime_dsn, state_dir
 
 SYMBOL = "AAPL"
 ACCOUNT = "staging-poll-fixture"
@@ -68,6 +69,70 @@ def fixtures():
     )
 
 
+class ModelHealthSampler:
+    """One read-only sampler; only the polling thread writes heartbeats."""
+
+    def __init__(self, read):
+        self._read = read
+        self._pending = Event()
+        self._stopped = Event()
+        self._sample = None
+        try:
+            self._worker = Thread(target=self._sample_loop, daemon=True)
+            self._worker.start()
+        except (OSError, RuntimeError):
+            self._stopped.set()
+
+    def _sample_loop(self):
+        while True:
+            self._pending.wait()
+            self._pending.clear()
+            if self._stopped.is_set():
+                break
+            started = time.time()
+            try:
+                reason = self._read()
+            except Exception:
+                # Best-effort diagnostics never influence worker admission or
+                # leak database diagnostics. Invalidate any previous sample.
+                self._sample = None
+            else:
+                if not self._stopped.is_set():
+                    self._sample = (started, reason)
+
+    def report(self):
+        sample = self._sample
+        if sample is None or self._stopped.is_set():
+            return {}
+        started, reason = sample
+        if not 0 <= time.time() - started < LEASE_TTL:
+            return {}
+        return {"model_health_available": True, "model_stop_reason": reason, "model_sample_epoch": started}
+
+    def request(self):
+        if not self._stopped.is_set():
+            # A stalled connection never creates another worker or a queued
+            # request per tick; at most one extra refresh is coalesced.
+            self._pending.set()
+
+    def close(self):
+        self._stopped.set()
+        self._pending.set()
+        # Do not join the daemon; an in-flight bounded read has no write path
+        # and cannot delay exit or renew the heartbeat after shutdown.
+
+
+def publish_tick(marker, line, sampler):
+    event = json.loads(line)
+    is_success = event["event"] == "tick_result"
+    if is_success:
+        event.update(sampler.report())
+    update_heartbeat(marker, event)
+    if is_success:
+        sampler.request()
+    print(line, flush=True)
+
+
 def update_heartbeat(marker, event):
     """Report worker liveness and only the fixed model availability fields."""
     if event["event"] == "tick_result":
@@ -75,7 +140,8 @@ def update_heartbeat(marker, event):
         beat(marker, paused=reason in {"paused", "balance_reconciled", "repeated_failures", "venue_mismatch"},
              braked=reason == "repeated_failures",
              model_health_available=event.get("model_health_available") is True,
-             model_stop_reason=event.get("model_stop_reason"))
+             model_stop_reason=event.get("model_stop_reason"),
+             model_sample_epoch=event.get("model_sample_epoch"))
     else:
         marker.unlink(missing_ok=True)
 
@@ -104,10 +170,7 @@ def main():
         if stopped.wait(seconds):
             raise SystemExit(0)
 
-    def publish(line):
-        print(line, flush=True)
-        update_heartbeat(marker, json.loads(line))
-
+    sampler = None
     try:
         directory.mkdir(parents=True, exist_ok=True)
         marker.unlink(missing_ok=True)
@@ -119,8 +182,10 @@ def main():
         runtime.initialize()
         runtime.create_session(SESSION, SessionConfig(SYMBOL, Decimal(1000), Decimal(300),
                                                      paper_account_id=ACCOUNT))
+        sampler = ModelHealthSampler(lambda: runtime.model_stop_reason(SESSION))
         result = run_polls(runtime, SESSION, *fixtures(), max_weight=Decimal("0.5"), ticks=20_160,
-                           interval_seconds=POLL_SECONDS, sleeper=wait, emit=publish)
+                           interval_seconds=POLL_SECONDS, sleeper=wait,
+                           emit=lambda line: publish_tick(marker, line, sampler))
         raise SystemExit(result)
     except OperationalError:
         parser.exit(EXIT_UNHEALTHY, "Unable to initialize the paper staging session in PostgreSQL.\n")
@@ -129,6 +194,8 @@ def main():
     except Exception:
         parser.exit(EXIT_SOFTWARE, "Unexpected paper staging software error.\n")
     finally:
+        if sampler is not None:
+            sampler.close()
         try:
             marker.unlink(missing_ok=True)
         except OSError:

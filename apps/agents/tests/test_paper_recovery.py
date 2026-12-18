@@ -365,16 +365,18 @@ class PaperPollLoopTests(TestCase):
             sleeper=sleeper or self.sleeps.append, emit=lambda line: self.events.append(json.loads(line)),
         )
 
-    def test_live_worker_tick_reports_unresolved_prior_model_epoch(self):
+    def test_live_worker_ticks_do_not_read_model_health_diagnostics(self):
         lease = self.runtime.claim(self.sid, "predecessor")
         self.assertTrue(self.runtime.reserve_model_call(lease, "orphaned-bar", "a" * 64, 10, 4, 100))
         self.runtime.release(lease)
-        self.assertEqual(self.run_ticks(), 0)
-        self.assertTrue(all(event["event"] == "tick_result" for event in self.events))
-        self.assertTrue(all(event["model_health_available"] for event in self.events))
-        self.assertEqual({event["model_stop_reason"] for event in self.events}, {"unresolved_prior_epoch"})
+        with patch.object(self.runtime, "model_stop_reason", side_effect=RuntimeError("diagnostic failed")) as read:
+            self.assertEqual(self.run_ticks(), 0)
+        read.assert_not_called()
+        self.assertEqual([event["event"] for event in self.events], ["tick_result"] * 3)
+        report = self.runtime.model_budget_status(self.sid)
+        self.assertEqual(report["model_stop_reason"], "unresolved_prior_epoch")
+        self.assertEqual(report["reserved_nano_usd"], 10)
         self.assertFalse(self.runtime.status(self.sid)["paused"])
-        self.assertEqual(self.runtime.model_budget_status(self.sid)["reserved_nano_usd"], 10)
 
     def test_venue_unavailable_on_tick_two_does_not_stop_tick_three(self):
         def sleep(delay):
@@ -559,7 +561,7 @@ run_polls(runtime, sys.argv[1], SimulatedVenue(sys.argv[2]), Source(), Hold(), m
         with (
             patch.object(sys, "argv", argv),
             patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
-            patch("apps.agents.paper_poll.PaperRuntime.status", side_effect=TypeError("private setup")),
+            patch("apps.agents.paper_poll.PaperRuntime.active_status", side_effect=TypeError("private setup")),
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
@@ -639,7 +641,7 @@ class PollHeartbeatTests(TestCase):
                 })
                 doc = json.loads(marker.read_text())
                 self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked",
-                                            "model_health_available", "model_stop_reason"})
+                                            "model_health_available", "model_stop_reason", "model_sample_epoch"})
                 self.assertFalse(doc["model_health_available"])
                 self.assertIsNone(doc["model_stop_reason"])
                 self.assertEqual(doc["paused"], reason in {"paused", "venue_mismatch"})

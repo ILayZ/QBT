@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from apps.agents.deploy import poll_fixture, supervisor
@@ -58,6 +59,7 @@ class StagingTest(unittest.TestCase):
                     "reason": "provider_failure",
                     "model_health_available": True,
                     "model_stop_reason": "budget_exhausted",
+                    "model_sample_epoch": 999.0,
                     "untrusted": "provider credential fixture",
                 })
                 with (
@@ -73,7 +75,57 @@ class StagingTest(unittest.TestCase):
                 "model_health_available": True, "model_stop_reason": "budget_exhausted",
             })
             self.assertNotIn("provider credential fixture", marker.read_text())
-            self.assertFalse(supervisor.health_report(marker, 1000 + LEASE_TTL)["model_health_available"])
+            stale_sample = supervisor.health_report(marker, 999 + LEASE_TTL)
+            self.assertTrue(stale_sample["heartbeat_fresh"])
+            self.assertFalse(stale_sample["model_health_available"])
+            self.assertIsNone(stale_sample["model_stop_reason"])
+
+    def test_blocked_or_failed_model_telemetry_never_waits_in_heartbeat_path(self):
+        entered, release, entered_again, release_again = Event(), Event(), Event(), Event()
+        observations = []
+
+        def read():
+            observations.append(1)
+            if len(observations) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("tick waited for blocked telemetry")
+                raise RuntimeError("private diagnostic detail")
+            entered_again.set()
+            release_again.wait(5)
+            return "overage"
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            marker = Path(tmp) / "poll-heartbeat.json"
+            sampler = poll_fixture.ModelHealthSampler(read)
+            try:
+                line = json.dumps({"event": "tick_result", "reason": "policy_hold"})
+                poll_fixture.publish_tick(marker, line, sampler)
+                self.assertTrue(entered.wait(2))
+                for _ in range(3):
+                    poll_fixture.publish_tick(marker, line, sampler)
+                    self.assertTrue(supervisor.healthy(marker))
+                    report = supervisor.health_report(marker)
+                    self.assertFalse(report["model_health_available"])
+                    self.assertIsNone(report["model_stop_reason"])
+                self.assertEqual(len(output.getvalue().splitlines()), 4)
+                self.assertEqual(observations, [1])
+                release.set()
+                self.assertTrue(entered_again.wait(2))
+                # The unexpected first failure did not make stale health
+                # available or terminate the sampler.
+                self.assertEqual(sampler.report(), {})
+                self.assertNotIn("private diagnostic detail", marker.read_text())
+                self.assertEqual(observations, [1, 1])
+            finally:
+                sampler.close()
+                release.set()
+                release_again.set()
+            marker.unlink()
+            sampler._worker.join(2)
+            self.assertFalse(sampler._worker.is_alive())
+            self.assertEqual(sampler.report(), {})
+            self.assertFalse(marker.exists())
 
     def test_synthetic_drill_diagnostics_preserve_assertion_without_exposing_other_errors(self):
         for error, expected in (

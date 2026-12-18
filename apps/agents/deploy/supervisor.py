@@ -62,16 +62,20 @@ def prepare(runtime: PaperRuntime, session: str):
 
 
 def beat(path: Path, paused: bool, *, braked: bool = False,
-         model_health_available: bool = False, model_stop_reason: str | None = None):
+         model_health_available: bool = False, model_stop_reason: str | None = None,
+         model_sample_epoch: float | None = None):
     model_health_available = model_health_available and (
-        model_stop_reason is None or model_stop_reason in tuple(ModelStopReason)
+        type(model_sample_epoch) in (float, int)
+        and 0 <= time.time() - model_sample_epoch < LEASE_TTL
+        and (model_stop_reason is None or model_stop_reason in tuple(ModelStopReason))
     )
     if not model_health_available:
-        model_stop_reason = None
+        model_stop_reason = model_sample_epoch = None
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({
         "beat_epoch": time.time(), "mode": "fake-paper", "paused": paused, "restart_braked": braked,
         "model_health_available": model_health_available, "model_stop_reason": model_stop_reason,
+        "model_sample_epoch": model_sample_epoch,
     }))
     tmp.replace(path)
 
@@ -85,7 +89,9 @@ def health_report(path: Path, now: float | None = None) -> dict:
         if result["mode"] != "fake-paper" or not 0 <= current - result["beat_epoch"] < LEASE_TTL:
             return report
         report.update(heartbeat_fresh=True, runtime_healthy=result.get("restart_braked") is False)
-        if result.get("model_health_available") is True:
+        sample_epoch = result.get("model_sample_epoch")
+        if (result.get("model_health_available") is True and type(sample_epoch) in (float, int)
+                and 0 <= current - sample_epoch < LEASE_TTL):
             reason = result.get("model_stop_reason")
             if reason is None or reason in tuple(ModelStopReason):
                 report.update(model_health_available=True, model_stop_reason=reason)

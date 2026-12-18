@@ -69,8 +69,8 @@ limits; this change does not enable replication or change existing draft limits.
 
 ### Durable model-stop diagnostics
 
-The paper operator's `status` and `model-budget` commands, successful poll
-events, and the supervised poll fixture's `health` JSON expose
+The paper operator's `status` and `model-budget` commands, and the
+supervised poll fixture's `health` JSON, expose
 `model_stop_reason`. Reasons are `overage`, `timeout_usage_unknown`,
 `unresolved_prior_epoch`, or `budget_exhausted`, in that priority order.
 Ordinary exhaustion is shown after a durable admission denial is recorded on
@@ -78,9 +78,10 @@ a closed-bar decision, until a later reservation supersedes it. A non-timeout
 unknown-usage receipt remains charged; on its own it does not stop calls in the
 same lease, but unresolved usage from another epoch blocks further admission.
 
-`null` does not prove that the configured policy can make a new call. A
-failed telemetry read or stale heartbeat is reported separately via
-`model_health_available: false`. A fresh, healthy worker can still be
+`null` does not prove that the configured policy can make a new call.
+Supervised health samples via one separate read-only worker. Without a fresh
+successful sample, `model_health_available` is false. These reads never block
+the poll loop or renew its heartbeat. A fresh, healthy worker can still be
 reconciling while model decisions are stopped; the health command's exit code
 continues to reflect the existing runtime health check, not model recovery
 or replenishment. No diagnostic clears a latch or refunds a reservation.

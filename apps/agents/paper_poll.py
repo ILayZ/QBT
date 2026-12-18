@@ -201,14 +201,6 @@ def _run_worker_polls(runtime, session_id, worker, venue, source, provider, max_
                 problem = None
                 event = asdict(result)
                 event.pop("error_class")
-                # Observability must not affect dispatch, the retry budget, or
-                # the restart brake. An unavailable read is not a healthy model.
-                try:
-                    event["model_stop_reason"] = runtime.model_stop_reason(session_id)
-                    event["model_health_available"] = True
-                except (ControlPathUnavailable, operational_error):
-                    event["model_stop_reason"] = None
-                    event["model_health_available"] = False
                 emit(json.dumps({"tick": tick, "event": "tick_result", **event}))
 
         if problem:
@@ -306,7 +298,7 @@ def main() -> None:
         parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
         runtime = make_poll_runtime(dsn)
-        session = runtime.status(args.session)
+        session = runtime.active_status(args.session)
         if not {"consecutive_failures", "worker_active"} <= session.keys():
             # Upgrade an existing dedicated database before opening any provider clients.
             runtime.initialize()
