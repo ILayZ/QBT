@@ -32,9 +32,11 @@ from shared import (
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
+IDLE_STOP_CHECK_SECONDS = 0.1
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
 FAILURE_WRITE_TIMEOUT_SECONDS = 2
+DRAIN_EXPIRED_EXIT = 75
 LOGGER = logging.getLogger("qbt.worker")
 
 
@@ -44,6 +46,7 @@ class Settings:
     heartbeat: float = 1
     timeout: float = 300
     idle_max: float = 2
+    drain: float = 20
 
     @classmethod
     def from_environment(cls):
@@ -53,6 +56,7 @@ class Settings:
             ("heartbeat", "QBT_WORKER_HEARTBEAT_SECONDS", cls.heartbeat),
             ("timeout", "QBT_WORKER_TIMEOUT_SECONDS", cls.timeout),
             ("idle_max", "QBT_WORKER_IDLE_MAX_SECONDS", cls.idle_max),
+            ("drain", "QBT_WORKER_DRAIN_SECONDS", cls.drain),
         ):
             try:
                 value = float(os.environ.get(key, default))
@@ -65,14 +69,17 @@ class Settings:
             raise ValueError("QBT_WORKER_HEARTBEAT_SECONDS must be shorter than QBT_WORKER_LEASE_SECONDS")
         if values["idle_max"] < IDLE_SECONDS:
             raise ValueError(f"QBT_WORKER_IDLE_MAX_SECONDS must be at least {IDLE_SECONDS}")
+        if values["drain"] > 20:
+            raise ValueError("QBT_WORKER_DRAIN_SECONDS must not exceed 20 seconds")
         return cls(**values)
 
 
 class Poller:
-    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep, stop_requested=None):
         self.settings = settings
         self.clock = clock
         self.sleep = sleep
+        self.stop_requested = stop_requested
         self.idle = IDLE_SECONDS
         self.last_reconcile = None
 
@@ -87,7 +94,18 @@ class Poller:
         if claimed:
             self.idle = IDLE_SECONDS
             return
-        self.sleep(self.idle)
+        if self.stop_requested is None:
+            self.sleep(self.idle)
+        else:
+            # SIGTERM's non-raising handler lets Python restart sleep. Keep the
+            # database backoff intact but observe stop requests between slices,
+            # without acquiring a lock from inside the signal handler.
+            until = self.clock() + self.idle
+            while not self.stop_requested():
+                remaining = until - self.clock()
+                if remaining <= 0:
+                    break
+                self.sleep(min(remaining, IDLE_STOP_CHECK_SECONDS))
         self.idle = min(self.idle * 2, self.settings.idle_max)
 
 
@@ -212,6 +230,55 @@ class AttemptTimeout(BaseException):
     """Interrupt I/O without HTTP SDK Exception handlers converting it to a retry."""
 
 
+class DrainExpired(BaseException):
+    """Stop the worker without publishing a failure or releasing ownership early."""
+
+
+class Drain:
+    def __init__(self, budget):
+        self.budget = budget
+        self.deadline = None
+        self.active_deadline = None
+        self.transitioning = False
+
+    def stop(self, _signum, _frame):
+        if self.deadline is not None:
+            return  # Repeated SIGTERM must not extend (or bypass) the budget.
+        self.deadline = time.monotonic() + self.budget
+        # If a claim is in flight, finish that round trip and process any
+        # returned lease inside the drain budget. Do not spend a retry solely
+        # because shutdown landed between COMMIT and attempt setup.
+        if self.active_deadline is not None and not self.transitioning:
+            self.arm()
+
+    def cap(self):
+        drain = self.deadline
+        active = self.active_deadline
+        if drain is not None and drain <= active:
+            return drain, DrainExpired()
+        return active, AttemptTimeout("Worker attempt timed out")
+
+    def arm(self):
+        while True:
+            before = self.deadline
+            deadline, error = self.cap()
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise error
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+            if self.deadline == before:
+                return
+            # SIGTERM may have shortened the cap during setitimer. Never
+            # leave the original, longer timer in place in that case.
+
+    def expired(self, *_):
+        # The previous timer may already have queued SIGALRM when teardown
+        # begins. A late alarm is not evidence that an attempt expired.
+        if self.transitioning or self.active_deadline is None:
+            return
+        self.arm()
+
+
 def remaining_time(deadline, ceiling=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -220,7 +287,7 @@ def remaining_time(deadline, ceiling=None):
 
 
 @contextmanager
-def attempt_alarm(deadline):
+def attempt_alarm(deadline, drain=None):
     """Interrupt synchronous I/O in the Linux service, even on a trickling response."""
     if not hasattr(signal, "setitimer") or current_thread() is not main_thread():
         yield
@@ -229,13 +296,33 @@ def attempt_alarm(deadline):
     def expired(_signum, _frame):
         raise AttemptTimeout("Worker attempt timed out")
 
-    previous = signal.signal(signal.SIGALRM, expired)
+    if drain is None:
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return
+
+    # A main-thread signal mask doesn't cover pool/Timer threads. During
+    # these transitions both Python handlers must leave the timer alone.
+    drain.transitioning = True
+    previous = signal.signal(signal.SIGALRM, drain.expired)
     try:
-        signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
+        drain.active_deadline = deadline
+        drain.transitioning = False
+        drain.arm()
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        drain.transitioning = True
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            drain.active_deadline = None
+            signal.signal(signal.SIGALRM, previous)
+            drain.transitioning = False
 
 
 def set_statement_timeout(db, deadline):
@@ -387,12 +474,12 @@ def finish(run, work, error=None, *, error_class=None, settings=None, deadline=N
         return True
 
 
-def process(run, settings):
+def process(run, settings, drain=None):
     def report_failure(error, error_class):
         # Only a short fenced status update may outlive the work budget.
         cleanup_deadline = time.monotonic() + FAILURE_WRITE_TIMEOUT_SECONDS
         try:
-            with attempt_alarm(cleanup_deadline):
+            with attempt_alarm(cleanup_deadline, drain):
                 recorded = finish(run, None, str(error), error_class=error_class, deadline=cleanup_deadline)
         except (AttemptTimeout, OperationalError, QueryCanceled):
             # Leave ownership to expire naturally if PostgreSQL cannot record the result.
@@ -403,7 +490,9 @@ def process(run, settings):
     error_class = "worker_io"
     try:
         deadline = time.monotonic() + settings.timeout
-        with tempfile.TemporaryDirectory() as tmp, attempt_alarm(deadline):
+        # Own the scratch directory before arming the timer and disarm it
+        # before recursive cleanup; the deadline still starts before setup.
+        with tempfile.TemporaryDirectory() as tmp, attempt_alarm(deadline, drain):
             work = Path(tmp)
             if not simulate(run, work, settings, deadline):
                 log_run(logging.WARNING, "lost_lease", run)
@@ -424,19 +513,27 @@ def process(run, settings):
         report_failure(exc, error_class)
 
 
-def step(build, settings, reconcile_now=True):
+def step(build, settings, reconcile_now=True, drain=None):
+    if drain is not None and drain.deadline is not None:
+        return False
     if reconcile_now:
         reconcile(build, settings.lease)
+    if drain is not None and drain.deadline is not None:
+        return False
     run = claim(build, settings.lease)
     if run is None:
         return False
-    process(run, settings)
+    try:
+        process(run, settings, drain)
+    except DrainExpired:
+        log_run(logging.WARNING, "drain_deadline_lease_left_to_expire", run)
+        raise
     return True
 
 
-def run_once(build, settings, reconcile_now=True):
+def run_once(build, settings, reconcile_now=True, drain=None):
     try:
-        return step(build, settings, reconcile_now)
+        return step(build, settings, reconcile_now, drain)
     except OperationalError as exc:
         # The lease expires if a database outage interrupts the attempt.
         LOGGER.warning("Worker database operation failed: %s", type(exc).__name__)
@@ -451,26 +548,23 @@ def main():
         settings = Settings.from_environment()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    stop_status = None
-
-    def stop_worker(signum, _frame):
-        nonlocal stop_status
-        # A finalizer can swallow SystemExit, so also remember the request between iterations.
-        stop_status = 128 + signum
-        raise SystemExit(stop_status)
-
-    if os.name == "posix":
-        signal.signal(signal.SIGTERM, stop_worker)
-    with database_pool(default_max=2, connect_timeout=5, required_capacity=2):
-        initialize_runtime("qbt_worker")
-        build = build_id()
-        poller = Poller(settings)
-        while stop_status is None:
-            claimed = run_once(build, settings, poller.should_reconcile())
-            if stop_status is None:
-                poller.wait(claimed)
-    raise SystemExit(stop_status)
+    drain = Drain(settings.drain)
+    previous = signal.signal(signal.SIGTERM, drain.stop) if os.name == "posix" else None
+    try:
+        with database_pool(default_max=2, connect_timeout=5, required_capacity=2):
+            initialize_runtime("qbt_worker")
+            build = build_id()
+            poller = Poller(settings, stop_requested=lambda: drain.deadline is not None)
+            while drain.deadline is None:
+                claimed = run_once(build, settings, poller.should_reconcile(), drain)
+                if drain.deadline is None:
+                    poller.wait(claimed)
+    except DrainExpired:
+        return DRAIN_EXPIRED_EXIT
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

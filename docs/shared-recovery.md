@@ -126,3 +126,83 @@ checks authorize deployment or prove hosted RPO/RTO, production performance,
 or managed-service access control. Add HA when measured recovery/availability
 cannot meet the agreed objectives with one instance; add SSO when tenant
 policy requires centralized enrollment, audit and revocation.
+
+## Worker drain and exact-repeat rollout preflight (#342, #341)
+
+A graceful worker stop gives its active attempt at most
+`QBT_WORKER_DRAIN_SECONDS` (default/maximum 20 s), without extending its
+ordinary attempt timeout. Compose allows 35 s before forced termination, so
+the worker has time to kill/reap its child, unwind publication, and close its
+database pool. For other supervisors configure a termination grace of at
+least 35 s and forward SIGTERM to the worker. Use a supervisor stop, not an
+isolated signal that allows the restart policy to launch another worker.
+An orderly SIGTERM stop, including during startup or while idle, exits with
+status 0 rather than 143. During idle sleep (not database I/O), the worker
+checks for stop requests between sleep slices of at most 100 ms, regardless of
+its configured polling backoff. Status 75 means the drain deadline interrupted an
+active attempt; check its fenced state and the warning before rolling over.
+
+The worker does not start another claim after it sees SIGTERM. A claim
+already underway may return a lease; that attempt is processed using only
+the remaining drain budget. Startup, idle reconciliation and claim record
+the stop without interrupting their database round trip. A stalled idle
+reconciliation or claim is not covered by the active-attempt budget: the
+external supervisor must enforce the 35 s stop grace. A deadline during
+active work may interrupt publication; uncommitted work rolls back.
+On the Linux service, the attempt alarm uses the earlier of the ordinary attempt
+and drain deadlines. Per-operation database timeouts and the CLI kill timer are
+additional limits, not extensions to that earlier deadline. Scratch-directory
+cleanup runs with the attempt alarm disarmed so it cannot interrupt removal.
+The supervisor grace still bounds stalled filesystem setup or cleanup.
+Normal completion does not allocate another attempt. If the drain deadline
+interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
+attempt: an ambiguous final commit may already have published; otherwise
+leave its lease until expiry, then let a **same-build** worker claim it through
+normal fencing and retry accounting. `lost_lease` means the old attempt no
+longer owns the row; investigate its state and serving build, never reset
+attempts or force the old child to resume. Keep at least one compatible
+worker for each build with outstanding work. Do not stop a fleet merely
+because some workers drained.
+
+After freezing admissions and confirming in-flight submissions are closed,
+check the primary PostgreSQL database using the scoped operator path:
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SELECT build, state, count(*) AS jobs
+  FROM qbt_runs
+  WHERE state IN ('queued', 'running')
+  GROUP BY build, state
+  ORDER BY build, state;
+COMMIT;
+```
+
+Any returned row (including expired-but-unreconciled running work), query
+error, or unknown writer is a **no-go**. An empty snapshot alone does not
+prove that writes are frozen. Recheck under the freeze immediately before
+retiring a digest and after rollback before reopening.
+
+In the disposable shared topology, record prior and candidate image digests
+and corresponding runtime CLI SHA-256 values. Record where the platform-specific images
+are retained and their expiry; retain required datasets, manifests, saved specs, and
+output checksums for the same supported replay window. Rehearse:
+
+1. Queue synthetic work for both builds under a representative workload.
+   Freeze admissions, then stop one worker during a CLI run and another
+   during publication. Record lease/attempt transitions and expected per-build
+   counts. Demonstrate bounded exit, no duplicate publication, and clean
+   same-build recovery after lease expiry. Abort if any build cannot drain;
+   leave compatible workers running and show no `build_unavailable` failures.
+2. Run the prior manifest and original dataset in the **prior** verified
+   platform image, isolated from the live queue, and verify expected replay
+   artifact checksums. Then make the original artifact or required input
+   unavailable and verify that replay fails closed rather than using the
+   candidate binary. Semantics versions cannot authorize substitution.
+3. Rehearse rollback using the prior image and verified recovery pair. Repeat
+   the per-build query and canaries before unfreezing. Archive redacted
+   timestamps, digests/hashes, and outcomes; no credentials or tenant data.
+
+This checklist and automated worker tests do not provide a hosted rollout
+gate, a maintained historical image catalog, or a successful old-digest/rollback
+drill. Keep #341 open until those are exercised in the deployment topology.

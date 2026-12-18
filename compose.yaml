@@ -67,7 +67,9 @@ services:
       QBT_WORKER_HEARTBEAT_SECONDS: ${QBT_WORKER_HEARTBEAT_SECONDS:-1}
       QBT_WORKER_TIMEOUT_SECONDS: ${QBT_WORKER_TIMEOUT_SECONDS:-300}
       QBT_WORKER_IDLE_MAX_SECONDS: ${QBT_WORKER_IDLE_MAX_SECONDS:-2}
+      QBT_WORKER_DRAIN_SECONDS: ${QBT_WORKER_DRAIN_SECONDS:-20}
     command: ["python", "apps/platform/worker.py"]
+    stop_grace_period: 35s
     depends_on:
       api:
         condition: service_healthy

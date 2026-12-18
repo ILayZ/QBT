@@ -24,7 +24,18 @@ from psycopg.types.json import Jsonb
 
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from shared import STANDARD_ARTIFACTS as ARTIFACTS
-from worker import MAX_ATTEMPTS, AttemptTimeout, Settings, claim, finish, process, read_progress, renew, run_once
+from worker import (
+    DRAIN_EXPIRED_EXIT,
+    MAX_ATTEMPTS,
+    AttemptTimeout,
+    Settings,
+    claim,
+    finish,
+    process,
+    read_progress,
+    renew,
+    run_once,
+)
 from worker import main as worker_main
 
 LEASE = 2
@@ -238,6 +249,37 @@ class WorkerRecoveryTest(unittest.TestCase):
         (self.work / "release").touch()
         wait_until(lambda: self.run_state()["state"] == "succeeded")
         self.assert_artifacts("held")
+
+    def test_sigterm_keeps_real_lease_while_finishing_without_another_attempt(self):
+        worker, pid = self.start_worker("held")
+        original = self.run_state()
+        worker.terminate()
+        wait_until(lambda: self.run_state()["expires_at"] > original["expires_at"])
+        self.assertIsNone(claim(self.build, LEASE))
+        self.assertTrue(process_is_running(pid))
+        (self.work / "release").touch()
+        self.assertEqual(worker.wait(timeout=5), 0)
+        final = self.run_state()
+        self.assertEqual((final["state"], final["attempts"]), ("succeeded", 1))
+        self.assert_artifacts("held")
+
+    def test_sigterm_expiry_stops_child_then_allows_a_fenced_same_build_retry(self):
+        worker = self.launch_worker("held", QBT_WORKER_DRAIN_SECONDS="0.5")
+        pidfile = self.work / "held.pid"
+        wait_until(pidfile.exists)
+        pid = int(pidfile.read_text())
+        worker.terminate()
+        self.assertEqual(worker.wait(timeout=4), DRAIN_EXPIRED_EXIT)
+        self.assertFalse(process_is_running(pid))
+        self.assertEqual(self.run_state()["attempts"], 1)
+        self.assertEqual(self.run_state()["state"], "running")
+        self.assertEqual(self.artifacts(), {})
+        self.assertIsNone(claim(self.build, LEASE))
+        self.expire_lease()
+        self.start_worker("replacement")
+        wait_until(lambda: self.run_state()["state"] == "succeeded")
+        self.assertEqual(self.run_state()["attempts"], 2)
+        self.assert_artifacts("replacement")
 
     def test_progress_stages_without_worker_and_during_execution(self):
         queued = self.run_status()
@@ -531,20 +573,17 @@ class WorkerRecoveryTest(unittest.TestCase):
 
 class WorkerShutdownTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "SIGTERM handler requires POSIX")
-    def test_shutdown_survives_suppressed_system_exit(self):
+    def test_idle_shutdown_records_stop_without_interrupting_work(self):
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
 
         def interrupt_iteration(*_):
-            with self.assertRaises(SystemExit):
-                signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             return False
 
         with patch("worker.database_pool"), patch("worker.initialize_runtime"), patch("worker.build_id"), \
                 patch("worker.run_once", side_effect=interrupt_iteration) as iteration, \
-                patch("worker.Poller.wait", side_effect=AssertionError("Worker ignored SIGTERM")), \
-                self.assertRaises(SystemExit) as stopped:
+                patch("worker.Poller.wait", side_effect=AssertionError("Worker ignored SIGTERM")):
             worker_main()
-        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
         iteration.assert_called_once()
 
 
