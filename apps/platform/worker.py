@@ -490,7 +490,9 @@ def process(run, settings, drain=None):
     error_class = "worker_io"
     try:
         deadline = time.monotonic() + settings.timeout
-        with attempt_alarm(deadline, drain), tempfile.TemporaryDirectory() as tmp:
+        # Own the scratch directory before arming the timer and disarm it
+        # before recursive cleanup; the deadline still starts before setup.
+        with tempfile.TemporaryDirectory() as tmp, attempt_alarm(deadline, drain):
             work = Path(tmp)
             if not simulate(run, work, settings, deadline):
                 log_run(logging.WARNING, "lost_lease", run)

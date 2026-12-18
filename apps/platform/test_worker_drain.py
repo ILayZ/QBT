@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import unittest
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from worker import (
     attempt_alarm,
     execute_cli,
     main,
+    process,
     step,
 )
 
@@ -101,6 +103,45 @@ class WorkerDrainTest(unittest.TestCase):
         poller.wait(True)
         self.assertAlmostEqual(now, 1.5)
         self.assertEqual(poller.idle, 0.5)
+
+    def test_attempt_alarm_is_disarmed_before_scratch_cleanup(self):
+        for draining in (False, True):
+            with self.subTest(draining=draining):
+                self._check_scratch_cleanup(draining)
+
+    def _check_scratch_cleanup(self, draining):
+        drain = Drain(1)
+        scratch = []
+
+        class CheckedDirectory(TemporaryDirectory):
+            def __exit__(directory, *args):
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+                self.assertIsNone(drain.active_deadline)
+                return super().__exit__(*args)
+
+        def simulate(_run, work, _settings, _deadline):
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+            self.assertIsNotNone(drain.active_deadline)
+            scratch.append(work)
+            (work / "partial").write_text("fixture")
+            if draining:
+                raise DrainExpired
+            return True
+
+        with (
+            patch("worker.tempfile.TemporaryDirectory", CheckedDirectory),
+            patch("worker.simulate", side_effect=simulate),
+            patch("worker.finish", return_value=True) as finish,
+        ):
+            if draining:
+                with self.assertRaises(DrainExpired):
+                    process(self.run, Settings(), drain)
+                finish.assert_not_called()
+            else:
+                process(self.run, Settings(), drain)
+                finish.assert_called_once()
+        self.assertEqual(len(scratch), 1)
+        self.assertFalse(scratch[0].exists())
 
     def test_expiry_kills_child_without_failure_publication(self):
         drain = Drain(0.08)

@@ -151,7 +151,9 @@ external supervisor must enforce the 35 s stop grace. A deadline during
 active work may interrupt publication; uncommitted work rolls back.
 On the Linux service, the attempt alarm uses the earlier of the ordinary attempt
 and drain deadlines. Per-operation database timeouts and the CLI kill timer are
-additional limits, not extensions to that earlier deadline.
+additional limits, not extensions to that earlier deadline. Scratch-directory
+cleanup runs with the attempt alarm disarmed so it cannot interrupt removal.
+The supervisor grace still bounds stalled filesystem setup or cleanup.
 Normal completion does not allocate another attempt. If the drain deadline
 interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
 attempt: an ambiguous final commit may already have published; otherwise
