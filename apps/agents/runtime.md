@@ -54,6 +54,12 @@ finally:
   the session. Reconcile balances independently; mismatches pause
   submissions and require an exact matching snapshot and explicit operator
   resume. Hard venue mismatches stay quarantined for operator investigation.
+  A valid returned account ID that differs from the configured paper-account
+  pin latches `venue_mismatch`; missing/malformed identity or transport
+  errors do not establish this mismatch. When a submission preflight proves
+  this invocation never attempted POST, that order's reservation is released
+  in the same fenced transaction as the quarantine. Mismatch during order
+  lookup or cancellation never clears an outstanding reservation.
 - `set_paused` is persistent and blocks new venue calls that create orders
   (already in-flight requests may resolve). To remove an existing order,
   separately call `cancel_order`; it will never submit a new order or
@@ -323,6 +329,45 @@ replace the order. Recheck the broker and reconcile a verified report. If a
 valid report resolves uncertainty, verify the dedicated account's balances
 before explicitly resuming; the command does not lift pause or quarantine.
 
+For a timed-out or legacy submission with neither valid local unsent proof
+nor a matching venue report, record the case as unresolved and keep the
+affected session paused. If corroboration never arrives, retain the session,
+journal, and reservation as quarantine evidence. Do not treat silence or
+retirement as reconciliation, substitute a new order, or reuse the affected
+paper account without accounting for outstanding orders and fills.
+
+**Model-spend incident evidence.** With only the paper database connection,
+run:
+
+```sh
+python -m apps.agents.operator --session "$SESSION" --confirm-paper-only model-recovery-evidence --limit 100
+```
+
+Continue with `--after NEXT_AFTER` until `next_after` is null. Each page reports
+the last journal sequence visible in its read-only snapshot
+(`journal_through_seq`; 0 means no entries). Compare it across pages along
+with `lease_epoch` and `paused`; restart the scan if they change. For a stable
+inventory stop all session writers. This command does not freeze pages or
+verify a digest. A nonzero sequence can identify the prefix for
+`op journal --through-seq SEQ --expected-sha256 DIGEST` using an independently
+retained digest for that exact prefix.
+
+The report lists reservations with missing, unknown, unmatched, timeout or
+overage evidence. It shows the observation, configuration, lease epoch,
+reserved amount, reservation and receipt sequences and UTC timestamps, and
+any persisted receipt status, request hash, token counts or estimated charge.
+Null receipt fields are not proof that a call was never sent. This command
+neither changes budget nor clears a latch or pause.
+
+A configuration digest is not a provider-account identity, and a local
+reservation is not a provider invoice. Keep the full reservation charged
+against the session limit. Do not retry an orphan, replenish or rotate the
+budget, or accept a receipt as applicable just because its configuration
+matches. Audited continuation still requires verifiable account/request
+identity, explicit authority for the remaining budget, separate handling
+by lease epoch, and a fenced, idempotent settlement that cannot replay or
+refund the original reservation.
+
 If the worker observes a pause **before** its own venue submit in the second
 dispatch transaction, it cancels that known-unsent order locally and records
 `dispatch_unmarked`. It won't reuse that decision, and a fresh observation
@@ -339,9 +384,23 @@ stopped before opening the POST, the fenced invocation records
 `unsent_canceled` with `submission_deadline_expired`, releases the reserve, and
 does not reuse the observation or client ID. This is not a request timeout:
 once the HTTP transport opens the POST, any unconfirmed outcome (including a
-timeout past the deadline) stays uncertain. A crash or lost lease does not
-let a successor infer that the adapter blocked the POST. To roll back this
-version, stop the worker with the session paused, reconcile pending orders, and
+timeout past the deadline) stays uncertain. A failure from one of the known
+Alpaca submission reads (account, instrument, clock, or available position)
+can also prove the submission never reached the POST. The same fenced
+invocation records `unsent_canceled` with a fixed `venue_preflight_<stage>`
+reason and releases the reservation only when the transaction commits. The
+session may process a new observation, but never resends that decision.
+Read failures outside submission and ordinary confirmed rejections keep their
+existing handling. A crash, failed commit, or lost lease does not let a
+successor infer that the adapter blocked the POST. A missing broker lookup,
+including repeated 404s, is not clearance evidence for an authorized order.
+A failed position read before the POST proves only that the current invocation
+did not send; it does not resolve any earlier authorized order. Alert on
+repeated `paper_submission_preflight_failed` worker warnings (the warning
+includes only the fixed stage), or count journal `unsent_canceled` events
+with `venue_preflight_<stage>` reasons. These events alone do not pause the
+session; a green heartbeat does not establish venue read availability.
+To roll back this version, stop the worker with the session paused, reconcile pending orders, and
 leave it paused until the older freshness behavior has been reviewed.
 
 To opt in to stale-order cancellation, set
