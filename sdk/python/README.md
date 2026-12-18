@@ -34,8 +34,14 @@ with Client("https://qbt.example", account_id=os.environ["QBT_ACCOUNT_ID"],
 ```
 
 The client uses Basic authentication, selects the project for dataset and run
-requests, and includes the required write header. For raw dataset bytes, pass
-`format="csv"` or `format="parquet"`.
+requests, and includes the required write header. Authenticated connections
+require HTTPS unless the URL is loopback HTTP (`localhost`, `127.0.0.1`, or
+`[::1]`). Authenticated loopback HTTP ignores environment proxies. For an
+explicitly trusted legacy setup only, `allow_insecure=True` allows non-loopback
+HTTP and sends credentials in cleartext. The opt-in does not allow other URL
+schemes or relative URLs for authenticated requests. Prefer HTTPS. Unauthenticated local
+quickstarts are unchanged. For raw dataset bytes, pass `format="csv"` or
+`format="parquet"`.
 
 Submissions generate an idempotency key before the first request and return it
 along with the run ID and state. The same key is used for automatic retries. To
