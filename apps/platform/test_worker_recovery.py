@@ -25,9 +25,9 @@ from psycopg.types.json import Jsonb
 from shared import LOCAL_PROJECT_ID, connect, initialize
 from shared import STANDARD_ARTIFACTS as ARTIFACTS
 from worker import (
+    DRAIN_EXPIRED_EXIT,
     MAX_ATTEMPTS,
     AttemptTimeout,
-    DrainExpired,
     Settings,
     claim,
     finish,
@@ -269,7 +269,7 @@ class WorkerRecoveryTest(unittest.TestCase):
         wait_until(pidfile.exists)
         pid = int(pidfile.read_text())
         worker.terminate()
-        self.assertEqual(worker.wait(timeout=4), 0)
+        self.assertEqual(worker.wait(timeout=4), DRAIN_EXPIRED_EXIT)
         self.assertFalse(process_is_running(pid))
         self.assertEqual(self.run_state()["attempts"], 1)
         self.assertEqual(self.run_state()["state"], "running")
@@ -573,12 +573,11 @@ class WorkerRecoveryTest(unittest.TestCase):
 
 class WorkerShutdownTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "SIGTERM handler requires POSIX")
-    def test_shutdown_survives_suppressed_drain_interrupt(self):
+    def test_idle_shutdown_records_stop_without_interrupting_work(self):
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
 
         def interrupt_iteration(*_):
-            with self.assertRaises(DrainExpired):
-                signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             return False
 
         with patch("worker.database_pool"), patch("worker.initialize_runtime"), patch("worker.build_id"), \

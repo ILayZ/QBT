@@ -137,12 +137,14 @@ database pool. For other supervisors configure a termination grace of at
 least 35 s and forward SIGTERM to the worker. Use a supervisor stop, not an
 isolated signal that allows the restart policy to launch another worker.
 An orderly SIGTERM stop, including during startup or while idle, exits with
-status 0 rather than 143; do not alert on that clean exit as a crash.
+status 0 rather than 143. Status 75 means the drain deadline interrupted an
+active attempt; check its fenced state and the warning before rolling over.
 
-The worker makes no new claims after SIGTERM; an already-in-flight claim
-might have committed, in which case recovery waits on its existing lease.
-The deadline can also interrupt an in-flight database transaction, including
-reconcile or claim; an uncommitted transaction is rolled back.
+The worker does not start another claim after it sees SIGTERM. A claim
+already underway may return a lease; that attempt is processed using only
+the remaining drain budget. Startup, idle reconciliation and claim record
+the stop without interrupting their database round trip. A deadline during
+active work may interrupt publication; uncommitted work rolls back.
 Normal completion does not allocate another attempt. If the drain deadline
 interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
 attempt: an ambiguous final commit may already have published; otherwise

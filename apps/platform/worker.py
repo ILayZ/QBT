@@ -35,6 +35,7 @@ IDLE_SECONDS = 0.5
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
 FAILURE_WRITE_TIMEOUT_SECONDS = 2
+DRAIN_EXPIRED_EXIT = 75
 LOGGER = logging.getLogger("qbt.worker")
 
 
@@ -225,30 +226,44 @@ class Drain:
         self.budget = budget
         self.deadline = None
         self.active_deadline = None
+        self.transitioning = False
 
     def stop(self, _signum, _frame):
         if self.deadline is not None:
             return  # Repeated SIGTERM must not extend (or bypass) the budget.
         self.deadline = time.monotonic() + self.budget
-        if self.active_deadline is None:
-            # Includes an in-flight claim: interrupt it instead of starting another
-            # attempt. If its commit already landed, the lease expires naturally.
-            raise DrainExpired
-        self.arm()
+        # If a claim is in flight, finish that round trip and process any
+        # returned lease inside the drain budget. Do not spend a retry solely
+        # because shutdown landed between COMMIT and attempt setup.
+        if self.active_deadline is not None and not self.transitioning:
+            self.arm()
+
+    def cap(self):
+        drain = self.deadline
+        active = self.active_deadline
+        if drain is not None and drain <= active:
+            return drain, DrainExpired()
+        return active, AttemptTimeout("Worker attempt timed out")
 
     def arm(self):
-        deadline = self.active_deadline
-        if self.deadline is not None:
-            deadline = min(deadline, self.deadline)
-        seconds = deadline - time.monotonic()
-        if seconds <= 0:
-            self.expired()
-        signal.setitimer(signal.ITIMER_REAL, seconds)
+        while True:
+            before = self.deadline
+            deadline, error = self.cap()
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise error
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+            if self.deadline == before:
+                return
+            # SIGTERM may have shortened the cap during setitimer. Never
+            # leave the original, longer timer in place in that case.
 
     def expired(self, *_):
-        if self.deadline is not None and self.deadline <= self.active_deadline:
-            raise DrainExpired
-        raise AttemptTimeout("Worker attempt timed out")
+        # The previous timer may already have queued SIGALRM when teardown
+        # begins. A late alarm is not evidence that an attempt expired.
+        if self.transitioning or self.active_deadline is None:
+            return
+        self.arm()
 
 
 def remaining_time(deadline, ceiling=None):
@@ -268,31 +283,33 @@ def attempt_alarm(deadline, drain=None):
     def expired(_signum, _frame):
         raise AttemptTimeout("Worker attempt timed out")
 
-    previous = signal.signal(signal.SIGALRM, expired if drain is None else drain.expired)
-    try:
-        if drain is None:
+    if drain is None:
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
             signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
-        else:
-            # A SIGTERM delivered while arming must not be overwritten by the
-            # original, longer attempt timer after its handler returns.
-            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            try:
-                drain.active_deadline = deadline
-                drain.arm()
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return
+
+    # A main-thread signal mask doesn't cover pool/Timer threads. During
+    # these transitions both Python handlers must leave the timer alone.
+    drain.transitioning = True
+    previous = signal.signal(signal.SIGALRM, drain.expired)
+    try:
+        drain.active_deadline = deadline
+        drain.transitioning = False
+        drain.arm()
         yield
     finally:
-        # Keep the transition atomic relative to both handlers: neither may
-        # re-arm a timer or escape before the prior SIGALRM state is restored.
-        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        drain.transitioning = True
         try:
             signal.setitimer(signal.ITIMER_REAL, 0)
-            if drain is not None:
-                drain.active_deadline = None
-            signal.signal(signal.SIGALRM, previous)
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+            drain.active_deadline = None
+            signal.signal(signal.SIGALRM, previous)
+            drain.transitioning = False
 
 
 def set_statement_timeout(db, deadline):
@@ -528,11 +545,11 @@ def main():
                 if drain.deadline is None:
                     poller.wait(claimed)
     except DrainExpired:
-        pass
+        return DRAIN_EXPIRED_EXIT
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
