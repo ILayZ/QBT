@@ -349,8 +349,9 @@ Read failures outside submission and ordinary confirmed rejections keep their
 existing handling. A crash, failed commit, or lost lease does not let a
 successor infer that the adapter blocked the POST. A missing broker lookup,
 including repeated 404s, is not clearance evidence for an authorized order.
-To roll back this
-version, stop the worker with the session paused, reconcile pending orders, and
+A failed position read before the POST proves only that the current invocation
+did not send; it does not resolve any earlier authorized order.
+To roll back this version, stop the worker with the session paused, reconcile pending orders, and
 leave it paused until the older freshness behavior has been reviewed.
 
 To opt in to stale-order cancellation, set
