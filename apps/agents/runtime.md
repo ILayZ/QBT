@@ -139,8 +139,10 @@ A wait that runs out raises a `ControlPathUnavailable` subclass from
 | `DatabaseUnavailable` | `connection_failed` | `DatabaseUnavailable` | connect failed, or the connection was lost or terminated mid-transaction |
 
 All are `retryable`, and none is a `GuardError`: the request was not
-declined, and the failed transaction rolled back without confirming
-anything. For cancellation, a failure in the second transaction can leave
+declined, and successful completion was not confirmed. A lock or statement
+timeout rolls back the failed transaction. A lost connection can leave the
+commit outcome unknown; inspect durable state before retrying. For
+cancellation, a failure in the second transaction can leave
 the committed `cancel_marked` intent with `reconcile_needed` set and no
 request sent; ordinary reconciliation resolves it, as after a crash at that
 point. `paper_poll` reports them as transient tick failures and retries on
