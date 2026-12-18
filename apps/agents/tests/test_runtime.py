@@ -27,7 +27,7 @@ from apps.agents.runtime import (
     SessionConfig,
     StatementWaitTimeout,
 )
-from apps.agents.venue_contract import VenueOrder, VenueUnavailable
+from apps.agents.venue_contract import VenueAccountMismatch, VenueOrder, VenuePreflightFailed, VenueUnavailable
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -278,6 +278,81 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(self.runtime.reconcile(lease, self.venue), 1)
         self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "open")
         self.assertEqual(self.venue.submissions, [cid])
+
+    def test_committed_preflight_failure_reports_only_fixed_warning(self):
+        class PreflightFailure(FakeVenue):
+            def submit(self, order):
+                raise VenuePreflightFailed("account")
+
+        cid = self.queue("4")
+        with self.assertLogs("apps.agents.runtime", level="WARNING") as logs:
+            self.assertIsNone(self.runtime.dispatch_one(self.lease, PreflightFailure()))
+        self.assertEqual(logs.output, [
+            "WARNING:apps.agents.runtime:paper_submission_preflight_failed stage=account",
+        ])
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+        journal = self.runtime.journal(self.sid)
+        self.assertEqual(journal[-1]["kind"], "unsent_canceled")
+        self.assertEqual(journal[-1]["payload"]["client_order_id"], cid)
+        self.assertEqual(journal[-1]["payload"]["reason"], "venue_preflight_account")
+
+    def test_wrong_account_during_lookup_keeps_existing_order_reserved(self):
+        cid = self.queue("4")
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), cid)
+        with patch.object(self.venue, "lookup", side_effect=VenueAccountMismatch("fixture")):
+            self.assertEqual(self.runtime.reconcile(self.lease, self.venue), 0)
+        order = self.runtime.order(self.sid, cid)
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", True))
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
+        self.assertFalse(any(row["kind"] == "unsent_canceled" for row in self.runtime.journal(self.sid)))
+
+    def test_presend_proof_rollback_or_fence_failure_keeps_reservation(self):
+        class PreflightFailure(FakeVenue):
+            def submit(self, order):
+                self.preflight_seen = True
+                raise VenuePreflightFailed("account")
+
+        for fault in ("receipt_commit_failure", "lease_loss"):
+            with self.subTest(fault=fault):
+                sid = uuid4().hex
+                self.runtime.create_session(sid, SessionConfig("BTC/USD", D("100"), D("100")))
+                lease = self.runtime.claim(sid, "worker-one")
+                cid = self.runtime.queue(lease, self.obs(), "buy", D(4), D(20))
+                venue = PreflightFailure()
+                venue.preflight_seen = False
+                transaction = self.runtime._transaction
+                fence = self.runtime._fence
+
+                @contextmanager
+                def before_commit(transaction=transaction, fault=fault, venue=venue):
+                    with transaction() as db:
+                        yield db
+                        if fault == "receipt_commit_failure" and venue.preflight_seen:
+                            raise RuntimeError("abort the proof transaction before commit")
+
+                def fail_final_fence(db, value, fault=fault, venue=venue, fence=fence):
+                    if fault == "lease_loss" and venue.preflight_seen:
+                        raise LeaseLost("ownership lost after preflight")
+                    return fence(db, value)
+
+                expected = LeaseLost if fault == "lease_loss" else RuntimeError
+                with (patch.object(self.runtime, "_transaction", before_commit),
+                      patch.object(self.runtime, "_fence", fail_final_fence),
+                      self.assertNoLogs("apps.agents.runtime", level="WARNING"),
+                      self.assertRaises(expected)):
+                    self.runtime.dispatch_one(lease, venue)
+
+                with transaction() as db:
+                    order = self.runtime._find(db, sid, cid)
+                self.assertEqual((order["client_id"], order["state"], order["dispatch_stage"]),
+                                 (cid, "uncertain", "authorized"))
+                self.assertEqual(self.runtime.reconcile(lease, venue), 0)
+                self.assertTrue(self.runtime.status(sid)["paused"])
+                self.assertIsNone(self.runtime.dispatch_one(lease, venue))
+                with transaction() as db:
+                    self.assertEqual(self.runtime._reservations(db, sid), (D(80), D(0)))
+                self.assertNotIn("unsent_canceled", [event["kind"] for event in self.runtime.journal(sid)])
+                self.assertEqual(venue.submissions, [])
 
     def test_ambiguous_dispatch_not_found_stays_paused(self):
         cid = self.queue("4")

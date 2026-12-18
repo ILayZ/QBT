@@ -35,8 +35,9 @@ import sys
 import time
 from pathlib import Path
 
-control = Path(__file__).parent
-mode = os.environ["QBT_TEST_MODE"]
+binary = Path(__file__)
+control = binary.parent.parent
+mode = binary.parent.name
 flags = ["--output", "--ledger", "--save-manifest", "--summary", "--equity"]
 files = [Path(sys.argv[sys.argv.index(flag) + 1]) for flag in flags]
 files[0].write_text("partial")
@@ -147,10 +148,16 @@ class WorkerRecoveryTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
-        self.binary = self.work / "qbt"
-        self.binary.write_text(FAKE_CLI + f"# {uuid4()}\n")
-        self.binary.chmod(0o755)
-        self.build = sha256(self.binary.read_bytes()).hexdigest()
+        # Each worker gets its own mode via the executable path, not its child
+        # environment. Identical bytes keep the build ID stable across workers.
+        binary_content = (FAKE_CLI + f"# {uuid4()}\n").encode()
+        for mode in ("held", "partial", "replacement"):
+            mode_dir = self.work / mode
+            mode_dir.mkdir()
+            binary = mode_dir / "qbt"
+            binary.write_bytes(binary_content)
+            binary.chmod(0o755)
+        self.build = sha256(binary_content).hexdigest()
 
         self.run_id = uuid4()
         content = (f"x\n{self.run_id.hex}\n").encode() * 2
@@ -172,11 +179,12 @@ class WorkerRecoveryTest(unittest.TestCase):
             db.execute("DELETE FROM qbt_datasets WHERE project_id = %s AND id = %s", (LOCAL_PROJECT_ID, dataset))
 
     def launch_worker(self, mode, timeout=20, **env):
+        binary = self.work / mode / "qbt"
         worker = subprocess.Popen([sys.executable, str(Path(__file__).with_name("worker.py"))],
-                                  env={**os.environ, "QBT_BINARY": str(self.binary), "TMPDIR": str(self.work),
+                                  env={**os.environ, "QBT_BINARY": str(binary), "TMPDIR": str(self.work),
                                        "QBT_WORKER_LEASE_SECONDS": str(LEASE),
                                        "QBT_WORKER_HEARTBEAT_SECONDS": str(HEARTBEAT),
-                                       "QBT_WORKER_TIMEOUT_SECONDS": str(timeout), "QBT_TEST_MODE": mode, **env})
+                                       "QBT_WORKER_TIMEOUT_SECONDS": str(timeout), **env})
         self.addCleanup(self.stop_worker, worker)
         return worker
 

@@ -213,7 +213,27 @@ database-level tenant isolation: the API still enforces project access.
    `create-project`, retention, object maintenance, and operator imports.
    When an operator command needs object storage, pass the trusted bucket
    settings and the operator's bucket credentials as well.
-5. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
+5. Before starting shared services, verify that a separately secured
+   PostgreSQL administrator can log in and manage the dedicated cluster.
+   Retire the bundled `qbt` bootstrap login using that administrator:
+   `ALTER ROLE qbt NOLOGIN PASSWORD NULL;`. With services stopped, close any
+   remaining sessions authenticated as `qbt` before proceeding. Keep the
+   replacement administrator credential out of application containers, and
+   restrict administrator access at the database network/authentication layer.
+   This change persists in the volume. Do not rely on a Compose environment
+   change to rotate an initialized database, and do not re-enable the old role
+   as a fallback for API or worker access.
+6. Set `QBT_SHARED_DB_INIT_PASSWORD` to a non-default generated value from
+   private secrets. Startup refuses the bundled `qbt-local` value but does
+   not measure password strength; generate a strong unique value. This
+   password is passed to the PostgreSQL container only and used
+   for empty-volume initialization; setting it does not change existing role
+   attributes. Once the volume is initialized and `qbt` has been retired,
+   discard the original initialization password. If retaining this Compose
+   setup, supply a fresh non-default value for interpolation; the configured
+   value remains visible to Docker administrators as container environment.
+   Never use a substantive database password as an initialized-volume
+   placeholder. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
    to the corresponding role DSNs and use this invocation on every shared start
    (do not fall back to base Compose). Never commit the secrets or share the
    output of `docker compose config` with resolved credentials.
@@ -224,9 +244,19 @@ database-level tenant isolation: the API still enforces project access.
 
    API and worker start in schema-verification mode: they fail rather than
    applying migrations, accepting a newer schema, or accepting the wrong role.
+   Both services refuse startup in verify mode while the bundled `qbt` role
+   can log in or has a leftover connection. This is a startup check, not a
+   continuous monitor. Never re-enable that role while shared services run.
+   For an empty shared volume, first bring
+   up only `postgres` with the shared override (also supply the two required
+   DSN placeholders for Compose interpolation). Provision and migrate before
+   starting API/worker; `qbt` is initially an administrator until step 5.
    An external orchestrator can configure the same settings on each service
    (`QBT_DB_SCHEMA_MODE=verify` and the separate `DATABASE_URL` values;
-   also `QBT_SHARED_ACCESS=1` on API). The Local owner is still required; an
+   also `QBT_SHARED_ACCESS=1` on API). Neither service needs a separate opt-in
+   for this check in verify mode. Compose also sets
+   `QBT_REQUIRE_BOOTSTRAP_NOLOGIN=1` on both as an explicit assertion that
+   automatic schema migration is not allowed. The Local owner is still required; an
    existing owner also prevents accidental local-mode startup. Keep the API
    bound to loopback and terminate HTTPS at the reverse proxy. Preserve the
    `Authorization` header and project query parameter; use the same origin
@@ -255,7 +285,10 @@ curl -fsS --user "$OWNER_ACCOUNT_ID" -X DELETE -H 'X-QBT-Request: 1' \
   "$base/v1/project/members/$MEMBER_ACCOUNT_ID?project=$PROJECT_ID"
 ```
 
-`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. The role lifecycle test is `apps/platform/test_shared_roles.py` and requires an administrator on a disposable PostgreSQL instance. `apps/platform/check_shared_compose.py` runs the shared Compose procedure above end to end against a Docker daemon, starting from local-mode data: it completes a local run, stops API and worker, provisions roles, migrates as `qbt_migrator`, bootstraps the owner as `qbt_maintenance`, starts `compose.shared.yaml` with only the API and worker DSNs, checks that the local run's artifacts are unchanged and owner-only, completes an authenticated run, and checks role refusals and denied DDL. CI runs it in the Compose workflow under a separate disposable project. It refuses the default `qbt` project and any project that already has containers or volumes; run it locally only with a fresh `COMPOSE_PROJECT_NAME` after building the image, and remove that project's volume afterwards.
+`apps/platform/test_project_isolation.py` rehearses an upgrade from the pre-project schema on PostgreSQL and exercises two accounts and two projects. It checks the access rules, repeat of an existing walk-forward run, artifact bytes, key reuse across projects, and browser project selection and editable copies. Run it with the built release CLI, platform Python dependencies, Playwright, Chromium and a PostgreSQL `DATABASE_URL` whose account can create a temporary test database. The role lifecycle test is `apps/platform/test_shared_roles.py` and requires an administrator on a disposable PostgreSQL instance. `apps/platform/check_shared_compose.py` runs the shared Compose procedure above end to end against a Docker daemon, starting from local-mode data: it completes a local run, stops API and worker, provisions roles, migrates as `qbt_migrator`, bootstraps the owner as `qbt_maintenance`, starts `compose.shared.yaml` with only the API and worker DSNs, checks that the local run's artifacts are unchanged and owner-only, completes an authenticated run, and checks role refusals and denied DDL. It repeats bootstrap preflight and a
+network authentication denial from both services on a separate fresh shared
+volume; only the secondary verified-disposable project is cleaned up by the
+script. CI runs it in the Compose workflow under a separate disposable project. It refuses the default `qbt` project and any project that already has containers or volumes; run it locally only with a fresh `COMPOSE_PROJECT_NAME` after building the image, and remove that project's volume afterwards.
 
 ## Import Binance spot candles
 
@@ -341,7 +374,7 @@ Compare the restored counts against the expected snapshot before relying on a ba
 
 ## Upgrade
 
-Before upgrading QBT, stop the API with `docker compose stop api` to close submissions. Let the old worker finish queued and running jobs. Check for those jobs with:
+Before upgrading QBT, stop the API with `docker compose stop api` to close submissions. Let the old worker finish queued and running jobs. For local Compose only, check for those jobs with:
 
 ```bash
 docker compose exec -T postgres psql -U qbt -d qbt \
@@ -349,6 +382,20 @@ docker compose exec -T postgres psql -U qbt -d qbt \
 ```
 
 Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. In local mode, both services apply the numbered schema migrations on startup in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore. In shared Compose, run the matching new image’s one-off `migrate_shared_db.py` against the backup rehearsal, then against the stopped deployment, before starting the new API and worker. Do not rerun role provisioning on an in-place upgrade.
+
+For shared deployments, use the same read-only queue query through a verified,
+separately secured PostgreSQL administrator, not the retired `qbt` login. Use
+your normal shared Compose invocation, including the shared override.
+
+**Required before restarting an existing shared deployment:** API and worker in
+`QBT_DB_SCHEMA_MODE=verify` now refuse to start if the bundled `qbt` role can log
+in or has a leftover session. This applies to custom orchestrators as well as
+Compose. After draining and backing up, verify the alternative admin access;
+then follow step 5 of [shared role provisioning](#provision-database-roles-for-shared-compose)
+to retire the bootstrap login and close its remaining sessions. If it is
+already retired and has no sessions, there is nothing to rotate or reprovision.
+Do not start the new services until those checks pass. The local quickstart is
+not affected.
 
 For shared service, follow the [recovery rehearsal and digest rollback runbook](../../docs/shared-recovery.md).
 
@@ -542,3 +589,21 @@ provider enabled.
 `QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
 selects a local JSON completion fixture rather than contacting a provider;
 a missing fixture disables drafting in that mode.
+
+### Platform CLI subprocess environment
+
+The API, dataset inspection and worker pass only an explicit allowlist to
+the QBT CLI. It includes executable and temporary paths, OS runtime/locale
+settings and thread controls. Only the worker injects its own per-attempt
+`QBT_PROGRESS_FILE`. Database, object-store, and model credentials are not
+passed from the parent service. CLI backtraces stay disabled even when the
+service sets `RUST_BACKTRACE`; this keeps crash diagnostics from inheriting
+the service's verbosity. The worker resolves the configured QBT executable
+to an absolute path; the child uses the allowlisted `PATH` for its own
+executable discovery. This does not isolate a process from the
+filesystem or network and does not establish a resource bound for untrusted
+parsing; D-010 must still be addressed separately before shared hosting.
+The regression scan checks direct standard-library `subprocess` calls and
+their import aliases in service code. Review indirect calls and any new
+process-launch APIs separately; `run_cli.py` deliberately uses `os.execv`
+to preserve the worker's already filtered environment.
