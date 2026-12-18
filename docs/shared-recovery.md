@@ -143,7 +143,9 @@ active attempt; check its fenced state and the warning before rolling over.
 The worker does not start another claim after it sees SIGTERM. A claim
 already underway may return a lease; that attempt is processed using only
 the remaining drain budget. Startup, idle reconciliation and claim record
-the stop without interrupting their database round trip. A deadline during
+the stop without interrupting their database round trip. A stalled idle
+reconciliation or claim is not covered by the active-attempt budget: the
+external supervisor must enforce the 35 s stop grace. A deadline during
 active work may interrupt publication; uncommitted work rolls back.
 Normal completion does not allocate another attempt. If the drain deadline
 interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
