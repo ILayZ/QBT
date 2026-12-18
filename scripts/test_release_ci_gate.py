@@ -86,8 +86,10 @@ class ReleaseCIGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no trusted default-branch run"):
             self.github.collect()
 
-    def test_missing_job_attempt_is_not_accepted(self):
+    def test_scoped_jobs_endpoint_binds_omitted_but_not_null_attempt(self):
         del self.ci_jobs[0]["run_attempt"]
+        self.assertEqual(self.github.collect()["required"]["ci.yml"]["run_attempt"], 3)
+        self.ci_jobs[0]["run_attempt"] = None
         with self.assertRaisesRegex(ValueError, "wrong identity"):
             self.github.collect()
 

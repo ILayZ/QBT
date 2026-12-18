@@ -99,7 +99,10 @@ def gather(get, *, repo, sha, branch):
             matching = [job for job in jobs if job["name"] == name]
             require(len(matching) == 1, f"{filename}: missing or duplicate required job {name}")
             job = matching[0]
-            require(positive_id(job["id"]) and job["run_id"] == run_id and job.get("run_attempt") == attempt
+            # GitHub's Job schema makes run_attempt optional. Only this fixed,
+            # attempt-scoped endpoint may prove an omitted field; explicit wrong
+            # or null values still fail alongside run ID, head SHA and branch.
+            require(positive_id(job["id"]) and job["run_id"] == run_id and job.get("run_attempt", attempt) == attempt
                     and job["head_branch"] == branch and job["head_sha"] == sha and completed_success(job),
                     f"{filename}: required job {name} has wrong identity or did not succeed")
             checkout = f"Assert checkout {sha}"
