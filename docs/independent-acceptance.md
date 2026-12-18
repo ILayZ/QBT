@@ -106,6 +106,11 @@ is a blocker, not a pass. The actual location and owner are chosen during setup.
 | .9 Negative controls | Use a disposable dummy object to demonstrate denial for both principals, including relevant list/read and write/delete permissions. Verify a failed check produces no passing/advisory acceptance credit; never test these controls with the real suite or key. |
 | .9 Runner | Verify that candidate code cannot access the decryption key, expected results, or privileged credentials. Use only a reviewed, isolated runner; no hidden cases in PR-controlled CI. |
 
+Pin the ciphertext SHA-256 separately in the supervisor record; the current
+plaintext freeze and signed custody receipt do not cover it. The isolated
+runner still needs a reviewed ciphertext verification step; today's tools
+do not implement it.
+
 ### Handoff to RES-04.10–.11 and RES-03
 
 Before any decryption, the supervisor records the exact PR, base SHA, head SHA
@@ -118,11 +123,14 @@ to the implementation side, the same suite is regression-only for changes made
 with that knowledge.
 
 On the authorized runner, verify the pinned ciphertext and plaintext commitments
-and execute only against the locked candidate. Map the redacted verdict
-(passed, failed, unavailable, or not applicable) to the existing
-[RES-03 evidence contract](pr-verification-evidence.md), bound to the exact
-candidate and frozen suite. Retain the receipt and detailed cases in private
-custody. Compare the advisory finding against ordinary CI/review for the same
+and execute only against the locked candidate. Keep the redacted verdict
+(passed, failed, unavailable, or not applicable) in a separate advisory
+record bound to the exact candidate and frozen suite. The existing
+[RES-03 evidence contract](pr-verification-evidence.md) has neither an acceptance
+suite slot nor this vocabulary. [#372](https://github.com/ILayZ/QBT/issues/372)
+tracks the advisory, non-gating contract extension. Until then, do not
+substitute a CI requirement status or alter the RES-03 gate.
+Retain the receipt and detailed cases in private custody. Compare the advisory finding against ordinary CI/review for the same
 candidate, and record added findings, latency, cost and limitations. Do not
 disclose the one-time key, alter branch protection or treat this advisory result
 as an independent human approval.
