@@ -17,6 +17,14 @@ class VenueUnavailable(VenueError):
     """The outcome is unknown or temporarily unavailable; reconcile before retry."""
 
 
+class VenueAccountMismatch(VenueUnavailable):
+    """A trusted account response positively mismatched its configured paper-account pin.
+
+    In submit(), adapters MUST raise this only before any order-creating
+    request. Do not use this for missing/malformed identity or transport errors.
+    """
+
+
 class VenuePreflightFailed(VenueUnavailable):
     """Positive proof that the current invocation attempted no order-creating request.
 

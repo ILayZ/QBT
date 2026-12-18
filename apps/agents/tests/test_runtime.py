@@ -27,7 +27,7 @@ from apps.agents.runtime import (
     SessionConfig,
     StatementWaitTimeout,
 )
-from apps.agents.venue_contract import VenueOrder, VenuePreflightFailed, VenueUnavailable
+from apps.agents.venue_contract import VenueAccountMismatch, VenueOrder, VenuePreflightFailed, VenueUnavailable
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -295,6 +295,16 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(journal[-1]["kind"], "unsent_canceled")
         self.assertEqual(journal[-1]["payload"]["client_order_id"], cid)
         self.assertEqual(journal[-1]["payload"]["reason"], "venue_preflight_account")
+
+    def test_wrong_account_during_lookup_keeps_existing_order_reserved(self):
+        cid = self.queue("4")
+        self.assertEqual(self.runtime.dispatch_one(self.lease, self.venue), cid)
+        with patch.object(self.venue, "lookup", side_effect=VenueAccountMismatch("fixture")):
+            self.assertEqual(self.runtime.reconcile(self.lease, self.venue), 0)
+        order = self.runtime.order(self.sid, cid)
+        self.assertEqual((order["state"], order["reconcile_needed"]), ("open", True))
+        self.assertEqual(self.runtime.status(self.sid)["pause_reason"], "venue_mismatch")
+        self.assertFalse(any(row["kind"] == "unsent_canceled" for row in self.runtime.journal(self.sid)))
 
     def test_presend_proof_rollback_or_fence_failure_keeps_reservation(self):
         class PreflightFailure(FakeVenue):

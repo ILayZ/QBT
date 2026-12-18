@@ -24,7 +24,7 @@ from .runtime import (
     PaperRuntime,
     restart_braked,
 )
-from .venue_contract import VenueRejected, VenueUnavailable
+from .venue_contract import VenueAccountMismatch, VenueRejected, VenueUnavailable
 
 EXIT_CONFIG = 2
 EXIT_UNHEALTHY = 3
@@ -54,6 +54,9 @@ def poll_once(
             try:
                 cap = venue.probe(symbol)
                 position = venue.available_position(symbol)
+            except VenueAccountMismatch:
+                runtime.quarantine_account_mismatch(lease)
+                return CycleResult("waiting", "venue_mismatch")
             except VenueUnavailable:
                 return _unavailable()
             if cap.account_id != cfg["paper_account_id"]:
@@ -82,6 +85,9 @@ def poll_once(
         q = source.latest_quote(symbol)
         limits = RiskLimits(max_weight, cap.rules.quantity_step, cap.rules.tick_for(q.ask))
         position = venue.available_position(symbol)
+    except VenueAccountMismatch:
+        runtime.quarantine_account_mismatch(lease)
+        return CycleResult("waiting", "venue_mismatch")
     except VenueUnavailable:
         return _unavailable()
     market = DecisionInput(

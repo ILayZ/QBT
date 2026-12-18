@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .venue_contract import (
     OrderIntent,
+    VenueAccountMismatch,
     VenueOrder,
     VenueOrderReportUnusable,
     VenuePreflightFailed,
@@ -330,13 +331,15 @@ class AlpacaPaper:
         if not isinstance(ident, str) or not _VENUE_ID.fullmatch(ident):
             raise VenueUnavailable("Missing paper account identity")
         if self.paper_account_id is not None and ident != self.paper_account_id:
-            raise VenueUnavailable("Paper account identity mismatch")
+            raise VenueAccountMismatch("Paper account identity mismatch")
         return account
 
     @staticmethod
     def _submission_read(stage, read, *args):
         try:
             return read(*args)
+        except VenueAccountMismatch:
+            raise
         except VenueUnavailable:
             # This helper is called only from the read-only submission preflight.
             raise VenuePreflightFailed(stage) from None

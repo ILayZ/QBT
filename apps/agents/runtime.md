@@ -54,6 +54,12 @@ finally:
   the session. Reconcile balances independently; mismatches pause
   submissions and require an exact matching snapshot and explicit operator
   resume. Hard venue mismatches stay quarantined for operator investigation.
+  A valid returned account ID that differs from the configured paper-account
+  pin latches `venue_mismatch`; missing/malformed identity or transport
+  errors do not establish this mismatch. When a submission preflight proves
+  this invocation never attempted POST, that order's reservation is released
+  in the same fenced transaction as the quarantine. Mismatch during order
+  lookup or cancellation never clears an outstanding reservation.
 - `set_paused` is persistent and blocks new venue calls that create orders
   (already in-flight requests may resolve). To remove an existing order,
   separately call `cancel_order`; it will never submit a new order or

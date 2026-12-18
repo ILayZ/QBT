@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from apps.agents.alpaca import AlpacaMarketData, AlpacaPaper, _transport
 from apps.agents.venue_contract import (
     OrderIntent,
+    VenueAccountMismatch,
     VenueOrderReportUnusable,
     VenuePreflightFailed,
     VenueRejected,
@@ -163,6 +164,22 @@ class AlpacaPaperTests(unittest.TestCase):
                     self.assertNotIn("paper-secret", str(caught.exception))
                     self.assertEqual([call[0] for call in self.remote.calls], ["GET"] * (n + 1))
 
+    def test_only_a_valid_mismatched_pin_is_a_hard_account_error(self):
+        for identity in ("other-account", "", None):
+            with self.subTest(identity=identity):
+                client = self.make((200, dict(ACCOUNT, id=identity)))
+                client.paper_account_id = "test-account"
+                if identity == "other-account":
+                    with self.assertRaises(VenueAccountMismatch) as caught:
+                        client.submit(self.intent())
+                    self.assertNotIn(identity, str(caught.exception))
+                else:
+                    with self.assertRaises(VenuePreflightFailed) as caught:
+                        client.submit(self.intent())
+                    self.assertEqual(caught.exception.stage, "account")
+                self.assertEqual([(c[0], urlsplit(c[1]).path) for c in self.remote.calls],
+                                 [("GET", "/v2/account")])
+
     def test_deadline_crossed_in_each_preflight_blocks_post(self):
         preflights = [("/v2/account", ACCOUNT), ("/v2/assets/AAPL", EQUITY), ("/v2/clock", MARKET),
                       ("/v2/positions/AAPL", {"symbol": "AAPL", "side": "long", "qty": "2", "qty_available": "2"})]
@@ -303,12 +320,12 @@ class AlpacaPaperTests(unittest.TestCase):
         for failure in [(422, {"message": "paper-secret duplicate"}), (302, {}), (200, TimeoutError("paper-secret")),
                         (201, raw_order(limit_price="115")), (201, b"not-json"),
                         (200, VenueSubmissionExpired("not proof after transport invocation")),
-                        (200, VenuePreflightFailed("account"))]:
+                        (200, VenuePreflightFailed("account")), (200, VenueAccountMismatch("fixture"))]:
             with self.subTest(failure=failure):
                 client = self.make((200, ACCOUNT), (200, EQUITY), (200, MARKET), failure)
                 with self.assertRaises(VenueUnavailable) as caught:
                     client.submit(self.intent())
-                self.assertNotIsInstance(caught.exception, VenuePreflightFailed)
+                self.assertNotIsInstance(caught.exception, (VenuePreflightFailed, VenueAccountMismatch))
                 self.assertNotIn("paper-secret", str(caught.exception))
                 self.assertEqual(sum(call[0] == "POST" for call in self.remote.calls), 1)
 
