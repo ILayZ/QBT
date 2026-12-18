@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 import object_storage as storage
 import rule_draft_budget
 import rule_drafts
+from cli_environment import cli_environment
 from datasets import DATASET_COLUMNS, DATASET_FIELDS, DatasetError, dataset_metadata, store_dataset
 from migrations import MIGRATIONS
 from observability import REGISTRY, log_http, request_id, route_label
@@ -115,8 +116,7 @@ def validate_rule_document(document):
             with cli_slot():
                 result = subprocess.run(
                     [str(BINARY), "validate-rule", "--input", str(path)],
-                    capture_output=True,
-                    timeout=30,
+                    capture_output=True, timeout=30, env=cli_environment(),
                 )
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Rule validation timed out") from exc
@@ -134,7 +134,8 @@ def rule_error_location(path):
 
 def load_strategy_catalog():
     build = build_id()
-    result = subprocess.run([str(BINARY), "strategies", "--json"], check=True, capture_output=True, timeout=10)
+    result = subprocess.run([str(BINARY), "strategies", "--json"], check=True, capture_output=True,
+                            timeout=10, env=cli_environment())
     catalog = json.loads(result.stdout)
     if catalog["version"] != 1 or build != build_id():
         raise RuntimeError("QBT binary changed or provided an unsupported strategy catalog")
@@ -698,7 +699,7 @@ def freeze_search(dataset, options):
                 result = subprocess.run(
                     [str(BINARY), "search", "--validate-only", "--input", str(source),
                      "--spec", str(spec_file), "--max-candidates", str(limit)],
-                    capture_output=True, timeout=30,
+                    capture_output=True, timeout=30, env=cli_environment(),
                 )
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Search resolution timed out") from exc
@@ -755,7 +756,8 @@ def freeze_run(dataset, options):
         try:
             with cli_slot():
                 result = subprocess.run([str(BINARY), "run", "--input", str(source), "--manifest-only",
-                                         "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30)
+                                         "--save-manifest", str(manifest), *flags], capture_output=True, timeout=30,
+                                        env=cli_environment())
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(503, "Run resolution timed out") from exc
         if result.returncode:
