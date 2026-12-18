@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ NOW = datetime(2026, 12, 16, 16, tzinfo=timezone.utc)
 ISSUED = "2026-12-16T16:00:00Z"
 EXPIRES = "2026-12-16T17:00:00Z"
 KEY_SHA = "1" * 64
+GOLDEN = "afdfff03e3cc0ea73d12f7fa863be5808e9e4b99b4d72a69016aa4fed42fcc2f"
 
 
 class PaidApprovalTest(unittest.TestCase):
@@ -69,7 +71,7 @@ class PaidApprovalTest(unittest.TestCase):
 
     def test_canonical_message_digest(self):
         message = paid.approval_message(SHA, ISSUED, EXPIRES, KEY_SHA, now=NOW)
-        self.assertEqual(hashlib.sha256(message).hexdigest(), "afdfff03e3cc0ea73d12f7fa863be5808e9e4b99b4d72a69016aa4fed42fcc2f")
+        self.assertEqual(hashlib.sha256(message).hexdigest(), GOLDEN)
 
     def test_missing_trust_root_fails_closed(self):
         with self.assertRaisesRegex(paid.GuardError, "disabled"):
@@ -131,8 +133,11 @@ class PaidApprovalTest(unittest.TestCase):
         pub = key.with_suffix(".pub")
         digest = hashlib.sha256(pub.read_bytes()).hexdigest()
         message = paid.approval_message(SHA, ISSUED, EXPIRES, digest, now=NOW)
+        armor = base64.b64decode(self.sign(key, message))
+        encoded = base64.b64encode(armor.replace(b"\n", b"\r\n")).decode()
+        wrapped = "\r\n".join(encoded[i:i + 76] for i in range(0, len(encoded), 76))
         event.write_text(json.dumps({"inputs": {
-            "approval_signature_base64": self.sign(key, message),
+            "approval_signature_base64": wrapped,
             "approval_issued_utc": ISSUED,
             "approval_expires_utc": EXPIRES,
         }}))
@@ -147,6 +152,7 @@ class PaidApprovalTest(unittest.TestCase):
             self.assertEqual(plan["approver_key_sha256"], digest)
             self.assertEqual(plan["approval_issued_utc"], ISSUED)
             self.assertEqual(plan["approval_sha256"], hashlib.sha256(message).hexdigest())
+            self.assertEqual(plan["signature_sha256"], hashlib.sha256(armor).hexdigest())
             read.assert_called_once()
             read.reset_mock()
             pub.write_bytes(pub.read_bytes().strip() + b" another-comment\n")
@@ -154,10 +160,38 @@ class PaidApprovalTest(unittest.TestCase):
                 paid.preflight(event, self.root / "candles.csv", self.ctx, public_path=pub)
             read.assert_not_called()
 
-    def test_workflow_does_not_consume_a_secret(self):
-        workflow = (Path(__file__).resolve().parents[1] / paid.WORKFLOW).read_text()
-        for forbidden in ("secrets.", "environment:", "--execute"):
-            self.assertNotIn(forbidden, workflow)
+    def test_missing_and_malformed_signatures(self):
+        for value in (None, "", " " * 4097, "%%%%", "YQ==", "YQ==\u00a0"):
+            with self.subTest(value=value):
+                with self.assertRaises(paid.GuardError):
+                    paid.verify_signature(b"synthetic pub", b"synthetic message", value)
+
+    def test_approval_message_cli_keeps_existing_output_and_rejects_mixed_modes(self):
+        pub = self.new_key("offline").with_suffix(".pub")
+        output = self.root / "approval.json"
+        now = datetime.now(timezone.utc)
+        issued = (now - timedelta(minutes=1)).strftime(paid.STAMP)
+        expires = (now + timedelta(hours=1)).strftime(paid.STAMP)
+        cli = [sys.executable, "-m", "scripts.qbt_timing_paid"]
+        command = [*cli, "--approval-message", str(output), "--approver-public-key", str(pub),
+                   "--commit", SHA, "--issued", issued, "--expires", expires]
+        first = subprocess.run(command, capture_output=True, check=False)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        expected = paid.approval_message(SHA, issued, expires, hashlib.sha256(pub.read_bytes()).hexdigest())
+        self.assertEqual(output.read_bytes(), expected)
+        second = subprocess.run(command, capture_output=True, check=False)
+        self.assertEqual(second.returncode, 1, second.stderr)
+        self.assertIn(b"output already exists", second.stderr)
+        self.assertEqual(output.read_bytes(), expected)
+        incompatible = subprocess.run(
+            [*cli, "--event", str(output), "--approver-public-key", str(pub)],
+            capture_output=True, check=False,
+        )
+        self.assertEqual(incompatible.returncode, 2)
+        self.assertIn(b"only valid with --approval-message", incompatible.stderr)
+
+    def test_no_hosted_dispatch(self):
+        self.assertFalse((Path(__file__).resolve().parents[1] / paid.WORKFLOW).exists())
 
 
 if __name__ == "__main__":

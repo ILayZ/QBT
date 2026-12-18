@@ -34,17 +34,20 @@ python3 -m scripts.qbt_timing_paid --approval-message timing-approval.json \
 ssh-keygen -Y sign -f <local-private-key-file> -n qbt-timing-paid-v2 timing-approval.json
 ```
 
-The proposed hosted verifier takes the original `holdout_base64`,
-`approval_issued_utc`, `approval_expires_utc`, and the detached signature
-as `approval_signature_base64`. It validates the exact revision and frozen
-plan and prints only plan metadata. The provider cap and local reservation
-in the signed plan describe proposed limits; neither is spent or checked
-against a provider in this rehearsal.
+The tests exercise the offline verifier with a simulated event and disposable
+key material. Wrapped ASCII base64 and CRLF armor are normalized before
+verification; the receipt's signature digest covers exactly the armor bytes
+passed to OpenSSH. The output is metadata only, not a carry-forward approval
+record.
 
-The guard allows only attempt 1 of run number 1 for this workflow, not one
-run per approval. A wrong-ref dispatch, failure, cancellation, or branch
-advance can consume run 1 without a successful verification. Reruns and later
-dispatches cannot recover it. If this path is ever enabled, rehearse offline
-first and remove the feature branch after merge to reduce wrong-ref mistakes.
-Any replacement for the one-shot guard needs a durable atomic claim; a
-historical Actions API lookup alone is not that claim.
+The signed provider cap describes a proposed dedicated key cap; the smaller
+local reservation is the separate bound on the frozen calls. This rehearsal
+enforces neither through a provider and never calls one. A future executor
+would have to enforce both, using the tighter applicable limit, and re-run
+verification itself rather than trust the printed plan.
+
+No hosted signed-workflow dispatch is registered, so no attempt can reserve
+or consume a future workflow's run slot. The signed message still specifies
+run 1 / attempt 1 of the proposed workflow as a test contract only. Enabling
+a future hosted path requires a new reviewed workflow and a durable atomic
+claim; historical Actions lookups or a run number alone are not authorization.

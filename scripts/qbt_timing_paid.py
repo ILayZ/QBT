@@ -1,4 +1,4 @@
-"""Verify signed approval for the frozen QBT timing experiment without making calls."""
+"""Rehearse signed-plan verification offline for the frozen QBT timing experiment."""
 import argparse
 import base64
 import hashlib
@@ -98,10 +98,12 @@ def read_public_key(path):
 
 
 def verify_signature(public_key, message, encoded):
+    """Verify and return the exact newline-normalized signature bytes."""
     if not isinstance(encoded, str) or not 1 <= len(encoded) <= 4096:
         raise GuardError("Missing or oversized approval signature.")
     try:
-        sig = base64.b64decode(encoded, validate=True).replace(b"\r\n", b"\n")
+        compact = re.sub(r"[\t\n\v\f\r ]+", "", encoded)
+        sig = base64.b64decode(compact, validate=True).replace(b"\r\n", b"\n")
         words = public_key.decode("ascii").strip().split()
     except (ValueError, UnicodeError):
         raise GuardError("Malformed signature or pinned public key.") from None
@@ -122,6 +124,7 @@ def verify_signature(public_key, message, encoded):
         )
         if verified.returncode:
             raise GuardError("Signature does not authorize this exact run plan.")
+    return sig
 
 
 def preflight(event, csv_path, env, *, public_path=PUBLIC_KEY):
@@ -136,12 +139,12 @@ def preflight(event, csv_path, env, *, public_path=PUBLIC_KEY):
         sha, inputs.get("approval_issued_utc"), inputs.get("approval_expires_utc"), key_sha256,
     )
     signature = inputs.get("approval_signature_base64")
-    verify_signature(key, message, signature)
+    verified_signature = verify_signature(key, message, signature)
     collect.read_event(event, csv_path)
     _, _, plan = collect.prepare(csv_path)
     plan.update({
         "approval_sha256": hashlib.sha256(message).hexdigest(),
-        "signature_sha256": hashlib.sha256(base64.b64decode(signature, validate=True)).hexdigest(),
+        "signature_sha256": hashlib.sha256(verified_signature).hexdigest(),
         "verified_dry_run": DRY_RUN,
         "approved_workflow_sha": sha,
         "approval_issued_utc": inputs["approval_issued_utc"],
@@ -169,8 +172,11 @@ def main():
             message = approval_message(
                 args.commit, args.issued, args.expires, hashlib.sha256(key).hexdigest(),
             )
-            with args.approval_message.open("xb") as f:
-                f.write(message)
+            try:
+                with args.approval_message.open("xb") as f:
+                    f.write(message)
+            except FileExistsError:
+                raise GuardError("Approval message output already exists; choose a new file.") from None
             return
         with tempfile.TemporaryDirectory() as d:
             csv_path = Path(d) / "holdout.csv"
