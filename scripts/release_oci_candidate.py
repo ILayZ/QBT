@@ -1,10 +1,11 @@
-"""Verify a single-platform OCI archive and its exact Syft inventory before promotion."""
+"""Inspect and scan exact staged OCI archive bytes without allowing publication."""
 
 import argparse
 import gzip
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -15,12 +16,45 @@ from check_image_scan_evidence import COMMIT, DIGEST, objects, read_evidence
 
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
+MAX_ARCHIVE_BYTES = 4 << 30
+MAX_LAYER_BYTES = 2 << 30
+MAX_IMAGE_DECODED_BYTES = 6 << 30
+CHUNK_BYTES = 1024 * 1024
 SOURCE_LABEL = "org.opencontainers.image.revision"
 
 
 def file_digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def stage_file(source, destination, maximum, *, executable=False):
+    """Stage bounded bytes once, in a caller-owned private temporary directory."""
+    with source.open("rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or not 1 <= metadata.st_size <= maximum:
+            raise ValueError("input must be a regular file within the size limit")
+        total = 0
+        with destination.open("xb") as output:
+            while chunk := stream.read(CHUNK_BYTES):
+                total += len(chunk)
+                if total > maximum:
+                    raise ValueError("input exceeds the size limit")
+                output.write(chunk)
+        if total != metadata.st_size:
+            raise ValueError("input changed size during staging")
+    destination.chmod(0o500 if executable else 0o400)
+
+
+def decoded_digest(stream, maximum):
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := stream.read(CHUNK_BYTES):
+        size += len(chunk)
+        if size > maximum:
+            raise ValueError("decoded OCI layer or image exceeds the size limit")
+        digest.update(chunk)
+    return digest.hexdigest(), size
 
 
 def read_json(archive, name, size_limit=1 << 20):
@@ -53,7 +87,9 @@ def blob(archive, descriptor, media=None):
 def candidate(path, source, tested_config):
     if not COMMIT.fullmatch(source) or not DIGEST.fullmatch(tested_config):
         raise ValueError("invalid source or smoke-tested image config")
-    with tarfile.open(path, "r:") as archive:
+    with path.open("rb") as body, tarfile.open(fileobj=body, mode="r:") as archive:
+        if not 1 <= os.fstat(body.fileno()).st_size <= MAX_ARCHIVE_BYTES:
+            raise ValueError("OCI archive exceeds the size limit")
         members = archive.getmembers()
         if len({member.name for member in members}) != len(members):
             raise ValueError("duplicate OCI archive paths")
@@ -77,6 +113,7 @@ def candidate(path, source, tested_config):
         diff_ids = config["rootfs"]["diff_ids"]
         if not isinstance(layers, list) or not layers or len(layers) != len(diff_ids):
             raise ValueError("OCI layers do not match the image configuration")
+        total_decoded = 0
         for layer, diff_id in zip(layers, diff_ids, strict=True):
             layer_type = layer.get("mediaType")
             if layer_type not in {
@@ -88,17 +125,25 @@ def candidate(path, source, tested_config):
             with archive.extractfile(name) as stream:
                 if layer_type.endswith("+gzip"):
                     with gzip.GzipFile(fileobj=stream) as expanded:
-                        decoded_digest = hashlib.file_digest(expanded, "sha256").hexdigest()
+                        layer_digest, layer_size = decoded_digest(
+                            expanded, min(MAX_LAYER_BYTES, MAX_IMAGE_DECODED_BYTES - total_decoded),
+                        )
                 else:
-                    decoded_digest = layer["digest"].removeprefix("sha256:")
-            if diff_id != "sha256:" + decoded_digest:
+                    layer_digest = layer["digest"].removeprefix("sha256:")
+                    layer_size = layer["size"]
+            total_decoded += layer_size
+            if layer_size > MAX_LAYER_BYTES or total_decoded > MAX_IMAGE_DECODED_BYTES:
+                raise ValueError("decoded OCI layer or image exceeds the size limit")
+            if diff_id != "sha256:" + layer_digest:
                 raise ValueError("uncompressed OCI layer differs from the smoke-tested config")
+        body.seek(0)
+        archive_sha256 = hashlib.file_digest(body, "sha256").hexdigest()
     return {
         "schema": "qbt-release-oci-candidate-v1",
         "source_commit": source,
         "image_digest": manifests[0]["digest"],
         "config_digest": tested_config,
-        "archive_sha256": file_digest(path),
+        "archive_sha256": archive_sha256,
     }
 
 
@@ -164,9 +209,9 @@ def validate_report(record, report, started_at, now):
             "scanned_at": descriptor["timestamp"], "findings": counts}
 
 
-def scan(record, sbom, executable, cache, report_path):
-    if file_digest(executable) != GRYPE_LINUX_AMD64_SHA256:
-        raise ValueError("Grype binary hash differs from the verified Linux AMD64 build")
+def scan(record, archive, executable, cache, report_path):
+    if record["archive_sha256"] != file_digest(archive):
+        raise ValueError("staged OCI archive differs from the verified bytes")
     started_at = datetime.now(UTC)
     # Use a minimal environment/config; do not inherit VEX, ignore, proxy, or
     # credentials. The caller must stage the verified binary and fresh DB.
@@ -175,18 +220,23 @@ def scan(record, sbom, executable, cache, report_path):
         "GRYPE_CHECK_FOR_APP_UPDATE": "false", "GRYPE_DB_AUTO_UPDATE": "false",
         "GRYPE_DB_CACHE_DIR": str(cache.resolve()), "GRYPE_TIMESTAMP": "true",
     }
-    with tempfile.TemporaryDirectory() as work, report_path.open("xb") as output:
+    with tempfile.TemporaryDirectory() as work:
+        staged_grype = Path(work) / "grype"
+        stage_file(executable, staged_grype, 128 << 20, executable=True)
+        if file_digest(staged_grype) != GRYPE_LINUX_AMD64_SHA256:
+            raise ValueError("Grype binary hash differs from the verified Linux AMD64 build")
         config = Path(work) / "grype.yaml"
         config.write_text("match-upstream-kernel-headers: true\ninclude-matcher-suppressions: true\n", encoding="utf-8")
-        result = subprocess.run(
-            [str(executable.resolve()), "--config", str(config), "sbom:" + str(sbom.resolve()), "-o", "json"],
-            env=env, stdout=output, stderr=subprocess.DEVNULL, check=False, timeout=600,
-        )
+        with report_path.open("xb") as output:
+            result = subprocess.run(
+                [str(staged_grype), "--config", str(config), "oci-archive:" + str(archive.resolve()), "-o", "json"],
+                env=env, stdout=output, stderr=subprocess.DEVNULL, check=False, timeout=600,
+            )
     if result.returncode:
         # Keep raw stderr out of release logs: it may disclose candidate inventory or local paths.
         raise ValueError(f"Grype execution failed (exit status {result.returncode})")
-    if record["sbom_sha256"] != file_digest(sbom):
-        raise ValueError("SBOM changed during the scan")
+    if record["archive_sha256"] != file_digest(archive):
+        raise ValueError("staged OCI archive changed during the scan")
     evaluation = validate_report(record, read_evidence(report_path), started_at, datetime.now(UTC))
     return {**evaluation, "report_sha256": file_digest(report_path)}
 
@@ -196,7 +246,7 @@ def main():
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--tested-config", required=True)
     parser.add_argument("--source", required=True)
-    parser.add_argument("--sbom", required=True, type=Path)
+    parser.add_argument("--sbom", type=Path, help="optional untrusted inventory for diagnostic comparison only")
     parser.add_argument("--grype", type=Path)
     parser.add_argument("--database-cache", type=Path)
     parser.add_argument("--report-out", type=Path)
@@ -205,11 +255,17 @@ def main():
     if any(scanner_options) and not all(scanner_options):
         parser.error("--grype, --database-cache and --report-out are required together")
     try:
-        record = candidate(args.archive, args.source, args.tested_config)
-        record["package_counts"] = inventory(record, read_evidence(args.sbom))
-        record["sbom_sha256"] = file_digest(args.sbom)
-        if args.grype is not None:
-            record["vulnerability_scan"] = scan(record, args.sbom, *scanner_options)
+        with tempfile.TemporaryDirectory() as work:
+            staged = Path(work) / "candidate.tar"
+            stage_file(args.archive, staged, MAX_ARCHIVE_BYTES)
+            record = candidate(staged, args.source, args.tested_config)
+            record["promotion_allowed"] = False
+            if args.sbom is not None:
+                # The supplied inventory is explicitly non-authoritative; its
+                # package list is not an input to Grype.
+                record["unverified_external_inventory"] = inventory(record, read_evidence(args.sbom))
+            if args.grype is not None:
+                record["vulnerability_scan"] = scan(record, staged, *scanner_options)
         print(json.dumps(record, sort_keys=True))
     except (OSError, ValueError, tarfile.TarError, KeyError, TypeError, AttributeError, EOFError,
             subprocess.TimeoutExpired) as error:

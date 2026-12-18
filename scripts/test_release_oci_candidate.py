@@ -19,6 +19,7 @@ from release_oci_candidate import (
     file_digest,
     inventory,
     scan,
+    stage_file,
     validate_report,
 )
 
@@ -104,6 +105,26 @@ class OCIReleaseCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             candidate(self.archive, SOURCE, config)
 
+    def test_private_stage_retains_verified_bytes_and_limits_copy(self):
+        config, manifest = make_candidate(self.archive)
+        copied = self.archive.with_name("staged.tar")
+        stage_file(self.archive, copied, self.archive.stat().st_size)
+        self.archive.write_bytes(b"different original")
+        self.assertEqual(candidate(copied, SOURCE, config)["image_digest"], manifest)
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o400)
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            stage_file(copied, self.archive.with_name("oversized.tar"), 1)
+
+    def test_decoded_layer_and_image_size_limits(self):
+        config, _ = make_candidate(self.archive)
+        for key in ("MAX_LAYER_BYTES", "MAX_IMAGE_DECODED_BYTES"):
+            with (
+                self.subTest(key=key),
+                patch(f"release_oci_candidate.{key}", 2),
+                self.assertRaisesRegex(ValueError, "decoded OCI layer or image exceeds the size limit"),
+            ):
+                candidate(self.archive, SOURCE, config)
+
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
@@ -156,9 +177,15 @@ class ReportTests(unittest.TestCase):
             patch("release_oci_candidate.subprocess.run", return_value=subprocess.CompletedProcess([], 17)) as run,
         ):
             root = Path(work)
+            grype = root / "grype"
+            grype.write_bytes(b"synthetic scanner")
+            archive = root / "staged.tar"
+            self.record["archive_sha256"] = GRYPE_LINUX_AMD64_SHA256
             with self.assertRaisesRegex(ValueError, r"^Grype execution failed \(exit status 17\)$"):
-                scan(self.record, root / "sbom", root / "grype", root / "cache", root / "report")
+                scan(self.record, archive, grype, root / "cache", root / "report")
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertIn(f"oci-archive:{archive}", run.call_args.args[0])
+        self.assertNotEqual(run.call_args.args[0][0], str(grype))
 
     def test_denies_wrong_image_and_stale_database_or_replayed_report(self):
         self.report["source"]["target"]["manifestDigest"] = digest(b"other image")

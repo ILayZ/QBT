@@ -120,42 +120,6 @@ def publish_or_reuse(repo, image, version, source, archive):
     return digests[0]
 
 
-def publish_approved_oci(repo, image, version, source, archive, archive_sha256, digest, config_digest, authfile):
-    """Promote one approved OCI image; the caller owns current release-policy approval.
-
-    Not exposed via the CLI or current workflow: neither a scan nor this
-    function authenticates a maintainer decision.
-    """
-    from release_oci_candidate import candidate
-
-    expected = require_digest(digest)
-    image_id = require_digest(config_digest)
-    verified = candidate(archive, source, image_id)
-    if (verified["archive_sha256"], verified["image_digest"]) != (archive_sha256, expected):
-        raise PublicationError("OCI archive differs from the approved scanned candidate")
-
-    tag = f"{image}:{version}"
-    # Match the existing #279 reconciliation ordering: validate local bytes
-    # before rechecking GitHub state and looking for a prior registry write.
-    check_release(repo, version, source)
-    found = remote_digest(tag, allow_missing=True)
-    if found is not None:
-        if found != expected:
-            raise PublicationError("the version tag identifies a different manifest; refusing to overwrite it")
-        check_config(image, expected, image_id)
-        return expected
-
-    checked(
-        "publish exact OCI manifest", "skopeo", "copy", "--preserve-digests",
-        "--dest-authfile", str(authfile), f"oci-archive:{archive.resolve()}", f"docker://{tag}",
-        deadline=900,
-    )
-    if remote_digest(tag) != expected:
-        raise PublicationError("registry tag differs from the approved manifest digest")
-    check_config(image, expected, image_id)
-    return expected
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=("check-release", "image", "verify"))

@@ -4,13 +4,10 @@ import contextlib
 import io
 import json
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import release_publication as release
-from test_release_oci_candidate import make_candidate
 
 REPO = "ILayZ/QBT"
 VERSION = "v0.1.0"
@@ -68,12 +65,6 @@ class FakeRelease:
             if self.tag_digest is None:
                 return reply(stderr=f"ERROR: {TAG}: not found\n", code=1)
             return reply(json.dumps({"digest": self.tag_digest, "mediaType": self.manifest_type}))
-        if args[:2] == ("skopeo", "copy"):
-            assert args[2:4] == ("--preserve-digests", "--dest-authfile")
-            assert args[-1] == f"docker://{TAG}"
-            if self.push_writes_tag:
-                self.tag_digest = self.oci_digest
-            return reply()
         if args == ("docker", "push", TAG):
             if self.push_writes_tag:
                 self.tag_digest = REMOTE
@@ -176,44 +167,6 @@ class PublicationTests(unittest.TestCase):
         code, out, _ = self.invoke("image", "--archive", "tested.tar.gz")
         self.assertEqual((code, out), (1, ""))
         self.assertEqual(self.remote.calls.count(("docker", "push", TAG)), 1)
-
-    def checked_oci(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        archive = Path(directory.name) / "image.tar"
-        from release_oci_candidate import file_digest
-
-        config, expected = make_candidate(archive, source=SOURCE)
-        self.remote.remote_config = config
-        self.remote.oci_digest = expected
-        self.remote.manifest_type = "application/vnd.oci.image.manifest.v1+json"
-        return archive, file_digest(archive), expected, config, Path(directory.name) / "docker-config.json"
-
-    def test_exact_oci_publish_and_recovery(self):
-        approved = self.checked_oci()
-        for _attempt in range(2):
-            self.assertEqual(release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, *approved), approved[2])
-        self.assertEqual(sum(call[:2] == ("skopeo", "copy") for call in self.remote.calls), 1)
-        self.assertFalse(any(call[:2] == ("docker", "push") for call in self.remote.calls))
-
-    def test_exact_oci_never_overwrites_or_ignores_ambiguous_reads(self):
-        approved = self.checked_oci()
-        self.remote.tag_digest = OTHER
-        with self.assertRaisesRegex(release.PublicationError, "different manifest"):
-            release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, *approved)
-        self.remote.registry_error = "ERROR: access token not found"
-        with self.assertRaisesRegex(release.PublicationError, "lookup failed"):
-            release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, *approved)
-        self.assertFalse(any(call[:2] == ("skopeo", "copy") for call in self.remote.calls))
-
-    def test_exact_oci_rejects_bad_receipt_or_unconfirmed_push(self):
-        archive, sha, expected, config, authfile = self.checked_oci()
-        with self.assertRaisesRegex(release.PublicationError, "differs from"):
-            release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, archive, "0" * 64, expected, config, authfile)
-        self.assertEqual(self.remote.calls, [])
-        self.remote.push_writes_tag = False
-        with self.assertRaisesRegex(release.PublicationError, "lookup failed"):
-            release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, archive, sha, expected, config, authfile)
 
 
 if __name__ == "__main__":
