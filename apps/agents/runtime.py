@@ -873,6 +873,9 @@ class PaperRuntime:
             raise GuardError("invalid journal sequence cursor")
         with self._bounded(snapshot=True) as db:
             session = self._session_snapshot(db, sid)
+            # runtime.sql's agents_journal_model_receipt unique index permits
+            # only one receipt per (session_id, observation_id), so the join
+            # preserves the reservation sequence as a distinct page cursor.
             rows = db.execute(
                 """
                 SELECT r.seq, r.payload->>'observation_id' AS observation_id,

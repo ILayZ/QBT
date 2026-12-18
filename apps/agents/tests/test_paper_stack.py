@@ -70,6 +70,19 @@ class PaperStackTests(TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(list(pool.map(lambda _: settle(), range(2))), ["reported", "reported"])
+        # Independently pin the database invariant used by the evidence join,
+        # not just the runtime's application-level idempotency check.
+        from psycopg import connect
+        from psycopg.errors import UniqueViolation
+
+        with self.assertRaises(UniqueViolation) as duplicate, connect(DSN) as db:
+            db.execute(
+                "INSERT INTO agents_journal (session_id, kind, payload) "
+                "SELECT session_id, kind, payload FROM agents_journal "
+                "WHERE session_id=%s AND kind='model_receipt' AND payload->>'observation_id'=%s",
+                (sid, "bar-1"),
+            )
+        self.assertEqual(duplicate.exception.diag.constraint_name, "agents_journal_model_receipt")
         with self.assertRaisesRegex(GuardError, "different receipt"):
             rt.record_model_receipt(one, "bar-1", replace(receipt, estimated_nano_usd=3))
         self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
