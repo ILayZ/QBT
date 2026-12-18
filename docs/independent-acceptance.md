@@ -92,8 +92,10 @@ control boundary. Sign-off remains observe-only.
 ### Readiness checklist
 
 Record the outcome and an evidence reference for each check in a supervisor
-record outside PR-author control. An unknown or unverified control is a blocker,
-not a pass.
+record outside PR-author control. Before marking readiness, name the record
+location and its accountable owner in the pilot handoff, and verify that the
+PR author cannot modify or delete it. Until that is demonstrated, the control
+is a blocker, not a pass. The actual location and owner are chosen during setup.
 
 | Step | Check before a real trial |
 | --- | --- |
