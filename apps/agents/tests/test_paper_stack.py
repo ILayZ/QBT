@@ -18,7 +18,7 @@ from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycl
 from apps.agents.model_gateway import Failure, HttpResponse, ModelConfig, ModelGateway, Receipt
 from apps.agents.paper import Bar, Snapshot
 from apps.agents.paper_poll import poll_once
-from apps.agents.runtime import GuardError, LeaseLost, PaperRuntime, SessionConfig
+from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -26,6 +26,54 @@ DSN = os.getenv("QBT_AGENTS_TEST_DSN")
 
 @skipUnless(DSN, "requires disposable QBT_AGENTS_TEST_DSN")
 class PaperStackTests(TestCase):
+    def test_wrong_pinned_account_quarantines_dispatch_and_survives_restart(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, expected = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("BTC/USD", D(1000), D(300), paper_account_id=expected))
+        lease = rt.claim(sid, "worker-one")
+        cid = rt.queue(lease, Observation("bar-1", datetime.now(timezone.utc), {}), "buy", D(1), D(100))
+        calls = []
+
+        def broker(method, url, headers, body):
+            calls.append((method, urlsplit(url).path))
+            return 200, json.dumps({"id": "not-the-pinned-account"}).encode()
+
+        venue = AlpacaPaper("fixture-key", "fixture-secret", transport=broker, expected_account_id=expected)
+        self.assertIsNone(rt.dispatch_one(lease, venue))
+        self.assertEqual(calls, [("GET", "/v2/account")])
+        self.assertEqual(rt.order(sid, cid)["state"], "canceled")
+        self.assertEqual(rt.status(sid)["pause_reason"], "venue_mismatch")
+        events = rt.journal(sid)
+        self.assertEqual(events[-2]["kind"], "venue_account_mismatch")
+        self.assertEqual(events[-1]["kind"], "unsent_canceled")
+        self.assertEqual(events[-1]["payload"]["reason"], "venue_account_mismatch")
+        self.assertNotIn("not-the-pinned-account", json.dumps([x["payload"] for x in events]))
+        rt.release(lease)
+        restarted = rt.claim(sid, "worker-two")
+        with self.assertRaisesRegex(GuardError, "reconcile uncertainty before unpausing"):
+            rt.operator_set_paused(sid, False, operator="ops")
+        self.assertIsNone(rt.dispatch_one(restarted, venue))
+        self.assertEqual(calls, [("GET", "/v2/account")])
+
+    def test_wrong_pinned_account_in_poll_quarantines_without_decision(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, expected = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("BTC/USD", D(1000), D(300), paper_account_id=expected))
+        lease = rt.claim(sid, "worker-one")
+        calls = []
+
+        def broker(method, url, headers, body):
+            calls.append((method, urlsplit(url).path))
+            return 200, json.dumps({"id": "different-paper-account"}).encode()
+
+        venue = AlpacaPaper("fixture-key", "fixture-secret", transport=broker, expected_account_id=expected)
+        result = poll_once(rt, lease, venue, None, None, max_weight=D("0.5"))
+        self.assertEqual((result.state, result.reason, result.error_class), ("waiting", "venue_mismatch", None))
+        self.assertEqual(rt.status(sid)["pause_reason"], "venue_mismatch")
+        self.assertEqual(calls, [("GET", "/v2/account")])
+
     def test_cost_reservation_is_pinned_and_survives_takeover(self):
         rt = PaperRuntime(DSN)
         rt.initialize()

@@ -54,6 +54,12 @@ finally:
   the session. Reconcile balances independently; mismatches pause
   submissions and require an exact matching snapshot and explicit operator
   resume. Hard venue mismatches stay quarantined for operator investigation.
+  A valid returned account ID that differs from the configured paper-account
+  pin latches `venue_mismatch`; missing/malformed identity or transport
+  errors do not establish this mismatch. When a submission preflight proves
+  this invocation never attempted POST, that order's reservation is released
+  in the same fenced transaction as the quarantine. Mismatch during order
+  lookup or cancellation never clears an outstanding reservation.
 - `set_paused` is persistent and blocks new venue calls that create orders
   (already in-flight requests may resolve). To remove an existing order,
   separately call `cancel_order`; it will never submit a new order or
@@ -339,9 +345,23 @@ stopped before opening the POST, the fenced invocation records
 `unsent_canceled` with `submission_deadline_expired`, releases the reserve, and
 does not reuse the observation or client ID. This is not a request timeout:
 once the HTTP transport opens the POST, any unconfirmed outcome (including a
-timeout past the deadline) stays uncertain. A crash or lost lease does not
-let a successor infer that the adapter blocked the POST. To roll back this
-version, stop the worker with the session paused, reconcile pending orders, and
+timeout past the deadline) stays uncertain. A failure from one of the known
+Alpaca submission reads (account, instrument, clock, or available position)
+can also prove the submission never reached the POST. The same fenced
+invocation records `unsent_canceled` with a fixed `venue_preflight_<stage>`
+reason and releases the reservation only when the transaction commits. The
+session may process a new observation, but never resends that decision.
+Read failures outside submission and ordinary confirmed rejections keep their
+existing handling. A crash, failed commit, or lost lease does not let a
+successor infer that the adapter blocked the POST. A missing broker lookup,
+including repeated 404s, is not clearance evidence for an authorized order.
+A failed position read before the POST proves only that the current invocation
+did not send; it does not resolve any earlier authorized order. Alert on
+repeated `paper_submission_preflight_failed` worker warnings (the warning
+includes only the fixed stage), or count journal `unsent_canceled` events
+with `venue_preflight_<stage>` reasons. These events alone do not pause the
+session; a green heartbeat does not establish venue read availability.
+To roll back this version, stop the worker with the session paused, reconcile pending orders, and
 leave it paused until the older freshness behavior has been reviewed.
 
 To opt in to stale-order cancellation, set
