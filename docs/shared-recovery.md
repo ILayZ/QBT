@@ -137,7 +137,9 @@ database pool. For other supervisors configure a termination grace of at
 least 35 s and forward SIGTERM to the worker. Use a supervisor stop, not an
 isolated signal that allows the restart policy to launch another worker.
 An orderly SIGTERM stop, including during startup or while idle, exits with
-status 0 rather than 143. Status 75 means the drain deadline interrupted an
+status 0 rather than 143. During idle sleep (not database I/O), the worker
+checks for stop requests between sleep slices of at most 100 ms, regardless of
+its configured polling backoff. Status 75 means the drain deadline interrupted an
 active attempt; check its fenced state and the warning before rolling over.
 
 The worker does not start another claim after it sees SIGTERM. A claim
@@ -147,6 +149,9 @@ the stop without interrupting their database round trip. A stalled idle
 reconciliation or claim is not covered by the active-attempt budget: the
 external supervisor must enforce the 35 s stop grace. A deadline during
 active work may interrupt publication; uncommitted work rolls back.
+On the Linux service, the attempt alarm uses the earlier of the ordinary attempt
+and drain deadlines. Per-operation database timeouts and the CLI kill timer are
+additional limits, not extensions to that earlier deadline.
 Normal completion does not allocate another attempt. If the drain deadline
 interrupts work, `drain_deadline_lease_left_to_expire` means recheck that
 attempt: an ambiguous final commit may already have published; otherwise

@@ -8,7 +8,18 @@ import unittest
 from threading import Event, Thread
 from unittest.mock import patch
 
-from worker import DRAIN_EXPIRED_EXIT, Drain, DrainExpired, Settings, attempt_alarm, execute_cli, main, step
+from worker import (
+    DRAIN_EXPIRED_EXIT,
+    IDLE_STOP_CHECK_SECONDS,
+    Drain,
+    DrainExpired,
+    Poller,
+    Settings,
+    attempt_alarm,
+    execute_cli,
+    main,
+    step,
+)
 
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "POSIX interval timer required")
@@ -39,6 +50,58 @@ class WorkerDrainTest(unittest.TestCase):
         finish.assert_called_once()
         self.assertEqual(len(finish.call_args.args), 2)  # normal success, not a failure write
 
+    def test_sigterm_during_long_idle_wait_exits_cleanly(self):
+        entered_sleep = Event()
+
+        def signal_during_sleep():
+            if entered_sleep.wait(2):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        helper = Thread(target=signal_during_sleep)
+        helper.start()
+        self.addCleanup(helper.join, 3)
+
+        def sleep(seconds):
+            self.assertLessEqual(seconds, IDLE_STOP_CHECK_SECONDS)
+            entered_sleep.set()
+            time.sleep(seconds)
+
+        def poller_with_long_backoff(settings, **kwargs):
+            poller = Poller(settings, sleep=sleep, **kwargs)
+            poller.idle = settings.idle_max  # Model a worker that has been idle for a long time.
+            return poller
+
+        start = time.monotonic()
+        with (
+            patch("worker.Settings.from_environment", return_value=Settings(idle_max=60)),
+            patch("worker.database_pool"),
+            patch("worker.initialize_runtime"),
+            patch("worker.build_id"),
+            patch("worker.Poller", side_effect=poller_with_long_backoff),
+            patch("worker.run_once", return_value=False) as iteration,
+        ):
+            self.assertIsNone(main())
+        self.assertTrue(entered_sleep.is_set())
+        self.assertLess(time.monotonic() - start, 2)
+        iteration.assert_called_once()
+
+    def test_sleep_slices_preserve_idle_database_backoff(self):
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertLessEqual(seconds, IDLE_STOP_CHECK_SECONDS)
+            now += seconds
+
+        poller = Poller(Settings(idle_max=3), sleep=sleep, clock=lambda: now, stop_requested=lambda: False)
+        poller.wait(False)
+        self.assertAlmostEqual(now, 0.5)
+        poller.wait(False)
+        self.assertAlmostEqual(now, 1.5)
+        poller.wait(True)
+        self.assertAlmostEqual(now, 1.5)
+        self.assertEqual(poller.idle, 0.5)
+
     def test_expiry_kills_child_without_failure_publication(self):
         drain = Drain(0.08)
         previous = signal.signal(signal.SIGTERM, drain.stop)
@@ -50,8 +113,12 @@ class WorkerDrainTest(unittest.TestCase):
             return execute_cli(run, settings, [sys.executable, "-c", code], work / "progress.json",
                                deadline, settings.heartbeat)
 
-        def renew(*_, **__):
+        def renew(*_, timeout, **__):
+            self.assertLessEqual(timeout, settings.heartbeat)
             signal.raise_signal(signal.SIGTERM)
+            # Even a renewal that doesn't promptly honor its timeout cannot
+            # keep the child alive until the original attempt deadline.
+            time.sleep(2)
             return True
 
         start = time.monotonic()

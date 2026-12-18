@@ -32,6 +32,7 @@ from shared import (
 
 MAX_ATTEMPTS = 3
 IDLE_SECONDS = 0.5
+IDLE_STOP_CHECK_SECONDS = 0.1
 WORKER_ID = uuid4()
 RENEW_TIMEOUT_SECONDS = 5
 FAILURE_WRITE_TIMEOUT_SECONDS = 2
@@ -74,10 +75,11 @@ class Settings:
 
 
 class Poller:
-    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, settings, *, clock=time.monotonic, sleep=time.sleep, stop_requested=None):
         self.settings = settings
         self.clock = clock
         self.sleep = sleep
+        self.stop_requested = stop_requested
         self.idle = IDLE_SECONDS
         self.last_reconcile = None
 
@@ -92,7 +94,18 @@ class Poller:
         if claimed:
             self.idle = IDLE_SECONDS
             return
-        self.sleep(self.idle)
+        if self.stop_requested is None:
+            self.sleep(self.idle)
+        else:
+            # SIGTERM's non-raising handler lets Python restart sleep. Keep the
+            # database backoff intact but observe stop requests between slices,
+            # without acquiring a lock from inside the signal handler.
+            until = self.clock() + self.idle
+            while not self.stop_requested():
+                remaining = until - self.clock()
+                if remaining <= 0:
+                    break
+                self.sleep(min(remaining, IDLE_STOP_CHECK_SECONDS))
         self.idle = min(self.idle * 2, self.settings.idle_max)
 
 
@@ -539,7 +552,7 @@ def main():
         with database_pool(default_max=2, connect_timeout=5, required_capacity=2):
             initialize_runtime("qbt_worker")
             build = build_id()
-            poller = Poller(settings)
+            poller = Poller(settings, stop_requested=lambda: drain.deadline is not None)
             while drain.deadline is None:
                 claimed = run_once(build, settings, poller.should_reconcile(), drain)
                 if drain.deadline is None:
