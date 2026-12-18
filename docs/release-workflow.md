@@ -56,8 +56,11 @@ attestation verification in the release evidence. Consumers should pin the
 `IMAGE@sha256:…` reference in `platform-image.txt`, not a mutable version tag.
 
 1. If image publication succeeded but draft creation failed, keep the same tag
-   and re-run **failed jobs only** in the original Actions run, while the
-   original image archive is retained (one day). Do not rebuild, retag or
+   and, for releases predating the exact-CI attempt gate below, re-run **failed
+   jobs only** in the original Actions run, while the
+   original image archive is retained (one day). For gated releases, retain the
+   original artifact and stop for maintainer-led recovery: a publish-only retry
+   cannot satisfy the current-attempt gate. Do not rebuild, retag or
    upload a replacement. The workflow compares the registry manifest's config
    digest with the ID of the tested image restored from that archive. A match
    reuses the already published digest without pushing; a mismatch, unknown
@@ -228,7 +231,9 @@ commit from the repository's own default branch:
 - `compose.yml`: Build and verify the local stack, including the actual build,
   paired restore, and separate-role shared-mode checks.
 
-Normal required evidence is a push run. The Compose push path filter can omit
+Normal required evidence is a push run. Only a commit that was the head of a
+push to the default branch can have the required CI push run. An intermediate
+commit in a multi-commit push does not qualify. The Compose push path filter can omit
 a documentation-only commit; in that case, manually run **Compose deployment**
 on the default branch while its head is the intended release SHA. The branch
 workflow dispatch runs the full stack. A skipped PR Compose check, a run on
@@ -246,7 +251,14 @@ Ruleset configuration remains a maintainer task; this change does not edit it.
 
 The successful preflight retains `qbt-release-ci-<run>-<attempt>` containing
 repo/SHA and platform-reported workflow, run, attempt and job IDs. Publish
-checks the artifact checksum and binding before image push. An unavailable
+checks the artifact checksum and current Release run ID/attempt before image
+push. A partial Release rerun cannot reuse the previous preflight; use
+**Re-run all jobs** before any first publication. The read-only CI collector
+runs after packaging, then rechecks both workflow runs after collecting jobs.
+GitHub has no atomic cross-workflow snapshot, and CI can still change after
+this final read while publication settles. Independent, authorized verification
+of branch/tag protections and a disposable-tag exercise remain pending (#338).
+An unavailable
 API, missing evidence, unexpected skip or failed check blocks publication.
 Manual Release dry runs are non-publishing rehearsals, and are not release
 approval.

@@ -67,6 +67,7 @@ def gather(get, *, repo, sha, branch):
             "repository or default branch does not match")
     repo_id = repository["id"]
     workflows = {}
+    rechecks = {}
     for filename, required_jobs in REQUIRED.items():
         path = f".github/workflows/{filename}"
         workflow = get(f"actions/workflows/{filename}")
@@ -98,6 +99,9 @@ def gather(get, *, repo, sha, branch):
             matching = [job for job in jobs if job["name"] == name]
             require(len(matching) == 1, f"{filename}: missing or duplicate required job {name}")
             job = matching[0]
+            # GitHub's Job schema makes run_attempt optional. Only this fixed,
+            # attempt-scoped endpoint may prove an omitted field; explicit wrong
+            # or null values still fail alongside run ID, head SHA and branch.
             require(positive_id(job["id"]) and job["run_id"] == run_id and job.get("run_attempt", attempt) == attempt
                     and job["head_branch"] == branch and job["head_sha"] == sha and completed_success(job),
                     f"{filename}: required job {name} has wrong identity or did not succeed")
@@ -111,15 +115,44 @@ def gather(get, *, repo, sha, branch):
             require(all(number > checked[0] for number in checked[1:]),
                     f"{filename}: checks ran before source verification in {name}")
             verified[name] = {"id": job["id"], "conclusion": "success", "verified_steps": [checkout, *step_names]}
-        # A newer run or attempt beginning during evidence collection makes this snapshot stale.
-        final = newest()
-        require((final["id"], final["run_attempt"]) == (run_id, attempt) and completed_success(final),
-                f"{filename}: workflow evidence changed during collection")
         workflows[filename] = {"workflow_id": workflow_id, "run_id": run_id, "run_attempt": attempt,
                                "event": run["event"], "jobs": verified}
+        rechecks[filename] = newest
+    # Finish collecting both workflows before rechecking either identity.
+    # GitHub does not expose an atomic cross-workflow snapshot.
+    for filename, latest in rechecks.items():
+        final = latest()
+        evidence = workflows[filename]
+        require((final["id"], final["run_attempt"]) == (evidence["run_id"], evidence["run_attempt"])
+                and completed_success(final), f"{filename}: workflow evidence changed during collection")
     return {"schema": "qbt-release-ci-v1", "repository": repo, "repository_id": repo_id,
             "source_commit": sha, "default_branch": branch, "required": workflows,
             "not_applicable": EXCLUDED}
+
+
+def bind(evidence, *, repo, sha, branch, release_run_id, release_attempt):
+    require((evidence["schema"], evidence["repository"], evidence["source_commit"], evidence["default_branch"])
+            == ("qbt-release-ci-v1", repo, sha, branch), "CI evidence does not match release coordinates")
+    require((evidence["release_run_id"], evidence["release_run_attempt"]) == (release_run_id, release_attempt)
+            and positive_id(release_run_id) and positive_id(release_attempt),
+            "CI evidence is not from this release attempt; rerun all Release jobs")
+    require(positive_id(evidence["repository_id"]), "invalid evidence repository ID")
+    required = evidence["required"]
+    require(set(required) == set(REQUIRED), "missing or unexpected required evidence workflow")
+    require(evidence["not_applicable"] == EXCLUDED, "unexpected advisory evidence")
+    for filename, jobs in REQUIRED.items():
+        workflow = required[filename]
+        require(all(positive_id(workflow[key]) for key in ("workflow_id", "run_id", "run_attempt")),
+                f"{filename}: invalid evidence workflow identity")
+        allowed = {"push", "workflow_dispatch"} if filename == "compose.yml" else {"push"}
+        require(workflow["event"] in allowed, f"{filename}: unexpected evidence event")
+        require(set(workflow["jobs"]) == set(jobs), f"{filename}: missing or unexpected evidence job")
+        for job, steps in jobs.items():
+            entry = workflow["jobs"][job]
+            require(positive_id(entry["id"]) and entry["conclusion"] == "success"
+                    and entry["verified_steps"] == [f"Assert checkout {sha}", *steps],
+                    f"{filename}: required job {job} evidence is incomplete")
+
 
 
 def main():
@@ -127,15 +160,26 @@ def main():
     parser.add_argument("--repository", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--branch", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output", type=Path)
+    mode.add_argument("--verify", type=Path)
     args = parser.parse_args()
     try:
         repo = args.repository
         require(re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo), "invalid repository")
-        token = os.environ.get("GH_TOKEN")
-        require(token, "missing read-only GitHub token")
-        result = gather(github_getter(repo, token), repo=repo, sha=args.sha, branch=args.branch)
-        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        run_id = int(os.environ["GITHUB_RUN_ID"])
+        attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        coords = dict(repo=repo, sha=args.sha, branch=args.branch)
+        if args.verify:
+            evidence = json.loads(args.verify.read_text(encoding="utf-8"))
+            bind(evidence, **coords, release_run_id=run_id, release_attempt=attempt)
+        else:
+            token = os.environ.get("GH_TOKEN")
+            require(token, "missing read-only GitHub token")
+            evidence = gather(github_getter(repo, token), **coords)
+            evidence.update(release_run_id=run_id, release_run_attempt=attempt)
+            bind(evidence, **coords, release_run_id=run_id, release_attempt=attempt)
+            args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except (ValueError, KeyError, TypeError, OSError) as exc:
         # Never include raw auth data, response payloads, or server error bodies.
         message = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError) else None

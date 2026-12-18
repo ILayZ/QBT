@@ -236,7 +236,7 @@ jobs:
 
   release-preflight:
     name: Verify required CI for exact release SHA
-    needs: prepare
+    needs: [prepare, package]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -310,13 +310,14 @@ jobs:
       - name: Bind read-only CI evidence to the release checkout
         env:
           EVIDENCE_SHA256: ${{ needs.release-preflight.outputs.evidence-sha256 }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          cd "$RUNNER_TEMP/release-ci"
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           [[ "$EVIDENCE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          echo "$EVIDENCE_SHA256  release-ci-evidence.json" | sha256sum --strict --check -
-          python3 -c 'import json, os; x = json.load(open("release-ci-evidence.json")); assert (
-              x["schema"], x["source_commit"], x["repository"]
-          ) == ("qbt-release-ci-v1", os.environ["GITHUB_SHA"], os.environ["GITHUB_REPOSITORY"])'
+          evidence="$RUNNER_TEMP/release-ci/release-ci-evidence.json"
+          printf '%s  %s\n' "$EVIDENCE_SHA256" "$evidence" | sha256sum --strict --check -
+          python3 scripts/release_ci_gate.py --repository "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" --branch "$DEFAULT_BRANCH" --verify "$evidence"
 
       - name: Ensure tag still targets this source and release is new
         run: python3 scripts/release_publication.py check-release
