@@ -873,16 +873,24 @@ class PaperRuntime:
             raise GuardError("invalid journal sequence cursor")
         with self._bounded(snapshot=True) as db:
             session = self._session_snapshot(db, sid)
+            checkpoint = db.execute(
+                "SELECT coalesce(max(seq), 0) AS through_seq FROM agents_journal WHERE session_id=%s", (sid,),
+            ).fetchone()["through_seq"]
             # runtime.sql's agents_journal_model_receipt unique index permits
             # only one receipt per (session_id, observation_id), so the join
             # preserves the reservation sequence as a distinct page cursor.
             rows = db.execute(
                 """
                 SELECT r.seq, r.payload->>'observation_id' AS observation_id,
+                       r.recorded_at AS reservation_recorded_at,
+                       s.seq AS receipt_seq, s.recorded_at AS receipt_recorded_at,
                        r.payload->>'config' AS config_sha256,
                        (r.payload->>'amount')::bigint AS reserved_nano_usd,
                        (r.payload->>'lease_epoch')::bigint AS reservation_epoch,
                        s.payload->>'status' AS receipt_status,
+                       (s.payload->>'estimated_nano_usd')::bigint AS estimated_nano_usd,
+                       (s.payload->>'input_tokens')::bigint AS input_tokens,
+                       (s.payload->>'output_tokens')::bigint AS output_tokens,
                        s.payload->>'request_sha256' AS request_sha256,
                        s.payload->>'failure' AS failure
                 FROM agents_journal AS r
@@ -897,13 +905,17 @@ class PaperRuntime:
             ).fetchall()
         entries = rows[:limit]
         for row in entries:
+            for key in ("reservation_recorded_at", "receipt_recorded_at"):
+                if row[key] is not None:
+                    row[key] = row[key].astimezone(timezone.utc).isoformat()
             epoch = row["reservation_epoch"]
             row["epoch_relation"] = (
                 "legacy" if epoch is None else "same" if epoch == session["lease_epoch"] else "different"
             )
         return {
             "session": sid, "lease_epoch": session["lease_epoch"], "paused": session["paused"],
-            "entries": entries, "next_after": entries[-1]["seq"] if len(rows) > limit else None,
+            "journal_through_seq": checkpoint, "entries": entries,
+            "next_after": entries[-1]["seq"] if len(rows) > limit else None,
         }
 
     def observation_seen(self, session_id: str, observation_id: str) -> bool:

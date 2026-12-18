@@ -337,14 +337,21 @@ run:
 python -m apps.agents.operator --session "$SESSION" --confirm-paper-only model-recovery-evidence --limit 100
 ```
 
-Continue with `--after NEXT_AFTER` until `next_after` is null. Each page is a
-read-only snapshot, not an export frozen across pages; stop the worker for a
-stable incident inventory. The report lists reservations with missing,
-unknown, unmatched, timeout or overage evidence. It shows the durable
-observation, configuration and lease epoch, reserved amount, and any
-persisted receipt status or request hash. A missing request hash is not
-evidence that a call was never sent. This command neither changes budget
-nor clears a latch or pause.
+Continue with `--after NEXT_AFTER` until `next_after` is null. Each page reports
+the last journal sequence visible in its read-only snapshot
+(`journal_through_seq`; 0 means no entries). Compare it across pages along
+with `lease_epoch` and `paused`; restart the scan if they change. For a stable
+inventory stop all session writers. This command does not freeze pages or
+verify a digest. A nonzero sequence can identify the prefix for
+`op journal --through-seq SEQ --expected-sha256 DIGEST` using an independently
+retained digest for that exact prefix.
+
+The report lists reservations with missing, unknown, unmatched, timeout or
+overage evidence. It shows the observation, configuration, lease epoch,
+reserved amount, reservation and receipt sequences and UTC timestamps, and
+any persisted receipt status, request hash, token counts or estimated charge.
+Null receipt fields are not proof that a call was never sent. This command
+neither changes budget nor clears a latch or pause.
 
 A configuration digest is not a provider-account identity, and a local
 reservation is not a provider invoice. Keep the full reservation charged
