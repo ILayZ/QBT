@@ -183,11 +183,13 @@ def scan(record, sbom, executable, cache, report_path):
             env=env, stdout=output, stderr=subprocess.DEVNULL, check=False, timeout=600,
         )
     if result.returncode:
-        raise ValueError("Grype execution failed")
+        # Keep raw stderr out of release logs: it may disclose candidate inventory or local paths.
+        raise ValueError(f"Grype execution failed (exit status {result.returncode})")
     if record["sbom_sha256"] != file_digest(sbom):
         raise ValueError("SBOM changed during the scan")
     evaluation = validate_report(record, read_evidence(report_path), started_at, datetime.now(UTC))
     return {**evaluation, "report_sha256": file_digest(report_path)}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

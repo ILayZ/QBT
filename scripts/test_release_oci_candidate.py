@@ -2,13 +2,25 @@ import gzip
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
-from release_oci_candidate import CONFIG, MANIFEST, SOURCE_LABEL, candidate, file_digest, inventory, validate_report
+from release_oci_candidate import (
+    CONFIG,
+    GRYPE_LINUX_AMD64_SHA256,
+    MANIFEST,
+    SOURCE_LABEL,
+    candidate,
+    file_digest,
+    inventory,
+    scan,
+    validate_report,
+)
 
 SOURCE = "4" * 40
 
@@ -137,6 +149,17 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "suppresses"):
             self.validate()
 
+    def test_scanner_exit_status_is_diagnostic_without_raw_stderr(self):
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch("release_oci_candidate.file_digest", return_value=GRYPE_LINUX_AMD64_SHA256),
+            patch("release_oci_candidate.subprocess.run", return_value=subprocess.CompletedProcess([], 17)) as run,
+        ):
+            root = Path(work)
+            with self.assertRaisesRegex(ValueError, r"^Grype execution failed \(exit status 17\)$"):
+                scan(self.record, root / "sbom", root / "grype", root / "cache", root / "report")
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
     def test_denies_wrong_image_and_stale_database_or_replayed_report(self):
         self.report["source"]["target"]["manifestDigest"] = digest(b"other image")
         with self.assertRaisesRegex(ValueError, "exact OCI"):
@@ -154,8 +177,6 @@ class ReportTests(unittest.TestCase):
         del self.report["matches"]
         with self.assertRaises(KeyError):
             self.validate()
-
-
 
 
 if __name__ == "__main__":

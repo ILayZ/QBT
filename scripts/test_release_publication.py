@@ -177,7 +177,6 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertEqual(self.remote.calls.count(("docker", "push", TAG)), 1)
 
-
     def checked_oci(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -215,7 +214,6 @@ class PublicationTests(unittest.TestCase):
         self.remote.push_writes_tag = False
         with self.assertRaisesRegex(release.PublicationError, "lookup failed"):
             release.publish_approved_oci(REPO, IMAGE, VERSION, SOURCE, archive, sha, expected, config, authfile)
-
 
 
 if __name__ == "__main__":
