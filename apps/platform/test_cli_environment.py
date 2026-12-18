@@ -20,6 +20,13 @@ NON_SERVICE_MODULES = {"bench_service.py", "check_paired_restore.py", "check_sha
 
 
 def subprocess_calls(module):
+    """Find direct stdlib subprocess calls, including import aliases.
+
+    This regression check is not a process-creation sandbox: it does not
+    resolve indirect callable assignments/getattr or other APIs (os, asyncio).
+    Review new launch paths separately. run_cli's os.execv deliberately
+    preserves the environment already filtered by the worker.
+    """
     module_names = set()
     launcher_names = set()
     for node in ast.walk(module):
@@ -75,7 +82,7 @@ class CLIEnvironmentTests(unittest.TestCase):
             "TEMP": r"C:\Temp", "RUST_BACKTRACE": "0",
         })
 
-    def test_platform_service_subprocess_calls_use_cli_environment(self):
+    def test_direct_platform_service_subprocess_calls_use_cli_environment(self):
         seen = set()
         for file in sorted(PLATFORM_ROOT.rglob("*.py")):
             if file.name.startswith("test_") or file.name in NON_SERVICE_MODULES and file.parent == PLATFORM_ROOT:

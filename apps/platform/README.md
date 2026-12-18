@@ -556,3 +556,7 @@ to an absolute path; the child uses the allowlisted `PATH` for its own
 executable discovery. This does not isolate a process from the
 filesystem or network and does not establish a resource bound for untrusted
 parsing; D-010 must still be addressed separately before shared hosting.
+The regression scan checks direct standard-library `subprocess` calls and
+their import aliases in service code. Review indirect calls and any new
+process-launch APIs separately; `run_cli.py` deliberately uses `os.execv`
+to preserve the worker's already filtered environment.
