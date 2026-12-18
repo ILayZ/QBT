@@ -279,6 +279,23 @@ class RuntimePostgresTests(unittest.TestCase):
         self.assertEqual(self.runtime.status(self.sid)["orders"][0]["state"], "open")
         self.assertEqual(self.venue.submissions, [cid])
 
+    def test_committed_preflight_failure_reports_only_fixed_warning(self):
+        class PreflightFailure(FakeVenue):
+            def submit(self, order):
+                raise VenuePreflightFailed("account")
+
+        cid = self.queue("4")
+        with self.assertLogs("apps.agents.runtime", level="WARNING") as logs:
+            self.assertIsNone(self.runtime.dispatch_one(self.lease, PreflightFailure()))
+        self.assertEqual(logs.output, [
+            "WARNING:apps.agents.runtime:paper_submission_preflight_failed stage=account",
+        ])
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+        journal = self.runtime.journal(self.sid)
+        self.assertEqual(journal[-1]["kind"], "unsent_canceled")
+        self.assertEqual(journal[-1]["payload"]["client_order_id"], cid)
+        self.assertEqual(journal[-1]["payload"]["reason"], "venue_preflight_account")
+
     def test_presend_proof_rollback_or_fence_failure_keeps_reservation(self):
         class PreflightFailure(FakeVenue):
             def submit(self, order):
@@ -311,6 +328,7 @@ class RuntimePostgresTests(unittest.TestCase):
                 expected = LeaseLost if fault == "lease_loss" else RuntimeError
                 with (patch.object(self.runtime, "_transaction", before_commit),
                       patch.object(self.runtime, "_fence", fail_final_fence),
+                      self.assertNoLogs("apps.agents.runtime", level="WARNING"),
                       self.assertRaises(expected)):
                     self.runtime.dispatch_one(lease, venue)
 

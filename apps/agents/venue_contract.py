@@ -18,7 +18,13 @@ class VenueUnavailable(VenueError):
 
 
 class VenuePreflightFailed(VenueUnavailable):
-    """The trusted adapter saw a read failure before opening an order POST."""
+    """Positive proof that the current invocation attempted no order-creating request.
+
+    Every adapter MUST raise this only for a failed read before attempting any
+    order-creating request. Errors from issuing or parsing a write are ambiguous
+    unless there is separate confirmed venue evidence; do not use this exception
+    for them. The runtime may release the reservation on this proof.
+    """
 
     def __init__(self, stage: Literal["account", "asset", "clock", "position"]):
         if stage not in ("account", "asset", "clock", "position"):

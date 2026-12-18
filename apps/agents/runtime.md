@@ -350,7 +350,11 @@ existing handling. A crash, failed commit, or lost lease does not let a
 successor infer that the adapter blocked the POST. A missing broker lookup,
 including repeated 404s, is not clearance evidence for an authorized order.
 A failed position read before the POST proves only that the current invocation
-did not send; it does not resolve any earlier authorized order.
+did not send; it does not resolve any earlier authorized order. Alert on
+repeated `paper_submission_preflight_failed` worker warnings (the warning
+includes only the fixed stage), or count journal `unsent_canceled` events
+with `venue_preflight_<stage>` reasons. These events alone do not pause the
+session; a green heartbeat does not establish venue read availability.
 To roll back this version, stop the worker with the session paused, reconcile pending orders, and
 leave it paused until the older freshness behavior has been reviewed.
 

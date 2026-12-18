@@ -4,6 +4,7 @@ The venue does not share a transaction with Postgres. A durable dispatch marker
 means "may have been submitted", even if a crash happened before sending it.
 """
 
+import logging
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ from .venue_contract import (
     VenueRejected,
     VenueSubmissionExpired,
 )
+
+_LOG = logging.getLogger(__name__)
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
@@ -995,6 +998,7 @@ class PaperRuntime:
             self._audit(db, sid, "dispatch_marked", client_order_id=cid)
         # Only after the authorization commits may this invocation send.
         # Keep the session lock across the bounded request, as before.
+        preflight_stage = None
         with self._transaction() as db:
             session = self._fence(db, lease)
             current = self._find(db, sid, cid)
@@ -1016,16 +1020,22 @@ class PaperRuntime:
                 # authorization remains ambiguous unless this proof commits
                 # under the current lease in the same transaction as release.
                 self._fence(db, lease)
-                self._cancel_unsent(db, current, f"venue_preflight_{exc.stage}")
-                return None
+                preflight_stage = exc.stage
+                self._cancel_unsent(db, current, f"venue_preflight_{preflight_stage}")
             except VenueRejected:
                 reply = VenueOrder(cid, order.symbol, "rejected", ZERO)
             except VenueError:
                 self._fence(db, lease)
                 self._pause(db, sid, "dispatch_uncertain")
                 return cid
-            self._fence(db, lease)
-            self._apply(db, session, current, reply)
+            if preflight_stage is None:
+                self._fence(db, lease)
+                self._apply(db, session, current, reply)
+        if preflight_stage is not None:
+            # Alert on real read outages without publishing provider details or
+            # claiming a cancellation before its fenced transaction commits.
+            _LOG.warning("paper_submission_preflight_failed stage=%s", preflight_stage)
+            return None
         return cid
 
     def _cancel_before_send(self, db, session, row) -> bool:

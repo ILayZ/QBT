@@ -338,7 +338,7 @@ class AlpacaPaper:
         try:
             return read(*args)
         except VenueUnavailable:
-            # Only calls performed before the order POST may use this helper.
+            # This helper is called only from the read-only submission preflight.
             raise VenuePreflightFailed(stage) from None
 
     def _trade_account(self, asset_class):
@@ -391,11 +391,8 @@ class AlpacaPaper:
             raise VenueUnavailable("Inconsistent Alpaca available position")
         return available
 
-    def submit(self, order: OrderIntent) -> VenueOrder:
-        _client_id(order.client_order_id)
-        if order.side not in ("buy", "sell"):
-            raise VenueRejected("Only buy/sell limit orders are supported")
-        asset_class = _symbol(order.symbol)
+    def _submission_preflight(self, order: OrderIntent, asset_class: str) -> InstrumentRules:
+        """Read and validate order prerequisites before entering the write path."""
         _, cash = self._submission_read("account", self._trade_account, asset_class)
         rules = self._submission_read("asset", self._instrument, order.symbol, asset_class)
         rules.validate_order(order.quantity, order.limit_price)
@@ -408,6 +405,13 @@ class AlpacaPaper:
         if order.side == "sell" and order.quantity > self._submission_read(
                 "position", self.available_position, order.symbol):
             raise VenueRejected("Paper sell exceeds available long position")
+        return rules
+
+    def submit(self, order: OrderIntent) -> VenueOrder:
+        _client_id(order.client_order_id)
+        if order.side not in ("buy", "sell"):
+            raise VenueRejected("Only buy/sell limit orders are supported")
+        rules = self._submission_preflight(order, _symbol(order.symbol))
         payload = {"symbol": order.symbol, "side": order.side, "type": "limit",
                    "qty": format(order.quantity, "f"), "limit_price": format(order.limit_price, "f"),
                    "time_in_force": rules.time_in_force, "client_order_id": order.client_order_id}
