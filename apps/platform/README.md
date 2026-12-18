@@ -542,3 +542,21 @@ provider enabled.
 `QBT_LLM_STUB_FILE` is a test-only API setting. In disposable tests it
 selects a local JSON completion fixture rather than contacting a provider;
 a missing fixture disables drafting in that mode.
+
+### Platform CLI subprocess environment
+
+The API, dataset inspection and worker pass only an explicit allowlist to
+the QBT CLI. It includes executable and temporary paths, OS runtime/locale
+settings and thread controls. Only the worker injects its own per-attempt
+`QBT_PROGRESS_FILE`. Database, object-store, and model credentials are not
+passed from the parent service. CLI backtraces stay disabled even when the
+service sets `RUST_BACKTRACE`; this keeps crash diagnostics from inheriting
+the service's verbosity. The worker resolves the configured QBT executable
+to an absolute path; the child uses the allowlisted `PATH` for its own
+executable discovery. This does not isolate a process from the
+filesystem or network and does not establish a resource bound for untrusted
+parsing; D-010 must still be addressed separately before shared hosting.
+The regression scan checks direct standard-library `subprocess` calls and
+their import aliases in service code. Review indirect calls and any new
+process-launch APIs separately; `run_cli.py` deliberately uses `os.execv`
+to preserve the worker's already filtered environment.
