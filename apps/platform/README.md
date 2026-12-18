@@ -228,7 +228,12 @@ database-level tenant isolation: the API still enforces project access.
    not measure password strength; generate a strong unique value. This
    password is passed to the PostgreSQL container only and used
    for empty-volume initialization; setting it does not change existing role
-   attributes. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
+   attributes. Once the volume is initialized and `qbt` has been retired,
+   discard the original initialization password. If retaining this Compose
+   setup, supply a fresh non-default value for interpolation; the configured
+   value remains visible to Docker administrators as container environment.
+   Never use a substantive database password as an initialized-volume
+   placeholder. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
    to the corresponding role DSNs and use this invocation on every shared start
    (do not fall back to base Compose). Never commit the secrets or share the
    output of `docker compose config` with resolved credentials.
@@ -239,14 +244,19 @@ database-level tenant isolation: the API still enforces project access.
 
    API and worker start in schema-verification mode: they fail rather than
    applying migrations, accepting a newer schema, or accepting the wrong role.
-   Shared Compose also refuses startup while the bundled `qbt` role can log
-   in or has a leftover connection. For an empty shared volume, first bring
+   Both services refuse startup in verify mode while the bundled `qbt` role
+   can log in or has a leftover connection. This is a startup check, not a
+   continuous monitor. Never re-enable that role while shared services run.
+   For an empty shared volume, first bring
    up only `postgres` with the shared override (also supply the two required
    DSN placeholders for Compose interpolation). Provision and migrate before
    starting API/worker; `qbt` is initially an administrator until step 5.
    An external orchestrator can configure the same settings on each service
    (`QBT_DB_SCHEMA_MODE=verify` and the separate `DATABASE_URL` values;
-   also `QBT_SHARED_ACCESS=1` on API). The Local owner is still required; an
+   also `QBT_SHARED_ACCESS=1` on API). Neither service needs a separate opt-in
+   for this check in verify mode. Compose also sets
+   `QBT_REQUIRE_BOOTSTRAP_NOLOGIN=1` on both as an explicit assertion that
+   automatic schema migration is not allowed. The Local owner is still required; an
    existing owner also prevents accidental local-mode startup. Keep the API
    bound to loopback and terminate HTTPS at the reverse proxy. Preserve the
    `Authorization` header and project query parameter; use the same origin

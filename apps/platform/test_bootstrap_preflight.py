@@ -35,3 +35,16 @@ class BootstrapPreflightTests(unittest.TestCase):
             with patch.object(shared, "initialize") as initialize, self.assertRaisesRegex(RuntimeError, "requires"):
                 shared.initialize_runtime("qbt_worker")
         initialize.assert_not_called()
+
+    def test_auto_shared_access_checks_bootstrap_before_migrations(self):
+        with (
+            patch.dict(os.environ, {"QBT_SHARED_ACCESS": "1"}, clear=True),
+            patch.object(shared, "connect"),
+            patch.object(shared, "initialize") as initialize,
+            patch.object(shared, "require_disabled_bootstrap_login", side_effect=RuntimeError("bootstrap refused"))
+            as guard,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bootstrap refused"):
+                shared.initialize_runtime("qbt_api")
+        guard.assert_called_once()
+        initialize.assert_not_called()
