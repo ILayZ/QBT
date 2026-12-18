@@ -59,6 +59,17 @@ class ReleaseArtifactSmoke(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact artifact bytes"):
             smoke.verify(self.tar, receipt, SOURCE, "image_archive")
 
+    def test_pre_save_image_checksum_must_match_reloaded_binary(self):
+        receipt = smoke.record_image(self.tar, "sha256:" + "3" * 64, self.execute(), SOURCE)
+        checksums = self.root / "platform-checksums.txt"
+        matched = f"{smoke.sha256(self.bin)}  /usr/local/bin/qbt\n"
+        checksums.write_text(matched, encoding="utf-8")
+        smoke.verify_platform_checksum(checksums, receipt, SOURCE)
+        for text in (matched + matched, "0" * 64 + "  /usr/local/bin/qbt\n"):
+            checksums.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "executable checksum"):
+                smoke.verify_platform_checksum(checksums, receipt, SOURCE)
+
     def test_replay_must_exercise_fill_and_match_original(self):
         with self.assertRaisesRegex(ValueError, "real fill"):
             self.execute(no_fill=True)

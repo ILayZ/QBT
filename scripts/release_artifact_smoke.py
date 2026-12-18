@@ -96,9 +96,19 @@ def verify(artifact, receipt, source, kind):
         raise ValueError("smoke receipt does not match the exact artifact bytes")
 
 
+def verify_platform_checksum(checksums, receipt, source):
+    validate_receipt(receipt, source, "image_archive")
+    lines = checksums.read_text(encoding="utf-8").splitlines()
+    matching = [line for line in lines if re.fullmatch(HEX + r"  /usr/local/bin/qbt", line)]
+    if matching != [receipt["embedded_binary_sha256"] + "  /usr/local/bin/qbt"]:
+        raise ValueError("pre-save platform executable checksum differs from the smoke-tested executable")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("smoke", "record-image", "verify-binary", "verify-image"))
+    modes = ("smoke", "record-image", "verify-binary", "verify-image", "verify-platform-checksum")
+    parser.add_argument("step", choices=modes)
     parser.add_argument("--source", required=True)
     parser.add_argument("--artifact", type=Path, required=True)
     parser.add_argument("--receipt", type=Path)
@@ -114,6 +124,8 @@ def main():
         if args.image_id is None:
             parser.error("--image-id is required")
         print(json.dumps(record_image(args.artifact, args.image_id, value, args.source), sort_keys=True))
+    elif args.step == "verify-platform-checksum":
+        verify_platform_checksum(args.artifact, value, args.source)
     else:
         verify(args.artifact, value, args.source, "binary" if args.step == "verify-binary" else "image_archive")
 
