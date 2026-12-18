@@ -66,8 +66,10 @@ incomplete or invalidated family. Exit 2 means validation failed (e.g. unknown
 trial, duplicate outcome, changed plan, wrong retained digest).
 
 The report separates completion, failure and rejection counts, actual trial
-count, unique configurations, declared group count and missing trials. The
-hash alone does not establish when someone received a file, who had access,
+count, unique configurations, declared group count and missing trials.
+`screen_results_available` means the ledger records at least one completed
+trial; this command does not retrieve the evidence or verify its bytes against
+the recorded digest. The hash alone does not establish when someone received a file, who had access,
 whether extra unlogged trials were attempted, or whether the reported
 datasets have independent lineage. Retain all attempts and successive ledger
 checkpoints in a separately controlled registry.
