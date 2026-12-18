@@ -4,6 +4,7 @@ The venue does not share a transaction with Postgres. A durable dispatch marker
 means "may have been submitted", even if a crash happened before sending it.
 """
 
+import logging
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,12 +19,16 @@ from .model_gateway import MAX_RECEIPT_NANO_USD, MAX_RECEIPT_TOKENS, Failure, Re
 from .venue_contract import (
     OrderIntent,
     PaperVenue,
+    VenueAccountMismatch,
     VenueError,
     VenueOrder,
     VenueOrderReportUnusable,
+    VenuePreflightFailed,
     VenueRejected,
     VenueSubmissionExpired,
 )
+
+_LOG = logging.getLogger(__name__)
 
 OPEN = ("queued", "uncertain", "open")
 TERMINAL = ("filled", "canceled", "rejected")
@@ -604,6 +609,17 @@ class PaperRuntime:
         if changed:
             self._audit(db, sid, "paused", reason=reason)
 
+    def _quarantine_account(self, db, session) -> None:
+        if session["pause_reason"] not in _HARD_QUARANTINES:
+            self._pause(db, session["session_id"], "venue_mismatch")
+            self._audit(db, session["session_id"], "venue_account_mismatch")
+
+    def quarantine_account_mismatch(self, lease: Lease) -> None:
+        """Durably fence a positively mismatched paper account observed by the poller."""
+        with self._bounded() as db:
+            session = self._fence(db, lease)
+            self._quarantine_account(db, session)
+
     def _set_paused(self, db, session, sid: str, paused: bool) -> None:
         if type(paused) is not bool:
             raise GuardError("paused must be boolean")
@@ -864,6 +880,60 @@ class PaperRuntime:
                 counts[key] = int(counts[key])
         return counts
 
+    def model_recovery_evidence(self, session_id: str, *, limit: int = 100, after: int = 0) -> dict:
+        """Read a bounded snapshot of anomalous reservations; never authorize recovery."""
+        sid = _identifier(session_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_HISTORY_PAGE:
+            raise GuardError(f"history page size must be 1..{MAX_HISTORY_PAGE}")
+        if type(after) is not int or not 0 <= after <= (1 << 63) - 1:
+            raise GuardError("invalid journal sequence cursor")
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            checkpoint = db.execute(
+                "SELECT coalesce(max(seq), 0) AS through_seq FROM agents_journal WHERE session_id=%s", (sid,),
+            ).fetchone()["through_seq"]
+            # runtime.sql's agents_journal_model_receipt unique index permits
+            # only one receipt per (session_id, observation_id), so the join
+            # preserves the reservation sequence as a distinct page cursor.
+            rows = db.execute(
+                """
+                SELECT r.seq, r.payload->>'observation_id' AS observation_id,
+                       r.recorded_at AS reservation_recorded_at,
+                       s.seq AS receipt_seq, s.recorded_at AS receipt_recorded_at,
+                       r.payload->>'config' AS config_sha256,
+                       (r.payload->>'amount')::bigint AS reserved_nano_usd,
+                       (r.payload->>'lease_epoch')::bigint AS reservation_epoch,
+                       s.payload->>'status' AS receipt_status,
+                       (s.payload->>'estimated_nano_usd')::bigint AS estimated_nano_usd,
+                       (s.payload->>'input_tokens')::bigint AS input_tokens,
+                       (s.payload->>'output_tokens')::bigint AS output_tokens,
+                       s.payload->>'request_sha256' AS request_sha256,
+                       s.payload->>'failure' AS failure
+                FROM agents_journal AS r
+                LEFT JOIN agents_journal AS s
+                  ON s.session_id=r.session_id AND s.kind='model_receipt'
+                  AND s.payload->>'observation_id'=r.payload->>'observation_id'
+                WHERE r.session_id=%s AND r.kind='model_reserved' AND r.seq>%s
+                  AND (s.seq IS NULL OR s.payload->>'status' IN ('usage_unknown', 'unmatched', 'overage')
+                       OR s.payload->>'failure'='timeout')
+                ORDER BY r.seq LIMIT %s
+                """, (sid, after, limit + 1),
+            ).fetchall()
+        entries = rows[:limit]
+        for row in entries:
+            for key in ("reservation_recorded_at", "receipt_recorded_at"):
+                if row[key] is not None:
+                    row[key] = row[key].astimezone(timezone.utc).isoformat()
+            epoch = row["reservation_epoch"]
+            row["epoch_relation"] = (
+                "legacy" if epoch is None else "same" if epoch == session["lease_epoch"] else "different"
+            )
+        return {
+            "session": sid, "lease_epoch": session["lease_epoch"], "paused": session["paused"],
+            "journal_through_seq": checkpoint, "entries": entries,
+            "next_after": entries[-1]["seq"] if len(rows) > limit else None,
+        }
+
     def observation_seen(self, session_id: str, observation_id: str) -> bool:
         with self._bounded(snapshot=True) as db:
             return self._decision(db, _identifier(session_id), _identifier(observation_id)) is not None
@@ -994,6 +1064,7 @@ class PaperRuntime:
             self._audit(db, sid, "dispatch_marked", client_order_id=cid)
         # Only after the authorization commits may this invocation send.
         # Keep the session lock across the bounded request, as before.
+        preflight_stage = None
         with self._transaction() as db:
             session = self._fence(db, lease)
             current = self._find(db, sid, cid)
@@ -1010,14 +1081,35 @@ class PaperRuntime:
                 self._fence(db, lease)
                 self._cancel_unsent(db, current, "submission_deadline_expired")
                 return None
+            except VenueAccountMismatch:
+                # The adapter's pinned account read proved no submit was
+                # attempted. Quarantine and release only this unsent order,
+                # together under the same lease and transaction.
+                session = self._fence(db, lease)
+                self._quarantine_account(db, session)
+                self._cancel_unsent(db, current, "venue_account_mismatch")
+                return None
+            except VenuePreflightFailed as exc:
+                # The adapter positively located the failure before POST. The
+                # authorization remains ambiguous unless this proof commits
+                # under the current lease in the same transaction as release.
+                self._fence(db, lease)
+                preflight_stage = exc.stage
+                self._cancel_unsent(db, current, f"venue_preflight_{preflight_stage}")
             except VenueRejected:
                 reply = VenueOrder(cid, order.symbol, "rejected", ZERO)
             except VenueError:
                 self._fence(db, lease)
                 self._pause(db, sid, "dispatch_uncertain")
                 return cid
-            self._fence(db, lease)
-            self._apply(db, session, current, reply)
+            if preflight_stage is None:
+                self._fence(db, lease)
+                self._apply(db, session, current, reply)
+        if preflight_stage is not None:
+            # Alert on real read outages without publishing provider details or
+            # claiming a cancellation before its fenced transaction commits.
+            _LOG.warning("paper_submission_preflight_failed stage=%s", preflight_stage)
+            return None
         return cid
 
     def _cancel_before_send(self, db, session, row) -> bool:
@@ -1161,6 +1253,10 @@ class PaperRuntime:
         sid, cid = row["session_id"], row["client_id"]
         try:
             found = venue.lookup(cid, session["config"]["symbol"]) is not None
+        except VenueAccountMismatch:
+            session = self._fence(db, lease)
+            self._quarantine_account(db, session)
+            return "venue_mismatch"
         except VenueOrderReportUnusable:
             # The pinned account returned the watched ID. Its other fields
             # need not be usable to contradict a never-authorized resolution.
@@ -1189,6 +1285,12 @@ class PaperRuntime:
         failure = "lookup_missing"
         try:
             reply = venue.lookup(cid, session["config"]["symbol"])
+        except VenueAccountMismatch:
+            session = self._fence(db, lease)
+            self._quarantine_account(db, session)
+            db.execute("UPDATE agents_order SET reconcile_needed=true WHERE session_id=%s AND client_id=%s",
+                       (sid, cid))
+            return False, "venue_mismatch"
         except VenueError:
             reply = None
             failure = "lookup_unavailable"
@@ -1310,6 +1412,10 @@ class PaperRuntime:
                 return CancelResult(row["state"], "unconfirmed")
             try:
                 reply = venue.cancel(cid, session["config"]["symbol"])
+            except VenueAccountMismatch:
+                session = self._fence(db, lease)
+                self._quarantine_account(db, session)
+                return CancelResult(row["state"], "unconfirmed")
             except VenueError:
                 self._fence(db, lease)
                 self._pause_cancel_pending(db, sid)

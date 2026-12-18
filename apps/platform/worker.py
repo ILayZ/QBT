@@ -18,6 +18,7 @@ from psycopg.errors import QueryCanceled
 from psycopg.types.json import Jsonb
 
 import object_storage as storage
+from cli_environment import cli_environment
 from shared import (
     ARTIFACTS,
     BINARY,
@@ -298,8 +299,9 @@ def execute_cli(run, settings, cmd, progress_path, deadline, renew_timeout):
         launch = [sys.executable, str(launcher), str(os.getpid()), *cmd]
 
     last_progress = None
-    env = {**os.environ, "QBT_PROGRESS_FILE": str(progress_path)}
-    with subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env) as proc:
+    with subprocess.Popen(
+        launch, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=cli_environment(progress_path=progress_path),
+    ) as proc:
         # A blocked database connection must not extend the subprocess timeout.
         alarm = Timer(max(0, deadline - time.monotonic()), proc.kill)
         alarm.daemon = True

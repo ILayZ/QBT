@@ -18,8 +18,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .venue_contract import (
     OrderIntent,
+    VenueAccountMismatch,
     VenueOrder,
     VenueOrderReportUnusable,
+    VenuePreflightFailed,
     VenueRejected,
     VenueSubmissionExpired,
     VenueUnavailable,
@@ -329,21 +331,29 @@ class AlpacaPaper:
         if not isinstance(ident, str) or not _VENUE_ID.fullmatch(ident):
             raise VenueUnavailable("Missing paper account identity")
         if self.paper_account_id is not None and ident != self.paper_account_id:
-            raise VenueUnavailable("Paper account identity mismatch")
+            raise VenueAccountMismatch("Paper account identity mismatch")
         return account
 
-    def probe(self, symbol: str) -> PaperCapabilities:
-        asset_class = _symbol(symbol)
+    @staticmethod
+    def _submission_read(stage, read, *args):
+        try:
+            return read(*args)
+        except VenueAccountMismatch:
+            raise
+        except VenueUnavailable:
+            # This helper is called only from the read-only submission preflight.
+            raise VenuePreflightFailed(stage) from None
+
+    def _trade_account(self, asset_class):
         account = self._account()
         if (account.get("status") != "ACTIVE" or account.get("currency") != "USD" or
                 account.get("account_blocked") is not False or account.get("trading_blocked") is not False or
                 account.get("trade_suspended_by_user", False) is not False or
                 (asset_class == "crypto" and account.get("crypto_status") != "ACTIVE")):
             raise VenueRejected("Paper account is not permitted to trade this asset")
-        ident = account.get("id")
-        if not isinstance(ident, str) or not _VENUE_ID.fullmatch(ident):
-            raise VenueUnavailable("Missing paper account identity")
-        cash = _decimal(account.get("cash"))
+        return account["id"], _decimal(account.get("cash"))
+
+    def _instrument(self, symbol, asset_class):
         asset = self._api("GET", "/v2/assets/" + quote(symbol, safe=""))
         if (not _symbol_matches(asset.get("symbol"), symbol) or asset.get("class") != asset_class or
                 asset.get("tradable") is not True or asset.get("status") != "active"):
@@ -355,7 +365,12 @@ class AlpacaPaper:
         else:
             # Whole-share regular-session equity orders only in the common MVP.
             rules = InstrumentRules(symbol, asset_class, Decimal(1), Decimal(1), None, "day")
-        return PaperCapabilities(ident, cash, rules)
+        return rules
+
+    def probe(self, symbol: str) -> PaperCapabilities:
+        asset_class = _symbol(symbol)
+        ident, cash = self._trade_account(asset_class)
+        return PaperCapabilities(ident, cash, self._instrument(symbol, asset_class))
 
     def equity_market_open(self) -> bool:
         clock = self._api("GET", "/v2/clock")
@@ -379,21 +394,27 @@ class AlpacaPaper:
             raise VenueUnavailable("Inconsistent Alpaca available position")
         return available
 
+    def _submission_preflight(self, order: OrderIntent, asset_class: str) -> InstrumentRules:
+        """Read and validate order prerequisites before entering the write path."""
+        _, cash = self._submission_read("account", self._trade_account, asset_class)
+        rules = self._submission_read("asset", self._instrument, order.symbol, asset_class)
+        rules.validate_order(order.quantity, order.limit_price)
+        if asset_class == "us_equity" and not self._submission_read("clock", self.equity_market_open):
+            raise VenueRejected("US equity regular session is closed")
+        with localcontext() as context:
+            context.prec = 64
+            if order.side == "buy" and order.quantity * order.limit_price > cash:
+                raise VenueRejected("Paper cash, not margin buying power, limits purchases")
+        if order.side == "sell" and order.quantity > self._submission_read(
+                "position", self.available_position, order.symbol):
+            raise VenueRejected("Paper sell exceeds available long position")
+        return rules
+
     def submit(self, order: OrderIntent) -> VenueOrder:
         _client_id(order.client_order_id)
         if order.side not in ("buy", "sell"):
             raise VenueRejected("Only buy/sell limit orders are supported")
-        capability = self.probe(order.symbol)
-        rules = capability.rules
-        rules.validate_order(order.quantity, order.limit_price)
-        if rules.asset_class == "us_equity" and not self.equity_market_open():
-            raise VenueRejected("US equity regular session is closed")
-        with localcontext() as context:
-            context.prec = 64
-            if order.side == "buy" and order.quantity * order.limit_price > capability.cash:
-                raise VenueRejected("Paper cash, not margin buying power, limits purchases")
-        if order.side == "sell" and order.quantity > self.available_position(order.symbol):
-            raise VenueRejected("Paper sell exceeds available long position")
+        rules = self._submission_preflight(order, _symbol(order.symbol))
         payload = {"symbol": order.symbol, "side": order.side, "type": "limit",
                    "qty": format(order.quantity, "f"), "limit_price": format(order.limit_price, "f"),
                    "time_in_force": rules.time_in_force, "client_order_id": order.client_order_id}

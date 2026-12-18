@@ -77,3 +77,26 @@ def test_failure_output_is_redacted(monkeypatch):
     with patch.object(subprocess, "run", return_value=failed), pytest.raises(RuntimeError) as error:
         check.run("docker", "compose", "run")
     assert "s3cr3t" not in str(error.value) and "[redacted]" in str(error.value)
+
+
+def test_bootstrap_cleanup_waits_and_checks_only_fixture_role(monkeypatch):
+    queries = []
+
+    def sql(query, *, role):
+        assert role == check.FIXTURE_ADMIN
+        queries.append(query)
+        return "t\n" if "pg_terminate_backend" in query else "0\n"
+
+    monkeypatch.setattr(check, "admin_sql", sql)
+    check.close_bootstrap_sessions()
+    assert len(queries) == 2
+    assert "pg_terminate_backend(pid, 5000)" in queries[0]
+    assert all("usename = 'qbt'" in query for query in queries)
+    assert queries[0].split(" FROM ", 1)[1] == queries[1].split(" FROM ", 1)[1]
+    assert "NOT (backend_type = 'logical replication launcher' AND datid IS NULL)" in queries[0]
+
+
+def test_bootstrap_cleanup_rejects_remaining_session(monkeypatch):
+    monkeypatch.setattr(check, "admin_sql", lambda *args, **kwargs: "1\n")
+    with pytest.raises(AssertionError, match="still has active sessions"):
+        check.close_bootstrap_sessions()
