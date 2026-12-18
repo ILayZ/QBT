@@ -38,7 +38,8 @@ requests, and includes the required write header. Authenticated connections
 require HTTPS unless the URL is loopback HTTP (`localhost`, `127.0.0.1`, or
 `[::1]`). Authenticated loopback HTTP ignores environment proxies. For an
 explicitly trusted legacy setup only, `allow_insecure=True` allows non-loopback
-HTTP and sends credentials in cleartext. Prefer HTTPS. Unauthenticated local
+HTTP and sends credentials in cleartext. The opt-in does not allow other URL
+schemes or relative URLs for authenticated requests. Prefer HTTPS. Unauthenticated local
 quickstarts are unchanged. For raw dataset bytes, pass `format="csv"` or
 `format="parquet"`.
 

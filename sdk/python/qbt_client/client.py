@@ -85,10 +85,14 @@ class Client:
             raise ValueError("retries and backoff must be nonnegative")
         self._shared = account_id is not None
         url = httpx.URL(base_url)
-        authenticated_http = (self._shared or bool(url.userinfo)) and url.scheme == "http"
-        if authenticated_http and url.host not in _LOOPBACK_HOSTS and allow_insecure is not True:
-            raise ValueError("Credentials require HTTPS for non-loopback hosts; "
-                             "allow_insecure=True explicitly permits cleartext")
+        authenticated = self._shared or bool(url.userinfo)
+        loopback_http = url.scheme == "http" and url.host in _LOOPBACK_HOSTS
+        if authenticated:
+            if url.scheme not in {"https", "http"} or not url.host:
+                raise ValueError("Credentials require an absolute HTTPS or HTTP base URL")
+            if url.scheme == "http" and not loopback_http and allow_insecure is not True:
+                raise ValueError("Credentials require HTTPS for non-loopback hosts; "
+                                 "allow_insecure=True explicitly permits cleartext HTTP")
         self._project = project
         self._retries = retries
         self._backoff = backoff
@@ -98,7 +102,7 @@ class Client:
         self._http = httpx.Client(
             base_url=url, timeout=timeout, transport=transport,
             # Keep credentialed loopback HTTP local even if an ambient proxy is configured.
-            trust_env=not (authenticated_http and url.host in _LOOPBACK_HOSTS),
+            trust_env=not (authenticated and loopback_http),
             auth=(str(account_id), token) if self._shared else None,
         )
 

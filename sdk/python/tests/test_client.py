@@ -100,20 +100,35 @@ def test_authenticated_transport_policy():
     transport = httpx.MockTransport(respond)
     credentials = {"account_id": "test-account", "token": "test-fixture", "transport": transport}
     with patch("qbt_client.client.httpx.Client") as constructor:
-        for url in ("http://example.test", "http://localhost.example.test"):
+        for url in (
+            "http://example.test",
+            "HTTP://LOCALHOST.EXAMPLE.TEST",
+            "ws://example.test",
+            "wss://example.test",
+            "custom://example.test",
+            "example.test",
+            "https:/no-authority",
+        ):
             error = raises(ValueError, lambda url=url: Client(url, **credentials))
             assert "HTTPS" in str(error) and "test-fixture" not in str(error)
         raises(ValueError, lambda: Client("http://example.test", **credentials, allow_insecure="false"))
-        raises(ValueError, lambda: Client("http://test-account:test-fixture@example.test", transport=transport))
+        for url in (
+            "http://test-account:test-fixture@example.test",
+            "ws://test-account:test-fixture@example.test",
+        ):
+            error = raises(ValueError, lambda url=url: Client(url, transport=transport))
+            assert "test-fixture" not in str(error)
+        # The legacy opt-in permits HTTP, not arbitrary credentialed schemes.
+        raises(ValueError, lambda: Client("custom://example.test", **credentials, allow_insecure=True))
         constructor.assert_not_called()
 
     http_client = httpx.Client
     with patch("qbt_client.client.httpx.Client", wraps=http_client) as constructor:
-        for url in ("http://localhost:8765", "http://127.0.0.1:8765", "http://[::1]:8765"):
+        for url in ("HTTP://LOCALHOST:8765", "http://127.0.0.1:8765", "http://[::1]:8765"):
             with Client(url, **credentials) as client:
                 client.run_options()
             assert constructor.call_args.kwargs["trust_env"] is False
-        with Client("https://example.test", **credentials) as client:
+        with Client("HTTPS://EXAMPLE.TEST", **credentials) as client:
             client.run_options()
         assert constructor.call_args.kwargs["trust_env"] is True
 
