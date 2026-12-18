@@ -374,7 +374,7 @@ Compare the restored counts against the expected snapshot before relying on a ba
 
 ## Upgrade
 
-Before upgrading QBT, stop the API with `docker compose stop api` to close submissions. Let the old worker finish queued and running jobs. Check for those jobs with:
+Before upgrading QBT, stop the API with `docker compose stop api` to close submissions. Let the old worker finish queued and running jobs. For local Compose only, check for those jobs with:
 
 ```bash
 docker compose exec -T postgres psql -U qbt -d qbt \
@@ -382,6 +382,20 @@ docker compose exec -T postgres psql -U qbt -d qbt \
 ```
 
 Then stop the worker with `docker compose stop worker`, take a backup, and run the startup command from the new checkout under the same project name. Workers claim jobs for their exact CLI build, so incomplete jobs may need the previous image to finish. In local mode, both services apply the numbered schema migrations on startup in `migrations.py` that are not yet recorded in `qbt_schema_migrations`, under a PostgreSQL advisory lock, preserving existing runs. Migration 8 validates existing run states and builds the worker claim index with ordinary `CREATE INDEX` inside the migration transaction. Writes to `qbt_runs` wait until the transaction commits. For a release with schema changes, rehearse its upgrade on a restored copy and follow that release's migration instructions. Changing the PostgreSQL major version requires a separate database upgrade or dump and restore. In shared Compose, run the matching new image’s one-off `migrate_shared_db.py` against the backup rehearsal, then against the stopped deployment, before starting the new API and worker. Do not rerun role provisioning on an in-place upgrade.
+
+For shared deployments, use the same read-only queue query through a verified,
+separately secured PostgreSQL administrator, not the retired `qbt` login. Use
+your normal shared Compose invocation, including the shared override.
+
+**Required before restarting an existing shared deployment:** API and worker in
+`QBT_DB_SCHEMA_MODE=verify` now refuse to start if the bundled `qbt` role can log
+in or has a leftover session. This applies to custom orchestrators as well as
+Compose. After draining and backing up, verify the alternative admin access;
+then follow step 5 of [shared role provisioning](#provision-database-roles-for-shared-compose)
+to retire the bootstrap login and close its remaining sessions. If it is
+already retired and has no sessions, there is nothing to rotate or reprovision.
+Do not start the new services until those checks pass. The local quickstart is
+not affected.
 
 For shared service, follow the [recovery rehearsal and digest rollback runbook](../../docs/shared-recovery.md).
 
