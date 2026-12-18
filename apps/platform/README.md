@@ -224,7 +224,9 @@ database-level tenant isolation: the API still enforces project access.
    change to rotate an initialized database, and do not re-enable the old role
    as a fallback for API or worker access.
 6. Set `QBT_SHARED_DB_INIT_PASSWORD` to a non-default generated value from
-   private secrets. This is passed to the PostgreSQL container only and used
+   private secrets. Startup refuses the bundled `qbt-local` value but does
+   not measure password strength; generate a strong unique value. This
+   password is passed to the PostgreSQL container only and used
    for empty-volume initialization; setting it does not change existing role
    attributes. Set `QBT_API_DATABASE_URL` and `QBT_WORKER_DATABASE_URL` from private secrets
    to the corresponding role DSNs and use this invocation on every shared start

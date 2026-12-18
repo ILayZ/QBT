@@ -170,13 +170,14 @@ def provision_roles():
 def close_bootstrap_sessions():
     # Keep the application guard strict: explicitly close any old fixture
     # connections, and wait for them to disappear before starting services.
-    admin_sql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
-              "WHERE usename = 'qbt' AND backend_type = 'client backend';", role=FIXTURE_ADMIN)
-    remaining = admin_sql(
-        "SELECT count(*) FROM pg_stat_activity WHERE usename = 'qbt' "
-        "AND NOT (backend_type = 'logical replication launcher' AND datid IS NULL);",
-        role=FIXTURE_ADMIN,
+    # Match the startup guard, including non-client backends, but never
+    # terminate the cluster's internal logical replication launcher.
+    bootstrap_sessions = (
+        "FROM pg_stat_activity WHERE usename = 'qbt' "
+        "AND NOT (backend_type = 'logical replication launcher' AND datid IS NULL)"
     )
+    admin_sql(f"SELECT pg_terminate_backend(pid, 5000) {bootstrap_sessions};", role=FIXTURE_ADMIN)
+    remaining = admin_sql(f"SELECT count(*) {bootstrap_sessions};", role=FIXTURE_ADMIN)
     assert remaining.strip() == "0", "Bootstrap role still has active sessions after retirement"
 
 

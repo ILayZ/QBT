@@ -92,6 +92,8 @@ def test_bootstrap_cleanup_waits_and_checks_only_fixture_role(monkeypatch):
     assert len(queries) == 2
     assert "pg_terminate_backend(pid, 5000)" in queries[0]
     assert all("usename = 'qbt'" in query for query in queries)
+    assert queries[0].split(" FROM ", 1)[1] == queries[1].split(" FROM ", 1)[1]
+    assert "NOT (backend_type = 'logical replication launcher' AND datid IS NULL)" in queries[0]
 
 
 def test_bootstrap_cleanup_rejects_remaining_session(monkeypatch):
