@@ -60,7 +60,9 @@ class LabFamilyTest(unittest.TestCase):
     def test_declared_early_peek_invalidates_even_complete_ledger(self):
         plan, ledger, pin = fixture()
         ledger["invalidation"] = {"reason": "early_holdout_access", "evidence_sha256": "f" * 64}
-        self.assertEqual(review(plan, ledger, pin)["status"], "invalidated")
+        report = review(plan, ledger, pin)
+        self.assertEqual(report["status"], "invalidated")
+        self.assertFalse(report["screen_results_available"])
 
     def test_changed_plan_rejected_even_with_rewritten_ledger(self):
         plan, ledger, pin = fixture()
@@ -79,6 +81,56 @@ class LabFamilyTest(unittest.TestCase):
         ledger["plan_sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "does not match"):
             review(plan, ledger, pin)
+
+    def test_checkpoint_retains_prior_outcomes_and_invalidation(self):
+        plan, ledger, pin = fixture()
+        previous = copy.deepcopy(ledger)
+        previous["screening_outcomes"].pop()
+        previous_pin = digest(canonical(previous))
+        with self.assertRaisesRegex(ValueError, "must be supplied together"):
+            review(plan, ledger, pin, previous_ledger=previous)
+        with self.assertRaisesRegex(ValueError, "operator-supplied digest"):
+            review(plan, ledger, pin, previous_ledger=previous, previous_pin="f" * 64)
+        report = review(plan, ledger, pin, previous_ledger=previous, previous_pin=previous_pin)
+        self.assertTrue(report["ledger_continuity_checked"])
+        self.assertEqual(report["previous_ledger_sha256"], previous_pin)
+        for mutation in (lambda rows: rows.pop(0), lambda rows: rows[0].update(outcome="rejected")):
+            rewritten = copy.deepcopy(ledger)
+            mutation(rewritten["screening_outcomes"])
+            with self.assertRaisesRegex(ValueError, "outcomes cannot be removed or changed"):
+                review(plan, rewritten, pin, previous_ledger=previous, previous_pin=previous_pin)
+        previous["invalidation"] = {"reason": "unregistered_search", "evidence_sha256": "a" * 64}
+        with self.assertRaisesRegex(ValueError, "invalidation cannot be cleared"):
+            review(plan, ledger, pin, previous_ledger=previous, previous_pin=digest(canonical(previous)))
+
+    def test_report_flags_shared_evidence_and_unverified_sources(self):
+        plan, ledger, pin = fixture()
+        ledger["screening_outcomes"][1]["evidence_sha256"] = ledger["screening_outcomes"][0]["evidence_sha256"]
+        report = review(plan, ledger, pin)
+        self.assertEqual(report["unique_evidence_digests"], 2)
+        self.assertEqual(report["reused_evidence_digest_references"], 1)
+        self.assertEqual(report["pin_source"], "operator_supplied")
+        self.assertFalse(report["preregistration_binding_verified"])
+        self.assertFalse(report["trial_evidence_verified"])
+        self.assertFalse(report["ledger_continuity_checked"])
+        reordered = dict(reversed(list(ledger.items())))
+        self.assertEqual(review(plan, reordered, pin)["ledger_sha256"], report["ledger_sha256"])
+
+    def test_invalid_reason_digest_and_pin_fail_closed(self):
+        plan, ledger, pin = fixture()
+        for bad in (pin.upper(), "not-a-digest"):
+            with self.assertRaisesRegex(ValueError, "independently retained"):
+                review(plan, ledger, bad)
+        for reason, evidence in (("invented", "a" * 64), ("unregistered_search", "invalid")):
+            ledger["invalidation"] = {"reason": reason, "evidence_sha256": evidence}
+            with self.assertRaisesRegex(ValueError, "invalid invalidation"):
+                review(plan, ledger, pin)
+
+    def test_adjacent_windows_are_allowed(self):
+        plan, _, _ = fixture()
+        plan["windows"]["validation"][0] = 40
+        plan["windows"]["final"][0] = 80
+        validate_plan(plan)
 
     def test_overlap_invalid_seed_duplicate_id_and_extra_fields_rejected(self):
         plan, _, _ = fixture()
@@ -114,6 +166,10 @@ class LabFamilyTest(unittest.TestCase):
             self.assertEqual(subprocess.run(args, capture_output=True, check=False).returncode, 3)
             log_path.write_text('{"schema":"qbt-lab-family-ledger-v1","schema":"duplicate"}')
             self.assertEqual(subprocess.run(args, capture_output=True, check=False).returncode, 2)
+            plan["trials"] = []
+            plan_path.write_text(json.dumps(plan))
+            rejected = subprocess.run([*command, "freeze", "--plan", str(plan_path)], capture_output=True)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b""))
 
 
 if __name__ == "__main__":

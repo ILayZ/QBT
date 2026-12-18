@@ -35,7 +35,7 @@ sha256sum frozen-family.json
 
 Record the **digest and the exact frozen bytes outside the researcher's
 control** before screening. For a #280 review, the existing independent
-preregistration workflow can bind this family digest in its assumptions
+preregistration workflow can manually record this family digest in its assumptions
 file. This CLI does not create, timestamp, sign, or replace those receipts.
 
 ## Account for screening
@@ -65,11 +65,26 @@ successfully or eligible for promotion. Exit 3 means the report records an
 incomplete or invalidated family. Exit 2 means validation failed (e.g. unknown
 trial, duplicate outcome, changed plan, wrong retained digest).
 
+The plan pin is operator-supplied. Neither this command nor `lab_prereg`
+verifies an automated binding from a preregistration artifact to this family.
+The report explicitly marks this as unverified. For a subsequent checkpoint,
+also pass `--previous-ledger prior.json --expected-previous-ledger-sha256 DIGEST`
+using the independently retained prior digest. The review checks the same
+plan, preserves all prior outcomes, and cannot clear or change a prior
+invalidation. Without both arguments no continuity is checked. A local
+comparison proves continuity only against that supplied checkpoint, not that
+the checkpoint is authentic, latest, or complete. Preserve an unregistered
+attempt's details in the `invalidation.evidence_sha256` evidence; the offending
+trial does not belong in the registered outcomes list.
+
 The report separates completion, failure and rejection counts, actual trial
 count, unique configurations, declared group count and missing trials.
 `screen_results_available` means the ledger records at least one completed
-trial; this command does not retrieve the evidence or verify its bytes against
-the recorded digest. The hash alone does not establish when someone received a file, who had access,
+trial in a family not marked invalidated. It is not approval for holdout access
+or promotion. The report counts distinct evidence digests and reused
+references but does not retrieve the bytes, verify candidate/seed identity or
+rule out reuse. Identical bytes can legitimately produce the same digest;
+distinct digests alone do not prove separate runs. The hash alone does not establish when someone received a file, who had access,
 whether extra unlogged trials were attempted, or whether the reported
 datasets have independent lineage. Retain all attempts and successive ledger
 checkpoints in a separately controlled registry.

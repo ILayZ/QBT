@@ -88,7 +88,10 @@ def validate_plan(plan: dict[str, Any]) -> None:
         seen.add(name)
 
 
-def review(plan: dict[str, Any], ledger: dict[str, Any], pin: str) -> dict[str, Any]:
+def review(
+    plan: dict[str, Any], ledger: dict[str, Any], pin: str, *,
+    previous_ledger: dict[str, Any] | None = None, previous_pin: str | None = None,
+) -> dict[str, Any]:
     validate_plan(plan)
     actual = digest(canonical(plan))
     if not hex_digest(pin) or pin != actual:
@@ -106,7 +109,8 @@ def review(plan: dict[str, Any], ledger: dict[str, Any], pin: str) -> dict[str, 
         raise ValueError("invalid screening outcome list")
     planned = {trial["trial"]: trial for trial in plan["trials"]}
     counts: Counter[str] = Counter()
-    seen: set[str] = set()
+    seen: dict[str, dict[str, Any]] = {}
+    evidence_digests: set[str] = set()
     for item in outcomes:
         fields(item, ("trial", "outcome", "evidence_sha256"), "screening outcome")
         name = item["trial"]
@@ -115,14 +119,33 @@ def review(plan: dict[str, Any], ledger: dict[str, Any], pin: str) -> dict[str, 
         if item["outcome"] not in OUTCOMES or not hex_digest(item["evidence_sha256"]):
             raise ValueError("invalid screening outcome or evidence digest")
         counts[item["outcome"]] += 1
-        seen.add(name)
-    pending = sorted(planned.keys() - seen)
+        seen[name] = item
+        evidence_digests.add(item["evidence_sha256"])
+    if (previous_ledger is None) != (previous_pin is None):
+        raise ValueError("previous ledger and its expected digest must be supplied together")
+    if previous_ledger is not None:
+        if not hex_digest(previous_pin) or digest(canonical(previous_ledger)) != previous_pin:
+            raise ValueError("previous ledger does not match the operator-supplied digest")
+        # Validate that the pinned checkpoint is for this exact plan.
+        review(plan, previous_ledger, pin)
+        if previous_ledger["invalidation"] is not None and invalidation != previous_ledger["invalidation"]:
+            raise ValueError("a prior invalidation cannot be cleared or changed")
+        if any(seen.get(item["trial"]) != item for item in previous_ledger["screening_outcomes"]):
+            raise ValueError("prior screening outcomes cannot be removed or changed")
+    pending = sorted(planned.keys() - seen.keys())
     status = "invalidated" if invalidation else "incomplete" if pending else "screening_accounted"
     return {
         "schema": REPORT,
         "family": plan["family"],
         "plan_sha256": actual,
+        "pin_source": "operator_supplied",
+        "preregistration_binding_verified": False,
         "ledger_sha256": digest(canonical(ledger)),
+        "previous_ledger_sha256": previous_pin,
+        "ledger_continuity_checked": previous_ledger is not None,
+        "unique_evidence_digests": len(evidence_digests),
+        "reused_evidence_digest_references": len(outcomes) - len(evidence_digests),
+        "trial_evidence_verified": False,
         "status": status,
         "planned_trials": len(planned),
         "unique_candidate_digests": len({trial["candidate_sha256"] for trial in planned.values()}),
@@ -133,7 +156,7 @@ def review(plan: dict[str, Any], ledger: dict[str, Any], pin: str) -> dict[str, 
         "invalidation": invalidation,
         "holdout_access_verified": False,
         "selection_adjusted_status": "not_computed",
-        "screen_results_available": counts["completed"] > 0,
+        "screen_results_available": counts["completed"] > 0 and invalidation is None,
         "promotion_authorized": False,
     }
 
@@ -147,6 +170,8 @@ def main() -> int:
         if name == "review":
             mode.add_argument("--ledger", type=Path, required=True)
             mode.add_argument("--expected-plan-sha256", required=True)
+            mode.add_argument("--previous-ledger", type=Path)
+            mode.add_argument("--expected-previous-ledger-sha256")
     args = parser.parse_args()
     try:
         frozen = read(args.plan)
@@ -154,7 +179,11 @@ def main() -> int:
             validate_plan(frozen)
             sys.stdout.buffer.write(canonical(frozen))
             return 0
-        result = review(frozen, read(args.ledger), args.expected_plan_sha256)
+        previous = read(args.previous_ledger) if args.previous_ledger is not None else None
+        result = review(
+            frozen, read(args.ledger), args.expected_plan_sha256,
+            previous_ledger=previous, previous_pin=args.expected_previous_ledger_sha256,
+        )
         sys.stdout.buffer.write(canonical(result))
         return 0 if result["status"] == "screening_accounted" else 3
     except (OSError, ValueError, RecursionError) as exc:
