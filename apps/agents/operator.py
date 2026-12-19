@@ -169,6 +169,16 @@ def main(argv: list[str] | None = None) -> int:
         if retryable is None:
             print(f"paper operator: {type(error).__name__}; no successful action confirmed", file=sys.stderr)
             return 2
+        if args.action == "pause":
+            # Never include a paused flag here: a failed request did not confirm
+            # the durable state, and another operator could have changed it.
+            print(json.dumps({
+                "session": args.session, "action": "pause", "outcome": "unconfirmed",
+                "reason": retryable.reason, "retryable": True,
+            }))
+            print(f"paper operator: {retryable.error_class}; pause unconfirmed; "
+                  "check status before retrying", file=sys.stderr)
+            return EXIT_RETRYABLE
         # Lock wait, statement timeout or connection failure: the failed step
         # confirmed nothing. Retry; for a cancel, reconcile before retrying.
         print(f"paper operator: {retryable.error_class} ({retryable.reason}, retryable); "

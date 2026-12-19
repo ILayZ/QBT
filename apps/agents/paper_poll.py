@@ -298,7 +298,7 @@ def main() -> None:
         parser.exit(EXIT_CONFIG, "Paper polling requires a PostgreSQL connection configuration.\n")
     try:
         runtime = make_poll_runtime(dsn)
-        session = runtime.status(args.session)
+        session = runtime.active_status(args.session)
         if not {"consecutive_failures", "worker_active"} <= session.keys():
             # Upgrade an existing dedicated database before opening any provider clients.
             runtime.initialize()
