@@ -51,7 +51,9 @@ jobs:
         run: python -m unittest discover -s scripts -p 'test_bench_*.py'
 
       - name: Rehearse release publication offline
-        run: python -m unittest discover -s scripts -p 'test_release_publication.py'
+        run: |
+          python -m unittest discover -s scripts -p 'test_release_publication.py'
+          python -m unittest discover -s scripts -p 'test_release_ci_gate.py'
 
       - name: Test Exact Repeat image evidence offline
         run: |
@@ -129,6 +131,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Assert checkout ${{ github.sha }}
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
