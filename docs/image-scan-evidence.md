@@ -77,3 +77,33 @@ full digest and source SHA, and actual UTC times; the following is schematic:
   evidence freshness independent of declared dates, or whether the next
   patched release is known. A competent maintainer must verify those facts.
   The command does not query any network, scan an image, or publish a release.
+
+## Exact OCI candidate verification (preflight helper, not a publication gate)
+
+After the packaged-byte CLI smoke, retain its tested config ID and prepare a
+single-platform OCI archive. Stage the official pinned Linux AMD64 Grype
+binary and a current cache from the trusted advisory database source.
+
+```bash
+python3 scripts/release_oci_candidate.py \
+  --archive "$archive" --tested-config "$smoke_image_id" --source "$release_commit" \
+  --grype "$grype" --database-cache "$db_cache" --report-out "$report" > candidate.json
+```
+
+The helper copies the bounded archive into a private temporary directory,
+validates its manifests, stored layers and decoded layer digests, and runs
+the pinned Grype binary directly on those staged OCI bytes. It checks the
+archive hash again after scanning. The original source path and any supplied
+SBOM are not scanner inputs. The optional `--sbom` input is explicitly
+non-authoritative diagnostic inventory, not proof of package coverage.
+Archive size is capped at 4 GiB, with 2 GiB decoded per layer and 6 GiB per
+image. Keep raw reports private until reviewed for sharing.
+
+Missing, stale, filtered, suppressed, unrated or High/Critical results block.
+This local helper does not establish trusted runner custody, advisory cache
+provenance, or independent approval. It always reports
+`"promotion_allowed": false`. There is no OCI publishing helper or OCI write
+path in this PR. Do not wire or enable one until #343 has a trusted hosted
+scanner, authenticated scan/approval and immutable artifact handoff, current
+receipt revalidation, and serialized digest-preserving registry publication
+with readback. The existing release path is unchanged by the OCI rehearsal.
