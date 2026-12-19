@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, Inexact, localcontext
+from enum import StrEnum
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -55,6 +56,17 @@ ZERO = Decimal(0)
 MAX_DECIMAL = Decimal("999999999999999999")
 SCALE = -12
 _HARD_QUARANTINES = {"venue_mismatch", "dispatch_evidence_mismatch"}
+
+
+class ModelStopReason(StrEnum):
+    """Sanitized evidence of why persistent model calls cannot continue."""
+
+    OVERAGE = "overage"
+    TIMEOUT_USAGE_UNKNOWN = "timeout_usage_unknown"
+    UNRESOLVED_PRIOR_EPOCH = "unresolved_prior_epoch"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+
 _MODEL_PREFLIGHT_FAILURES = {
     Failure.INVALID_OBSERVATION, Failure.REQUEST_TOO_LARGE, Failure.BUDGET_EXHAUSTED, Failure.BUSY,
 }
@@ -554,7 +566,8 @@ class PaperRuntime:
                 orders = orders[:limit]
                 page = {"next_after": orders[-1]["client_id"] if more else None}
             active = db.execute(_OLDEST_ACTIVE_SQL, (session["db_now"], sid)).fetchone()
-            return {**session, "orders": orders, "oldest_active_order": active, **page}
+            return {**session, "orders": orders, "oldest_active_order": active, **page,
+                    "model_stop_reason": self._reported_model_stop(db, sid, session["lease_epoch"])}
 
     def active_status(self, session_id: str) -> dict:
         """Session state and only its active (queued, uncertain, open) orders.
@@ -734,6 +747,15 @@ class PaperRuntime:
         amount_nano_usd: int, max_calls: int, max_nano_usd: int,
     ) -> bool:
         """Atomically reserve a bounded provider call before any network I/O."""
+        return self.reserve_model_call_with_reason(
+            lease, observation_id, config_sha256, amount_nano_usd, max_calls, max_nano_usd,
+        ) is None
+
+    def reserve_model_call_with_reason(
+        self, lease: Lease, observation_id: str, config_sha256: str,
+        amount_nano_usd: int, max_calls: int, max_nano_usd: int,
+    ) -> ModelStopReason | Literal["not_eligible"] | None:
+        """Reserve before sending; None confirms admission, otherwise return a fixed denial reason."""
         oid = _identifier(observation_id)
         if (
             not isinstance(config_sha256, str) or re.fullmatch(r"[a-f0-9]{64}", config_sha256) is None
@@ -745,13 +767,12 @@ class PaperRuntime:
         with self._transaction() as db:
             session = self._fence(db, lease)
             if session["paused"] or self._uncertain(db, sid) or self._decision(db, sid, oid):
-                return False
-            stopped = db.execute(
-                "SELECT 1 FROM agents_journal WHERE session_id=%s AND kind='model_receipt' "
-                "AND (payload->>'status'='overage' OR payload->>'failure'='timeout') LIMIT 1", (sid,),
-            ).fetchone()
-            if stopped or self._unresolved_prior_model_calls(db, sid, lease.epoch):
-                return False
+                return "not_eligible"
+            stopped = self._model_latch(db, sid)
+            if stopped is not None:
+                return stopped
+            if self._unresolved_prior_model_calls(db, sid, lease.epoch):
+                return ModelStopReason.UNRESOLVED_PRIOR_EPOCH
             total = db.execute(
                 "SELECT count(*) AS calls, coalesce(sum((payload->>'amount')::numeric),0) AS spent, "
                 "bool_or(payload->>'config'<>%s) AS different, "
@@ -759,14 +780,13 @@ class PaperRuntime:
                 "FROM agents_journal WHERE session_id=%s AND kind='model_reserved'",
                 (config_sha256, oid, sid),
             ).fetchone()
-            if (
-                total["different"] or total["already_reserved"] or total["calls"] >= max_calls
-                or total["spent"] + amount_nano_usd > max_nano_usd
-            ):
-                return False
+            if total["different"] or total["already_reserved"]:
+                return "not_eligible"
+            if total["calls"] >= max_calls or total["spent"] + amount_nano_usd > max_nano_usd:
+                return ModelStopReason.BUDGET_EXHAUSTED
             self._audit(db, sid, "model_reserved", observation_id=oid, config=config_sha256,
                         amount=amount_nano_usd, lease_epoch=lease.epoch)
-            return True
+            return None
 
     @staticmethod
     def _unresolved_prior_model_calls(db, sid: str, epoch: int) -> int:
@@ -848,6 +868,56 @@ class PaperRuntime:
                     self._pause(db, sid, "model_usage_exceeded")
             return fields["status"]
 
+    @staticmethod
+    def _model_latch(db, sid: str) -> ModelStopReason | None:
+        row = db.execute(
+            "SELECT payload->>'status' AS status FROM agents_journal "
+            "WHERE session_id=%s AND kind='model_receipt' "
+            "AND (payload->>'status'='overage' OR payload->>'failure'='timeout') "
+            "ORDER BY (payload->>'status'='overage') DESC NULLS LAST LIMIT 1", (sid,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (ModelStopReason.OVERAGE if row["status"] == "overage"
+                else ModelStopReason.TIMEOUT_USAGE_UNKNOWN)
+
+    def _reported_model_stop(
+        self, db, sid: str, epoch: int, *, counts: dict | None = None,
+    ) -> ModelStopReason | None:
+        if counts is None:
+            latch = self._model_latch(db, sid)
+            if latch is not None:
+                return latch
+            unresolved = self._unresolved_prior_model_calls(db, sid, epoch)
+        else:
+            if counts["overages"]:
+                return ModelStopReason.OVERAGE
+            if counts["timeouts"]:
+                return ModelStopReason.TIMEOUT_USAGE_UNKNOWN
+            unresolved = counts["unresolved_prior_epoch"]
+        if unresolved:
+            return ModelStopReason.UNRESOLVED_PRIOR_EPOCH
+        # The limits themselves are not persisted. Report a confirmed denial
+        # until a subsequent reservation supersedes it, never infer from spend.
+        exhausted = db.execute(
+            """
+            SELECT 1 FROM agents_journal
+            WHERE session_id=%s AND kind='decision'
+              AND payload->'intent'->>'model_stop_reason'='budget_exhausted'
+              AND seq > coalesce((SELECT max(seq) FROM agents_journal
+                                  WHERE session_id=%s AND kind='model_reserved'), 0)
+            LIMIT 1
+            """, (sid, sid),
+        ).fetchone()
+        return ModelStopReason.BUDGET_EXHAUSTED if exhausted else None
+
+    def model_stop_reason(self, session_id: str) -> ModelStopReason | None:
+        """Read model decision availability evidence without reading order history."""
+        sid = _identifier(session_id)
+        with self._bounded(snapshot=True) as db:
+            session = self._session_snapshot(db, sid)
+            return self._reported_model_stop(db, sid, session["lease_epoch"])
+
     def model_budget_status(self, session_id: str) -> dict:
         """Read one snapshot of reservations and sanitized receipt evidence."""
         sid = _identifier(session_id)
@@ -874,6 +944,7 @@ class PaperRuntime:
                 """, (sid,),
             ).fetchone()
             counts["unresolved_prior_epoch"] = self._unresolved_prior_model_calls(db, sid, session["lease_epoch"])
+            counts["model_stop_reason"] = self._reported_model_stop(db, sid, session["lease_epoch"], counts=counts)
         counts["reservations_without_receipt"] = counts["reservations"] - counts["receipts"]
         for key in ("reserved_nano_usd", "estimated_nano_usd"):
             if counts[key] is not None:

@@ -195,7 +195,7 @@ class PaperStackTests(TestCase):
             "reservations": 4, "receipts": 3, "priced_receipts": 1, "usage_unknown": 1,
             "unmatched_receipts": 1, "overages": 0, "reservations_without_receipt": 1,
             "reserved_nano_usd": 40, "estimated_nano_usd": 2, "not_sent": 0, "timeouts": 0,
-            "unresolved_prior_epoch": 3,
+            "unresolved_prior_epoch": 3, "model_stop_reason": "unresolved_prior_epoch",
         })
 
     def test_legacy_timeout_and_overage_recovery_evidence_binds_to_journal_prefix(self):
@@ -266,7 +266,10 @@ class PaperStackTests(TestCase):
         rt.set_paused(sid, False)  # Operator resume does not clear spend evidence.
         two = rt.claim(sid, "worker-two")
         self.assertFalse(rt.reserve_model_call(two, "bar-2", *policy))
-        self.assertEqual(rt.model_budget_status(sid)["overages"], 1)
+        report = rt.model_budget_status(sid)
+        self.assertEqual(report["overages"], 1)
+        self.assertEqual(report["model_stop_reason"], "overage")
+        self.assertEqual(rt.status(sid)["model_stop_reason"], "overage")
 
     def test_known_overage_cannot_cross_the_lease_but_stops_replacement_calls(self):
         rt = PaperRuntime(DSN)
@@ -326,8 +329,45 @@ class PaperStackTests(TestCase):
         self.assertEqual((receipt["status"], receipt["failure"], receipt["estimated_nano_usd"]),
                          ("usage_unknown", "timeout", None))
         self.assertEqual(calls, [1])
-        self.assertEqual(rt.model_budget_status(sid)["timeouts"], 1)
+        report = rt.model_budget_status(sid)
+        self.assertEqual(report["timeouts"], 1)
+        self.assertEqual(report["model_stop_reason"], "timeout_usage_unknown")
+        self.assertEqual(rt.status(sid)["model_stop_reason"], "timeout_usage_unknown")
         self.assertFalse(rt.status(sid)["orders"])
+
+    def test_quota_exhaustion_is_read_only_operator_evidence_not_a_pause(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, account = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300), paper_account_id=account))
+        lease = rt.claim(sid, "worker-one")
+        now = datetime.now(timezone.utc)
+        policy = ("a" * 64, 10, 1, 100)
+
+        class BudgetedFixture:
+            persistent_budget = policy
+
+            def decide(self, _snapshot):
+                raise AssertionError("exhausted admission must never send a provider request")
+
+        self.assertTrue(rt.reserve_model_call(lease, "earlier", *policy))
+        receipt = Receipt(1, "openai", "fixture", policy[0], "c" * 64, 1, 10, 1, 1, None, 2)
+        self.assertEqual(rt.record_model_receipt(lease, "earlier", receipt), "reported")
+        market = DecisionInput("AAPL", Bar(now - timedelta(seconds=2), D(100), D(100)), 1, D(100), D(99), now, True)
+        result = run_cycle(rt, lease, object(), BudgetedFixture(), market, PaperBalances(account, D(1000), D(0)),
+                           RiskLimits(D("0.5"), D(1), D("0.01")), now=now)
+        self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))
+        before = rt.journal(sid)
+        for action in ("status", "model-budget"):
+            raw = subprocess.check_output(
+                [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", action],
+                env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+            )
+            self.assertEqual(json.loads(raw)["model_stop_reason"], "budget_exhausted")
+        self.assertFalse(rt.status(sid)["paused"])
+        self.assertEqual(rt.model_stop_reason(sid), "budget_exhausted")
+        self.assertEqual(rt.model_budget_status(sid)["reserved_nano_usd"], 10)
+        self.assertEqual(rt.journal(sid), before)
 
     def test_gateway_preflight_is_counted_as_not_sent(self):
         rt = PaperRuntime(DSN)
