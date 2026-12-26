@@ -58,6 +58,7 @@ def _cost_receipt(config, config_sha: str, plan: dict, slot: int, raw: bytes, ca
         raise InvalidInput("capture and collector receipt disagree")
     entry = {
         "slot": slot, "state": state, "request_sha256": item["request_sha256"],
+        "started_at": item["started_at"], "finished_at": None,
         "reserved_nano_usd": config.reservation, "estimated_nano_usd": None,
         "input_tokens": None, "output_tokens": None, "cached_input_tokens": None,
         "reasoning_tokens": None, "failure": None, "receipt_elapsed_us": None,
@@ -93,6 +94,7 @@ def _cost_receipt(config, config_sha: str, plan: dict, slot: int, raw: bytes, ca
         **entry,
         "estimated_nano_usd": cost if state == "captured" else None,
         "input_tokens": tokens[0], "output_tokens": tokens[1], "failure": failure,
+        "finished_at": item["finished_at"],
         "receipt_elapsed_us": (elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
         if finished >= started else None,
     }
@@ -133,7 +135,7 @@ def _comparison(plan: dict, captures: list[dict], cost: Decimal, currency: str) 
     return {
         "status": "estimated" if currency == "USD" else "incomparable_currency",
         "scope": "whole_registered_window",
-        "comparison_sha256": hash_bytes(json_bytes(artifact) + b"\n"),
+        "comparison_sha256": hash_bytes(lab.encode_comparison(artifact)),
         "comparison_spec_sha256": hash_bytes(json_bytes(spec) + b"\n"),
         "dataset_sha256": artifact["dataset"]["sha256"],
         "initial_cash_quote": spec["initial_cash"],
@@ -190,6 +192,8 @@ def report(journal: Path, *, quote_currency: str) -> dict:
             "provider": config.provider,
             "model": config.model,
             "pricing_config_sha256": config_sha,
+            "input_nano_usd_per_token": config.input_nano_usd_per_token,
+            "output_nano_usd_per_token": config.output_nano_usd_per_token,
             "request_currency": "USD",
             "quote_currency": quote_currency,
             "quote_currency_source": "operator_assertion",

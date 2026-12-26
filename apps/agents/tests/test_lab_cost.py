@@ -1,12 +1,14 @@
 """Cost accounting uses only synthetic complete/aborted collector journals."""
 
 import hashlib
+import io
 import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -63,6 +65,20 @@ class CostReportTests(unittest.TestCase):
             Decimal(baseline["estimated_incremental_net_value_usd"]),
             Decimal(baseline["incremental_pnl_quote_before_ai_cost"]) - Decimal("0.0001296"),
         )
+        with zipfile.ZipFile(io.BytesIO(forward.export(self.path))) as archive:
+            spec_bytes = archive.read("comparison-spec.json")
+            bars_bytes = archive.read("bars.csv")
+        spec_path = self.root / "spec.json"
+        bars_path = self.root / "bars.csv"
+        spec_path.write_bytes(spec_bytes)
+        bars_path.write_bytes(bars_bytes)
+        replay = subprocess.check_output(
+            [sys.executable, "-m", "apps.agents.lab", "run", "--spec", str(spec_path), "--bars", str(bars_path)],
+            timeout=10,
+        )
+        self.assertEqual(result["net_value"]["comparison_sha256"], hash_bytes(replay))
+        self.assertEqual(result["net_value"]["comparison_spec_sha256"], hash_bytes(spec_bytes))
+        self.assertEqual(result["net_value"]["dataset_sha256"], hash_bytes(bars_bytes))
         self.assertEqual(len(result["attempt_evidence"]), N)
         self.assertNotIn(KEY, json.dumps(result))
         self.assertNotIn(PROMPT.decode(), json.dumps(result))

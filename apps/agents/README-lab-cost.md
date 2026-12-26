@@ -28,7 +28,7 @@ USD costs. No FX normalization is attempted.
   is authentic, complete across different experiments or tamper-resistant.
 - Attempt records retain only bounded identifiers, counters, state/failure,
   reservation, and elapsed receipt time (wall-clock from reservation to
-  terminal persistence, not a pure network latency). There are no raw prompts,
+  the terminal timestamp before database commit, not a pure network latency). There are no raw prompts,
   credentials, or model answers. Cached/reasoning token detail was not
   recorded by the historical collector and is explicitly unknown.
 - The configured historical token prices are identified by their configuration
