@@ -100,7 +100,8 @@ one in the family calculation; they do not earn a standalone p-value.
 This protects against discarding unsuccessful trials to shrink the denominator.
 Holm accommodates dependence **between hypotheses** if the individual p-values
 are valid. It cannot repair invalid p-values from dependent block signs.
-P-values and alpha are emitted as exact rational numerator/denominator pairs.
+P-values and alpha are emitted as exact rational numerator/denominator pairs
+of decimal integer strings; JavaScript number rounding cannot change them.
 
 For a synthetic family of three trials including one failure, eight positive
 signs give raw p = 1/256; Holm-adjusted p = 3/256. A balanced four-positive/

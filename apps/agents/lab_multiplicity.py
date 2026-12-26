@@ -22,7 +22,7 @@ _PROBABILITY = re.compile(r"0\.[0-9]{1,12}")
 
 
 def _ratio(p: Fraction) -> dict:
-    return {"numerator": p.numerator, "denominator": p.denominator}
+    return {"numerator": str(p.numerator), "denominator": str(p.denominator)}
 
 
 def _sign_tail(positive: int, n: int) -> Fraction:
@@ -115,16 +115,22 @@ def diagnostic(plan: dict, ledger: dict, pin: str, design: dict, evidence: dict)
         "alpha": _ratio(alpha), "block_count": len(design["blocks"]),
         "family_size": family_report["planned_trials"],
         "block_dependence": design["block_dependence"],
+        "assumption_review_sha256": design["assumption_review_sha256"],
+        "selection_rule_sha256": design["selection_rule_sha256"],
+        "ledger_continuity_checked": family_report["ledger_continuity_checked"],
         "independent_blocks_verified": False, "pvalue_assumptions_verified": False,
         "preregistration_binding_verified": False, "metric_provenance_verified": False,
         "holdout_access_verified": False, "promotion_authorized": False,
         "dsr": None, "pbo": None,
     }
     if family_report["status"] != "screening_accounted":
-        return {**base, "status": "unavailable", "reason": family_report["status"], "trials": []}
+        return {**base, "status": "unavailable", "reason": family_report["status"],
+                "tested_trials": 0, "trials": []}
     supplied = _evidence_by_trial(pin, ledger, design, evidence)
+    base["evidence_sha256"] = family.digest(family.canonical(evidence))
     if design["block_dependence"] != "independent_assumed":
-        return {**base, "status": "unavailable", "reason": "block_dependence_not_supported", "trials": []}
+        return {**base, "status": "unavailable", "reason": "block_dependence_not_supported",
+                "tested_trials": 0, "trials": []}
     outcomes = {item["trial"]: item["outcome"] for item in ledger["screening_outcomes"]}
     results, pvalues = {}, {}
     for candidate in plan["trials"]:

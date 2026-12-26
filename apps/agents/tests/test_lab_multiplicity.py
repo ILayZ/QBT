@@ -47,7 +47,7 @@ def scenario(*, dependence="independent_assumed", block_count=8, all_ties=False)
 
 
 def fraction(value):
-    return Fraction(value["numerator"], value["denominator"])
+    return Fraction(int(value["numerator"]), int(value["denominator"]))
 
 
 class TestMultiplicity(unittest.TestCase):
@@ -57,6 +57,12 @@ class TestMultiplicity(unittest.TestCase):
                 signs = list(itertools.product((False, True), repeat=n))
                 enumeration = Fraction(sum(sum(bits) >= positive for bits in signs), len(signs))
                 self.assertEqual(mult._sign_tail(positive, n), enumeration)
+
+    def test_large_exact_ratio_is_lossless_for_json_number_consumers(self):
+        raw = mult._sign_tail(128, 128)
+        encoded = json.loads(json.dumps(mult._ratio(raw)))
+        self.assertEqual(encoded["denominator"], str(2**128))
+        self.assertEqual(fraction(encoded), raw)
 
     def test_holm_running_max_and_exact_ties(self):
         raw = dict(a=Fraction(1, 100), b=Fraction(3, 100), c=Fraction(4, 100), d=Fraction(1, 2))
