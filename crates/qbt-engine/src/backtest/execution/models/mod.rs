@@ -169,7 +169,7 @@ impl NextOpenExecution {
             amount = amount.min(self.reserve / (1.0 + self.trading_fee));
         }
         let available_notional = (self.allocation.is_some() && cap_reserve_by_cash)
-            .then(|| cash / (1.0 + self.trading_fee));
+            .then_some(cash / (1.0 + self.trading_fee));
         if let Some(available) = available_notional {
             amount = amount.min(available);
         }
