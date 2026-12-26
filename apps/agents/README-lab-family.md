@@ -98,3 +98,7 @@ and first access, account for all trials (including separate families), and
 have a human review the sealed final evaluation and evidence. See
 [preregistration and custody](README-lab-prereg.md) and
 [the existing shadow gate](README-lab-gate.md#optional-paired-holdout-sensitivity-schema-v3).
+
+For new, preregistered validation families with defensible block-independence
+assumptions, the optional [conditional sign/Holm diagnostic](README-lab-multiplicity.md)
+adds a multiplicity baseline without changing this ledger or opening the final holdout.
