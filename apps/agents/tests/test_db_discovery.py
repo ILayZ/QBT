@@ -24,7 +24,9 @@ class DbTestDiscoveryContract(unittest.TestCase):
     def test_unusable_dsn_is_not_discovered_or_logged(self):
         dsn = "postgresql://test:fake-secret@127.0.0.1:9999/db"
         output = io.StringIO()
-        with patch.dict(os.environ, {"QBT_AGENTS_TEST_DSN": dsn}), redirect_stderr(output):
+        with patch.dict(os.environ, {
+            "QBT_AGENTS_TEST_DSN": dsn, "QBT_AGENTS_LOCAL_TEST_DSN": "",
+        }), redirect_stderr(output):
             with patch.object(dbtests, "_preflight", return_value=False) as preflight:
                 with patch.object(unittest.defaultTestLoader, "discover") as discover:
                     self.assertEqual(dbtests.main(), 2)
@@ -58,12 +60,44 @@ class AdditionalDbTests(unittest.TestCase):
                 "    def test_integration(self): self.skipTest('unexpected DB skip')\n"
             )
             output = io.StringIO()
-            with patch.dict(os.environ, {"QBT_AGENTS_TEST_DSN": "fixture"}), redirect_stderr(output):
+            with patch.dict(os.environ, {
+                "QBT_AGENTS_TEST_DSN": "fixture", "QBT_AGENTS_LOCAL_TEST_DSN": "",
+            }), redirect_stderr(output):
                 with patch.object(dbtests, "_preflight", return_value=True), patch.object(dbtests, "TESTS", root):
                     with patch.object(unittest, "defaultTestLoader", unittest.TestLoader()):
                         self.assertEqual(dbtests.main(), 1)
             self.assertIn("test_integration", output.getvalue())
             self.assertIn("must not skip", output.getvalue())
+
+    def test_conflicting_local_alias_fails_before_network_or_import(self):
+        env = {"QBT_AGENTS_TEST_DSN": "primary-fake-secret", "QBT_AGENTS_LOCAL_TEST_DSN": "other-fake-secret"}
+        output = io.StringIO()
+        with patch.dict(os.environ, env), redirect_stderr(output):
+            with patch.object(dbtests, "_preflight") as preflight:
+                with patch.object(unittest.defaultTestLoader, "discover") as discover:
+                    self.assertEqual(dbtests.main(), 2)
+        preflight.assert_not_called()
+        discover.assert_not_called()
+        self.assertNotIn("fake-secret", output.getvalue())
+
+    def test_missing_local_alias_is_scoped_to_discovery_and_suite(self):
+        for existing in (None, ""):
+            with self.subTest(existing=existing), patch.dict(os.environ, {"QBT_AGENTS_TEST_DSN": "fixture"}):
+                if existing is None:
+                    os.environ.pop("QBT_AGENTS_LOCAL_TEST_DSN", None)
+                else:
+                    os.environ["QBT_AGENTS_LOCAL_TEST_DSN"] = existing
+                def discover(*args):
+                    self.assertEqual(os.environ["QBT_AGENTS_LOCAL_TEST_DSN"], "fixture")
+                    return unittest.TestSuite()
+                def run(suite, stream):
+                    self.assertEqual(os.environ["QBT_AGENTS_LOCAL_TEST_DSN"], "fixture")
+                    return 0
+                with patch.object(dbtests, "_preflight", return_value=True):
+                    with patch.object(unittest.defaultTestLoader, "discover", side_effect=discover):
+                        with patch.object(dbtests, "run_suite", side_effect=run):
+                            self.assertEqual(dbtests.main(), 0)
+                self.assertEqual(os.environ.get("QBT_AGENTS_LOCAL_TEST_DSN"), existing)
 
     def test_empty_suite_fails_closed(self):
         self.assertEqual(dbtests.run_suite(unittest.TestSuite(), io.StringIO()), 2)
