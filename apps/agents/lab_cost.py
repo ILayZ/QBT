@@ -9,7 +9,9 @@ from contextlib import closing
 from decimal import Context, Decimal, localcontext
 from pathlib import Path
 
-from . import lab, lab_collector as collector, lab_forward as forward
+from . import lab
+from . import lab_collector as collector
+from . import lab_forward as forward
 from .paper import Bar, InvalidInput, decimal_text, hash_bytes, json_bytes, load_json
 
 REPORT = "qbt.agent_lab.cost.v1"

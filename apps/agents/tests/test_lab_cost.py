@@ -11,11 +11,13 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from apps.agents import lab_collector as collector, lab_cost, lab_forward as forward
+from apps.agents import lab_collector as collector
+from apps.agents import lab_cost
+from apps.agents import lab_forward as forward
 from apps.agents.model_gateway import HttpResponse
 from apps.agents.paper import InvalidInput, hash_bytes, json_bytes
 from apps.agents.tests.test_lab_collector import CONFIG, KEY, PROMPT, packet, response
-from apps.agents.tests.test_lab_forward import N, START, STEP, plan, receipt
+from apps.agents.tests.test_lab_forward import START, STEP, N, plan, receipt
 
 
 class CostReportTests(unittest.TestCase):
