@@ -15,9 +15,13 @@ python -m unittest apps.agents.deploy.test_deploy -v
 
 [Offline replay](README.md) runs without dependencies or credentials. With a
 disposable local PostgreSQL 16 database and the hash-locked platform Python
-dependencies installed, set `QBT_AGENTS_TEST_DSN` and rerun the tests. This
-exercises the durable runtime, plus a cross-component model-to-fill path that
-uses fake HTTP providers. Never point a test at a shared or production database.
+dependencies installed, set `QBT_AGENTS_TEST_DSN` and run
+`python -m scripts.run_agent_db_tests` from repository root. This is the CI
+database lane: configuration must be usable, the complete agent test package
+is discovered, and any skip or failure makes the command fail. The fast offline
+lane above intentionally permits skips. The database lane exercises the durable
+runtime and cross-component model-to-fill paths using fake HTTP providers.
+Never point a test at a shared or production database.
 
 - [Durable runtime](runtime.md): session configuration, lease, journal,
   reservations, order outbox, broker reconciliation, explicit pause/cancel.
