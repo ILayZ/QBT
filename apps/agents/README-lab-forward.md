@@ -157,3 +157,6 @@ request with synthetic input outside the journal. A model-list or key
 check is not inference preflight. Use a new future registration and
 separate journal for a provider switch. Preserve the old journal and do
 not remove its terminal marker, resume, or backfill its slots.
+
+For a separate offline estimated cost and incremental value diagnostic on an
+existing collector journal, see [RES-06 cost reporting](README-lab-cost.md).
