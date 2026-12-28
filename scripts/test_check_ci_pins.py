@@ -79,8 +79,8 @@ class CheckerTree(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_lock_outside_source_range_fails(self) -> None:
-        self.edit("apps/mcp/requirements.txt", "mcp>=2.3.0,<3", "mcp>=2.4.0,<3")
-        self.assert_fails("mcp==2.3.0 does not satisfy >=2.4.0")
+        self.edit("apps/mcp/requirements.txt", "mcp>=2.3.0,<3", "mcp>=2.99,<3")
+        self.assert_fails("does not satisfy >=2.99 from apps/mcp/requirements.txt")
 
     def test_lock_above_source_ceiling_fails(self) -> None:
         self.edit("apps/mcp/requirements.txt", "httpx>=0.29.0,<1", "httpx>=0.28,<0.29")
