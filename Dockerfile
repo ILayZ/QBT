@@ -22,7 +22,7 @@ COPY crates/qbt-report/ crates/qbt-report/
 RUN cargo build --locked --release --package qbt-cli --jobs 2 \
     && install -Dm0555 target/release/qbt /out/qbt
 
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 QBT_BINARY=/usr/local/bin/qbt
 WORKDIR /opt/qbt
 RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1 fonts-dejavu-core \
