@@ -100,7 +100,7 @@ impl Indicator for Sma {
         {
             self.sum -= oldest;
         }
-        (self.values.len() == self.period).then(|| self.sum / self.period as f64)
+        (self.values.len() == self.period).then_some(self.sum / self.period as f64)
     }
 
     fn reset(&mut self) {
