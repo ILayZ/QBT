@@ -13,7 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
-from apps.agents.venue_contract import VenueOrder, VenueUnavailable
+from apps.agents.venue_contract import VenueOrder, VenuePreflightFailed, VenueUnavailable
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -166,6 +166,14 @@ class Replay:
 
             with self.after_marker(pause_after_marker):
                 assert rt.dispatch_one(self.lease, self.venue) is None
+        elif action == "cancel_with_local_presend_proof":
+            # Implementation-only adapter boundary, not a TLC-derived transition.
+            with patch.object(self.venue, "submit", side_effect=VenuePreflightFailed("clock")) as preflight:
+                assert rt.dispatch_one(self.lease, self.venue) is None
+            preflight.assert_called_once()
+            assert not self.venue.submissions
+            event = rt.journal(self.sid)[-1]
+            assert event["payload"]["reason"] == "venue_preflight_clock"
         elif action == "crash_after_mark":
             def crash():
                 raise SimulatedCrash("crash after durable marker, before venue boundary")
@@ -278,6 +286,15 @@ class PaperProtocolConformanceTests(unittest.TestCase):
         for name, steps in self.traces.items():
             with self.subTest(trace=name):
                 Replay(self.runtime, name).run(steps)
+
+    def test_implementation_presend_trace_releases_only_after_known_unsent(self):
+        Replay(self.runtime, "implementation-preflight-proof").run([
+            {"action": "claim", "expect": ["empty", False, False, 0, 0, []]},
+            {"action": "queue", "expect": ["queued", True, False, 0, 0, ["queued"]]},
+            {"action": "cancel_with_local_presend_proof",
+             "expect": ["canceled", False, False, 0, 0, ["dispatch_prepared", "dispatch_marked", "unsent_canceled"]]},
+            {"action": "dispatch_blocked", "expect": ["canceled", False, False, 0, 0, []]},
+        ])
 
     def test_report_before_acceptance_has_a_trace_diagnostic(self):
         with self.assertRaisesRegex(AssertionError, r"bad-report step 1 \(report\): report requires prior"):

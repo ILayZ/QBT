@@ -304,7 +304,7 @@ fn invalid_dip_lookback_is_rejected_before_output() -> Result<()> {
 }
 
 #[test]
-fn quarter_hour_dip_search_validates_and_runs_with_trial_progress() -> Result<()> {
+fn quarter_hour_dip_search_runs_and_reports_fixed_lookback() -> Result<()> {
     let dir = TestDir::new()?;
     fs::write(
         dir.0.join("quarter-hour.csv"),
@@ -326,7 +326,11 @@ fn quarter_hour_dip_search_validates_and_runs_with_trial_progress() -> Result<()
             "version": 1,
             "strategy": "DipDCA",
             "config": config,
-            "space": [{"id": "dip_lookback", "values": [1, 2]}],
+            "space": [
+                {"id": "dip_percent", "values": [5, 10]},
+                {"id": "dca_amount", "values": [10, 20]},
+                {"id": "dip_lookback", "values": [1, 2]}
+            ],
             "objective": {"metric": "final_value", "direction": "maximize"},
         }),
     )?;
@@ -356,18 +360,42 @@ fn quarter_hour_dip_search_validates_and_runs_with_trial_progress() -> Result<()
         String::from_utf8_lossy(&result.stderr)
     );
     let search: Value = serde_json::from_slice(&fs::read(dir.0.join("search.json"))?)?;
-    assert_eq!(search["trials"][0]["parameters"]["dip_lookback"], 1);
-    assert_eq!(search["trials"][1]["parameters"]["dip_lookback"], 2);
+    let trials = search["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 8);
     assert!(
-        search["trials"].as_array().unwrap().iter().all(|trial| {
+        trials.iter().all(|trial| {
             trial["error"].is_null() && trial["metrics"]["final_value"].is_number()
         })
     );
+    let report = dir.qbt(&[
+        "search-report",
+        "--input",
+        "search.json",
+        "--output",
+        "heatmap.html",
+        "--fix",
+        "dip_lookback=1",
+    ])?;
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let html = fs::read_to_string(dir.0.join("heatmap.html"))?;
+    assert!(html.contains("dip_lookback = 1</caption>"));
+    assert_eq!(html.matches("data-trial-id=").count(), 4);
+    for trial in trials {
+        let marker = format!("data-trial-id=\"{}\"", trial["id"]);
+        assert_eq!(
+            html.contains(&marker),
+            trial["parameters"]["dip_lookback"] == 1
+        );
+    }
     let snapshot: Value = serde_json::from_slice(&fs::read(progress)?)?;
     assert_eq!(snapshot["stage"], "simulating");
     assert_eq!(
         snapshot["work"],
-        json!({"unit":"trials", "completed":2, "total":2})
+        json!({"unit":"trials", "completed":8, "total":8})
     );
     Ok(())
 }

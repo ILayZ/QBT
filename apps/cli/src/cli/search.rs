@@ -3,7 +3,7 @@ use crate::progress::ProgressFile;
 use anyhow::{Context, Result};
 use argh::FromArgs;
 use qbt_engine::backtest::Backtester;
-use qbt_engine::data::{PriceSeries, Timeframe};
+use qbt_engine::data::PriceSeries;
 use qbt_engine::search::{MAX_WORKERS, SearchDataset, SearchOutput, SearchSpec, run_trials};
 use qbt_engine::strategy::catalog::parse_parameter_value_for;
 use std::path::PathBuf;
@@ -188,7 +188,7 @@ impl SearchReportArgs {
                 let (id, value) = raw
                     .split_once('=')
                     .with_context(|| format!("--fix expects id=value, got '{raw}'"))?;
-                let value = parse_parameter_value_for(id, value, Timeframe::default())?;
+                let value = parse_parameter_value_for(id, value, output.spec.config.timeframe)?;
                 Ok((id.to_owned(), value))
             })
             .collect::<Result<Vec<_>>>()?;

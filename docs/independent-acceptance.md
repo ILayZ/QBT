@@ -75,6 +75,66 @@ ownership of the two keys by independent parties or truthful service clocks.
 The unsigned `verify` example above is for consistency rehearsals only.
 Never fall back to it after a signed verification failure.
 
+## Prospective encrypted-suite pilot (RES-04.7–.9 readiness)
+
+[Ilia's proposal](https://github.com/ILayZ/QBT/issues/376#issuecomment-7824113136)
+uses an encrypted acceptance bundle to keep a prospective suite hidden until
+the implementation candidate is locked. The first pilot keeps the ciphertext
+in private retention and publishes only commitments and a redacted advisory
+result. Encryption protects visibility; it does not prove custody, independence
+or access-log completeness.
+
+**Status: BLOCKED for verified blind execution.** This runbook does not start a
+pilot, create a hidden suite, provision custody, issue signatures, or change
+branch protection. Current public or procedural rehearsals do not establish the
+control boundary. Sign-off remains observe-only.
+
+### Readiness checklist
+
+Record the outcome and an evidence reference for each check in a supervisor
+record outside PR-author control. Before marking readiness, name the record
+location and its accountable owner in the pilot handoff, and verify that the
+PR author cannot modify or delete it. Until that is demonstrated, the control
+is a blocker, not a pass. The actual location and owner are chosen during setup.
+
+| Step | Check before a real trial |
+| --- | --- |
+| .7 Scope | Pin the issue, approved specification, base commit, acceptance owner and risk tier. Reclassify if candidate paths materially change. #338 is an eligible **type** of release-gate change; work already underway before suite freeze does not become prospective retroactively. |
+| .8 Inputs | Record the digest of the exact contract-only inputs, designer session/model and any approved clarifications. The designer gets no implementation diff, developer tests, rationale, or prior development chat. Record first implementation access separately. |
+| .8 Freeze | Pin immutable references for the plaintext suite commitment and ciphertext digest before implementation begins. Keep the suite and any private manifest, key or expected results out of developer-accessible repos, artifacts and chat. |
+| .9 Custody | Identify the independent custodian, access-log owner and runner; record their authorities and retention. Verify the developer and PR-author principals cannot read plaintext, key or designer transcript, replace commitments, or modify/delete audit evidence. A different model using the same access is not a boundary. |
+| .9 Negative controls | Use a disposable dummy object to demonstrate denial for both principals, including relevant list/read and write/delete permissions. Verify a failed check produces no passing/advisory acceptance credit; never test these controls with the real suite or key. |
+| .9 Runner | Verify that candidate code cannot access the decryption key, expected results, or privileged credentials. Use only a reviewed, isolated runner; no hidden cases in PR-controlled CI. |
+
+Pin the ciphertext SHA-256 separately in the supervisor record; the current
+plaintext freeze and signed custody receipt do not cover it. The isolated
+runner still needs a reviewed ciphertext verification step; today's tools
+do not implement it.
+
+### Handoff to RES-04.10–.11 and RES-03
+
+Before any decryption, the supervisor records the exact PR, base SHA, head SHA
+and tested merge commit/tree. The independent ledger must support the sequence
+**suite freeze → implementation access → candidate lock → first authorized
+release to the runner → execution**. Record any earlier access or missing log
+coverage as unavailable, not blind. Candidate changes restart the candidate
+check; material contract changes require a fresh suite. Once cases are revealed
+to the implementation side, the same suite is regression-only for changes made
+with that knowledge.
+
+On the authorized runner, verify the pinned ciphertext and plaintext commitments
+and execute only against the locked candidate. Keep the redacted verdict
+(passed, failed, unavailable, or not applicable) in a separate advisory
+record bound to the exact candidate and frozen suite. The existing
+[RES-03 evidence contract](pr-verification-evidence.md) has neither an acceptance
+suite slot nor this vocabulary. [#372](https://github.com/ILayZ/QBT/issues/372)
+tracks the advisory, non-gating contract extension. Until then, do not
+substitute a CI requirement status or alter the RES-03 gate.
+Retain the receipt and detailed cases in private custody. Compare the advisory finding against ordinary CI/review for the same
+candidate, and record added findings, latency, cost and limitations. Do not
+disclose the one-time key, alter branch protection or treat this advisory result
+as an independent human approval.
+
 ## Remaining pilot work
 
 Collect trusted receipts and run 3–5 historical cases against both ordinary and independently designed suites. Include a seeded mismatch that passes developer tests and a correct control. Run untrusted code without secrets or write privileges, reject empty discovery and bind results to base, head and tested merge SHA in the trusted observer. Compare unique defects, false positives, elapsed time and model spend per case. Record limitations and a rollout recommendation before considering enforcement. No protection changes without maintainer authorization.

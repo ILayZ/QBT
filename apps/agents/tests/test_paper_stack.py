@@ -18,7 +18,7 @@ from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycl
 from apps.agents.model_gateway import Failure, HttpResponse, ModelConfig, ModelGateway, Receipt
 from apps.agents.paper import Bar, Snapshot
 from apps.agents.paper_poll import poll_once
-from apps.agents.runtime import GuardError, LeaseLost, PaperRuntime, SessionConfig
+from apps.agents.runtime import GuardError, LeaseLost, Observation, PaperRuntime, SessionConfig
 
 D = Decimal
 DSN = os.getenv("QBT_AGENTS_TEST_DSN")
@@ -26,6 +26,54 @@ DSN = os.getenv("QBT_AGENTS_TEST_DSN")
 
 @skipUnless(DSN, "requires disposable QBT_AGENTS_TEST_DSN")
 class PaperStackTests(TestCase):
+    def test_wrong_pinned_account_quarantines_dispatch_and_survives_restart(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, expected = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("BTC/USD", D(1000), D(300), paper_account_id=expected))
+        lease = rt.claim(sid, "worker-one")
+        cid = rt.queue(lease, Observation("bar-1", datetime.now(timezone.utc), {}), "buy", D(1), D(100))
+        calls = []
+
+        def broker(method, url, headers, body):
+            calls.append((method, urlsplit(url).path))
+            return 200, json.dumps({"id": "not-the-pinned-account"}).encode()
+
+        venue = AlpacaPaper("fixture-key", "fixture-secret", transport=broker, expected_account_id=expected)
+        self.assertIsNone(rt.dispatch_one(lease, venue))
+        self.assertEqual(calls, [("GET", "/v2/account")])
+        self.assertEqual(rt.order(sid, cid)["state"], "canceled")
+        self.assertEqual(rt.status(sid)["pause_reason"], "venue_mismatch")
+        events = rt.journal(sid)
+        self.assertEqual(events[-2]["kind"], "venue_account_mismatch")
+        self.assertEqual(events[-1]["kind"], "unsent_canceled")
+        self.assertEqual(events[-1]["payload"]["reason"], "venue_account_mismatch")
+        self.assertNotIn("not-the-pinned-account", json.dumps([x["payload"] for x in events]))
+        rt.release(lease)
+        restarted = rt.claim(sid, "worker-two")
+        with self.assertRaisesRegex(GuardError, "reconcile uncertainty before unpausing"):
+            rt.operator_set_paused(sid, False, operator="ops")
+        self.assertIsNone(rt.dispatch_one(restarted, venue))
+        self.assertEqual(calls, [("GET", "/v2/account")])
+
+    def test_wrong_pinned_account_in_poll_quarantines_without_decision(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, expected = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("BTC/USD", D(1000), D(300), paper_account_id=expected))
+        lease = rt.claim(sid, "worker-one")
+        calls = []
+
+        def broker(method, url, headers, body):
+            calls.append((method, urlsplit(url).path))
+            return 200, json.dumps({"id": "different-paper-account"}).encode()
+
+        venue = AlpacaPaper("fixture-key", "fixture-secret", transport=broker, expected_account_id=expected)
+        result = poll_once(rt, lease, venue, None, None, max_weight=D("0.5"))
+        self.assertEqual((result.state, result.reason, result.error_class), ("waiting", "venue_mismatch", None))
+        self.assertEqual(rt.status(sid)["pause_reason"], "venue_mismatch")
+        self.assertEqual(calls, [("GET", "/v2/account")])
+
     def test_cost_reservation_is_pinned_and_survives_takeover(self):
         rt = PaperRuntime(DSN)
         rt.initialize()
@@ -70,6 +118,19 @@ class PaperStackTests(TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(list(pool.map(lambda _: settle(), range(2))), ["reported", "reported"])
+        # Independently pin the database invariant used by the evidence join,
+        # not just the runtime's application-level idempotency check.
+        from psycopg import connect
+        from psycopg.errors import UniqueViolation
+
+        with self.assertRaises(UniqueViolation) as duplicate, connect(DSN) as db:
+            db.execute(
+                "INSERT INTO agents_journal (session_id, kind, payload) "
+                "SELECT session_id, kind, payload FROM agents_journal "
+                "WHERE session_id=%s AND kind='model_receipt' AND payload->>'observation_id'=%s",
+                (sid, "bar-1"),
+            )
+        self.assertEqual(duplicate.exception.diag.constraint_name, "agents_journal_model_receipt")
         with self.assertRaisesRegex(GuardError, "different receipt"):
             rt.record_model_receipt(one, "bar-1", replace(receipt, estimated_nano_usd=3))
         self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
@@ -80,6 +141,30 @@ class PaperStackTests(TestCase):
         self.assertEqual(rt.record_model_receipt(one, "bar-3", replace(receipt, config_sha256="b" * 64)), "unmatched")
         self.assertTrue(rt.reserve_model_call(one, "bar-4", *policy))
         self.assertFalse(rt.reserve_model_call(one, "bar-5", *policy))  # No refund within the same epoch.
+        before = rt.journal(sid)
+        first = rt.model_recovery_evidence(sid, limit=1)
+        self.assertEqual(first["lease_epoch"], one.epoch)
+        self.assertEqual(first["journal_through_seq"], before[-1]["seq"])
+        reserved, settled = (
+            row for row in before if row["payload"].get("observation_id") == "bar-2"
+        )
+        self.assertEqual(first["entries"], [{
+            "seq": first["next_after"], "observation_id": "bar-2", "config_sha256": owner,
+            "reserved_nano_usd": 10, "reservation_epoch": one.epoch, "receipt_status": "usage_unknown",
+            "request_sha256": "c" * 64, "failure": Failure.PROVIDER_ERROR.value, "epoch_relation": "same",
+            "reservation_recorded_at": reserved["recorded_at"].astimezone(timezone.utc).isoformat(),
+            "receipt_seq": settled["seq"], "receipt_recorded_at": settled["recorded_at"].astimezone(
+                timezone.utc,
+            ).isoformat(),
+            "estimated_nano_usd": None, "input_tokens": None, "output_tokens": None,
+        }])
+        last = rt.model_recovery_evidence(sid, after=first["next_after"])
+        self.assertIsNone(last["next_after"])
+        self.assertEqual([(r["observation_id"], r["receipt_status"], r["request_sha256"]) for r in last["entries"]],
+                         [("bar-3", "unmatched", None), ("bar-4", None, None)])
+        with self.assertRaisesRegex(GuardError, "sequence cursor"):
+            rt.model_recovery_evidence(sid, after=1 << 63)
+        self.assertEqual(rt.journal(sid), before)
         rt.release(one)
 
         # A separate runtime and lease cannot settle a predecessor's orphan.
@@ -91,6 +176,17 @@ class PaperStackTests(TestCase):
             restarted.record_model_receipt(two, "bar-4", receipt)
         self.assertFalse(restarted.reserve_model_call(two, "bar-4", *policy))
         self.assertFalse(restarted.reserve_model_call(two, "bar-5", *policy))
+        before = rt.journal(sid)
+        evidence = subprocess.check_output(
+            [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only",
+             "model-recovery-evidence", "--limit", "1", "--after", str(first["next_after"])],
+            env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+        )
+        page = json.loads(evidence)
+        self.assertEqual(page["lease_epoch"], two.epoch)
+        self.assertEqual(page["entries"][0]["epoch_relation"], "different")
+        self.assertEqual(page["entries"][0]["observation_id"], "bar-3")
+        self.assertEqual(rt.journal(sid), before)
         report = subprocess.check_output(
             [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", "model-budget"],
             env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
@@ -99,8 +195,59 @@ class PaperStackTests(TestCase):
             "reservations": 4, "receipts": 3, "priced_receipts": 1, "usage_unknown": 1,
             "unmatched_receipts": 1, "overages": 0, "reservations_without_receipt": 1,
             "reserved_nano_usd": 40, "estimated_nano_usd": 2, "not_sent": 0, "timeouts": 0,
-            "unresolved_prior_epoch": 3,
+            "unresolved_prior_epoch": 3, "model_stop_reason": "unresolved_prior_epoch",
         })
+
+    def test_legacy_timeout_and_overage_recovery_evidence_binds_to_journal_prefix(self):
+        from psycopg import connect
+
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid = uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300)))
+        one = rt.claim(sid, "worker-one")
+        owner = "a" * 64
+        policy = (owner, 10, 5, 50)
+        self.assertTrue(rt.reserve_model_call(one, "bar-1", *policy))
+        self.assertTrue(rt.reserve_model_call(one, "bar-2", *policy))
+        # A recorded timeout with known usage is included by the timeout
+        # predicate even though its status is not otherwise anomalous.
+        timeout = Receipt(1, "openai", "fixture", owner, "c" * 64, 1, 10, 5, 2, Failure.TIMEOUT, 9)
+        self.assertEqual(rt.record_model_receipt(one, "bar-1", timeout), "reported")
+        overage = replace(timeout, call_index=2, failure=None, estimated_nano_usd=11)
+        self.assertEqual(rt.record_model_receipt(one, "bar-2", overage), "overage")
+        first = rt.model_recovery_evidence(sid, limit=1)
+        self.assertEqual(first["entries"][0]["receipt_status"], "reported")
+        self.assertEqual(first["entries"][0]["failure"], "timeout")
+        self.assertEqual(first["entries"][0]["estimated_nano_usd"], 9)
+        self.assertIsNotNone(first["next_after"])
+        with connect(DSN) as db:
+            db.execute(
+                "INSERT INTO agents_journal (session_id, kind, payload) VALUES (%s, 'model_reserved', %s::jsonb)",
+                (sid, json.dumps({"version": 1, "observation_id": "legacy-bar", "config": owner, "amount": 10})),
+            )
+        before = rt.journal(sid)
+        command = [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only"]
+        env = {**os.environ, "QBT_AGENTS_DSN": DSN}
+        page = json.loads(subprocess.check_output(
+            [*command, "model-recovery-evidence", "--after", str(first["next_after"])], env=env, text=True,
+        ))
+        self.assertGreater(page["journal_through_seq"], first["journal_through_seq"])
+        self.assertEqual(page["journal_through_seq"], before[-1]["seq"])
+        self.assertIsNone(page["next_after"])
+        over, legacy = page["entries"]
+        self.assertEqual((over["receipt_status"], over["estimated_nano_usd"], over["input_tokens"],
+                          over["output_tokens"]), ("overage", 11, 5, 2))
+        journal_receipt = next(row for row in before if row["seq"] == over["receipt_seq"])
+        self.assertEqual(journal_receipt["payload"]["observation_id"], over["observation_id"])
+        self.assertEqual(journal_receipt["recorded_at"].astimezone(timezone.utc).isoformat(),
+                         over["receipt_recorded_at"])
+        self.assertEqual((legacy["epoch_relation"], legacy["receipt_seq"], legacy["receipt_recorded_at"]),
+                         ("legacy", None, None))
+        checkpoint = ["journal", "--through-seq", str(page["journal_through_seq"])]
+        pin = json.loads(subprocess.check_output([*command, *checkpoint], env=env, text=True))
+        subprocess.check_call([*command, *checkpoint, "--expected-sha256", pin["sha256"]], env=env)
+        self.assertEqual(rt.journal(sid), before)
 
     def test_receipt_overage_is_latched_before_the_decision_is_written(self):
         rt = PaperRuntime(DSN)
@@ -119,7 +266,10 @@ class PaperStackTests(TestCase):
         rt.set_paused(sid, False)  # Operator resume does not clear spend evidence.
         two = rt.claim(sid, "worker-two")
         self.assertFalse(rt.reserve_model_call(two, "bar-2", *policy))
-        self.assertEqual(rt.model_budget_status(sid)["overages"], 1)
+        report = rt.model_budget_status(sid)
+        self.assertEqual(report["overages"], 1)
+        self.assertEqual(report["model_stop_reason"], "overage")
+        self.assertEqual(rt.status(sid)["model_stop_reason"], "overage")
 
     def test_known_overage_cannot_cross_the_lease_but_stops_replacement_calls(self):
         rt = PaperRuntime(DSN)
@@ -179,8 +329,45 @@ class PaperStackTests(TestCase):
         self.assertEqual((receipt["status"], receipt["failure"], receipt["estimated_nano_usd"]),
                          ("usage_unknown", "timeout", None))
         self.assertEqual(calls, [1])
-        self.assertEqual(rt.model_budget_status(sid)["timeouts"], 1)
+        report = rt.model_budget_status(sid)
+        self.assertEqual(report["timeouts"], 1)
+        self.assertEqual(report["model_stop_reason"], "timeout_usage_unknown")
+        self.assertEqual(rt.status(sid)["model_stop_reason"], "timeout_usage_unknown")
         self.assertFalse(rt.status(sid)["orders"])
+
+    def test_quota_exhaustion_is_read_only_operator_evidence_not_a_pause(self):
+        rt = PaperRuntime(DSN)
+        rt.initialize()
+        sid, account = uuid4().hex, uuid4().hex
+        rt.create_session(sid, SessionConfig("AAPL", D(1000), D(300), paper_account_id=account))
+        lease = rt.claim(sid, "worker-one")
+        now = datetime.now(timezone.utc)
+        policy = ("a" * 64, 10, 1, 100)
+
+        class BudgetedFixture:
+            persistent_budget = policy
+
+            def decide(self, _snapshot):
+                raise AssertionError("exhausted admission must never send a provider request")
+
+        self.assertTrue(rt.reserve_model_call(lease, "earlier", *policy))
+        receipt = Receipt(1, "openai", "fixture", policy[0], "c" * 64, 1, 10, 1, 1, None, 2)
+        self.assertEqual(rt.record_model_receipt(lease, "earlier", receipt), "reported")
+        market = DecisionInput("AAPL", Bar(now - timedelta(seconds=2), D(100), D(100)), 1, D(100), D(99), now, True)
+        result = run_cycle(rt, lease, object(), BudgetedFixture(), market, PaperBalances(account, D(1000), D(0)),
+                           RiskLimits(D("0.5"), D(1), D("0.01")), now=now)
+        self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))
+        before = rt.journal(sid)
+        for action in ("status", "model-budget"):
+            raw = subprocess.check_output(
+                [sys.executable, "-m", "apps.agents.operator", "--session", sid, "--confirm-paper-only", action],
+                env={**os.environ, "QBT_AGENTS_DSN": DSN}, text=True,
+            )
+            self.assertEqual(json.loads(raw)["model_stop_reason"], "budget_exhausted")
+        self.assertFalse(rt.status(sid)["paused"])
+        self.assertEqual(rt.model_stop_reason(sid), "budget_exhausted")
+        self.assertEqual(rt.model_budget_status(sid)["reserved_nano_usd"], 10)
+        self.assertEqual(rt.journal(sid), before)
 
     def test_gateway_preflight_is_counted_as_not_sent(self):
         rt = PaperRuntime(DSN)

@@ -191,9 +191,39 @@ def require_database_role(db, role):
         raise RuntimeError(f"Expected PostgreSQL role {role} without cluster privileges")
 
 
+def require_disabled_bootstrap_login(db):
+    row = db.execute("""
+        SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_roles WHERE rolname = 'qbt' AND rolcanlogin
+        ) AS enabled, EXISTS (
+            SELECT FROM pg_catalog.pg_stat_activity WHERE usename = 'qbt'
+              -- Scoped roles may not see other backends' types. The internal
+              -- launcher has no database OID; sessions with an OID must
+              -- block regardless of whether their backend type is visible.
+              AND (datid IS NOT NULL OR (
+                   backend_type IS NOT NULL AND backend_type <> 'logical replication launcher'
+              ))
+        ) AS active
+    """).fetchone()
+    if not row or row["enabled"] or row["active"]:
+        raise RuntimeError(
+            "Shared runtime requires the bootstrap PostgreSQL role qbt to be NOLOGIN "
+            "and all old sessions to be closed; changing the initialization password does not update an existing volume"
+        )
+
+
 def initialize_runtime(role):
     mode = os.environ.get("QBT_DB_SCHEMA_MODE", "auto")
+    require_nologin = os.environ.get("QBT_REQUIRE_BOOTSTRAP_NOLOGIN", "0") == "1"
+    is_service = role in ("qbt_api", "qbt_worker")
     if mode == "auto":
+        if require_nologin:
+            raise RuntimeError("Shared bootstrap verification requires QBT_DB_SCHEMA_MODE=verify")
+        if is_service and os.environ.get("QBT_SHARED_ACCESS") == "1":
+            # Legacy single-role installations use auto mode with shared
+            # access; they still check bootstrap policy before migrations.
+            with connect() as db:
+                require_disabled_bootstrap_login(db)
         initialize()
         return
     if mode != "verify":
@@ -206,6 +236,8 @@ def initialize_runtime(role):
         versions = {row["version"] for row in db.execute("SELECT version FROM public.qbt_schema_migrations")}
         if versions != {version for version, _, _ in MIGRATIONS}:
             raise RuntimeError("Platform schema does not match this build; use the matching migrator or image")
+        if require_nologin or is_service:
+            require_disabled_bootstrap_login(db)
 
 
 def option_flags(options, work):

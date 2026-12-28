@@ -33,7 +33,8 @@ def github_getter(repo, token=None):
     def get(path, **params):
         query = ("?" + urlencode(params)) if params else ""
         try:
-            with opener.open(Request(f"{API}/repos/{repo}/{path}{query}", headers=headers), timeout=15) as result:
+            endpoint = f"{API}/repos/{repo}" + (f"/{path}" if path else "")
+            with opener.open(Request(f"{endpoint}{query}", headers=headers), timeout=15) as result:
                 data = result.read(MAX_RESPONSE + 1)
         except HTTPError as exc:
             # Show only the status and local endpoint, never headers, query, or body.

@@ -12,7 +12,7 @@ from typing import Literal
 
 from .model_gateway import Failure
 from .paper import Bar, DecisionProvider, Proposal, Snapshot, decimal_text
-from .runtime import GuardError, Lease, LeaseLost, Observation, PaperRuntime
+from .runtime import GuardError, Lease, LeaseLost, ModelStopReason, Observation, PaperRuntime
 from .venue_contract import PaperVenue
 
 ACTIVE = {"queued", "uncertain", "open", "partially_filled"}
@@ -93,8 +93,13 @@ def _receipt(
         return provider_failure(exc)
     # Runtime/store exceptions must reach the poller, not masquerade as
     # provider errors. A failed reservation never triggers a provider request.
-    if budget is not None and not runtime.reserve_model_call(lease, obs_id, *budget):
-        return Proposal(None), {"provider_failed": True, "provider_budget_denied": True}
+    if budget is not None:
+        denial = runtime.reserve_model_call_with_reason(lease, obs_id, *budget)
+        if denial is not None:
+            meta = {"provider_failed": True, "provider_budget_denied": True}
+            if isinstance(denial, ModelStopReason):
+                meta["model_stop_reason"] = denial.value
+            return Proposal(None), meta
 
     if not callable(decide):
         try:

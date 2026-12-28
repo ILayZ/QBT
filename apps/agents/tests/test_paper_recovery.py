@@ -365,6 +365,19 @@ class PaperPollLoopTests(TestCase):
             sleeper=sleeper or self.sleeps.append, emit=lambda line: self.events.append(json.loads(line)),
         )
 
+    def test_live_worker_ticks_do_not_read_model_health_diagnostics(self):
+        lease = self.runtime.claim(self.sid, "predecessor")
+        self.assertTrue(self.runtime.reserve_model_call(lease, "orphaned-bar", "a" * 64, 10, 4, 100))
+        self.runtime.release(lease)
+        with patch.object(self.runtime, "model_stop_reason", side_effect=RuntimeError("diagnostic failed")) as read:
+            self.assertEqual(self.run_ticks(), 0)
+        read.assert_not_called()
+        self.assertEqual([event["event"] for event in self.events], ["tick_result"] * 3)
+        report = self.runtime.model_budget_status(self.sid)
+        self.assertEqual(report["model_stop_reason"], "unresolved_prior_epoch")
+        self.assertEqual(report["reserved_nano_usd"], 10)
+        self.assertFalse(self.runtime.status(self.sid)["paused"])
+
     def test_venue_unavailable_on_tick_two_does_not_stop_tick_three(self):
         def sleep(delay):
             self.sleeps.append(delay)
@@ -548,7 +561,7 @@ run_polls(runtime, sys.argv[1], SimulatedVenue(sys.argv[2]), Source(), Hold(), m
         with (
             patch.object(sys, "argv", argv),
             patch.dict(os.environ, {"QBT_AGENTS_DSN": DSN}),
-            patch("apps.agents.paper_poll.PaperRuntime.status", side_effect=TypeError("private setup")),
+            patch("apps.agents.paper_poll.PaperRuntime.active_status", side_effect=TypeError("private setup")),
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
@@ -615,7 +628,7 @@ class PollHeartbeatTests(TestCase):
             self.assertTrue(json.loads(marker.read_text())["paused"])
             self.assertFalse(healthy(marker))
 
-    def test_any_tick_result_renews_heartbeat_and_no_payload_is_recorded(self):
+    def test_any_tick_result_renews_heartbeat_without_private_payload(self):
         with tempfile.TemporaryDirectory() as work:
             marker = Path(work) / "heartbeat.json"
             for reason in (
@@ -627,7 +640,10 @@ class PollHeartbeatTests(TestCase):
                     "client_order_id": "private value that must not reach heartbeat",
                 })
                 doc = json.loads(marker.read_text())
-                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked"})
+                self.assertEqual(set(doc), {"beat_epoch", "mode", "paused", "restart_braked",
+                                            "model_health_available", "model_stop_reason", "model_sample_epoch"})
+                self.assertFalse(doc["model_health_available"])
+                self.assertIsNone(doc["model_stop_reason"])
                 self.assertEqual(doc["paused"], reason in {"paused", "venue_mismatch"})
             update_heartbeat(marker, {"event": "tick_error", "error_class": "VenueUnavailable"})
             self.assertFalse(marker.exists())

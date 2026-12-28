@@ -41,6 +41,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Assert checkout ${{ github.sha }}
+        run: test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+
       # Start this workflow for every PR so its required check is always reported.
       - name: Detect stack changes
         id: stack
