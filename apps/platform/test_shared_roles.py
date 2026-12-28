@@ -15,12 +15,13 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
 
 import api
 import object_storage as storage
 from migrate_shared_db import migrate
 from rule_draft_budget import DraftBudget, finish, reserve
-from shared import LOCAL_PROJECT_ID, connect, initialize_runtime
+from shared import LOCAL_PROJECT_ID, connect, initialize_runtime, require_disabled_bootstrap_login
 from test_migrations import scratch_database
 
 pytestmark = pytest.mark.db
@@ -77,6 +78,50 @@ def check_grant_reconciliation():
     migrate()
     with connect() as db:
         assert grant_state(db) == (False, False, True, True)
+
+
+def test_scoped_roles_detect_bootstrap_login_and_existing_session():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set DATABASE_URL to a disposable PostgreSQL instance")
+    names = ("qbt", "qbt_api", "qbt_worker")
+    with psycopg.connect(dsn, autocommit=True) as db:
+        if not db.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            pytest.skip("Role provisioning test needs a disposable admin PostgreSQL instance")
+        if db.execute("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = ANY(%s))", (list(names),)).fetchone()[0]:
+            pytest.skip("Role test needs a disposable cluster without pre-existing bootstrap or service roles")
+        created = []
+        credentials = {}
+        try:
+            for name in names:
+                password = secrets.token_urlsafe(24)
+                db.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(name), sql.Literal(password),
+                ))
+                created.append(name)
+                credentials[name] = make_conninfo(dsn, user=name, password=password)
+
+            def guard(*, should_fail):
+                for role in names[1:]:
+                    with psycopg.connect(credentials[role], row_factory=dict_row) as scoped:
+                        assert not scoped.execute(
+                            "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') AS allowed",
+                        ).fetchone()["allowed"]
+                        if should_fail:
+                            with pytest.raises(RuntimeError, match="requires the bootstrap PostgreSQL role"):
+                                require_disabled_bootstrap_login(scoped)
+                        else:
+                            require_disabled_bootstrap_login(scoped)
+
+            guard(should_fail=True)
+            with psycopg.connect(credentials["qbt"]) as old_session:
+                db.execute("ALTER ROLE qbt NOLOGIN")
+                assert old_session.execute("SELECT current_user").fetchone()[0] == "qbt"
+                guard(should_fail=True)
+            guard(should_fail=False)
+        finally:
+            for name in reversed(created):
+                db.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
 
 
 @pytest.mark.parametrize("old_fixture", [None, "pre_project.sql"], ids=["fresh", "upgrade"])

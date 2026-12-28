@@ -17,6 +17,30 @@ class VenueUnavailable(VenueError):
     """The outcome is unknown or temporarily unavailable; reconcile before retry."""
 
 
+class VenueAccountMismatch(VenueUnavailable):
+    """A trusted account response positively mismatched its configured paper-account pin.
+
+    In submit(), adapters MUST raise this only before any order-creating
+    request. Do not use this for missing/malformed identity or transport errors.
+    """
+
+
+class VenuePreflightFailed(VenueUnavailable):
+    """Positive proof that the current invocation attempted no order-creating request.
+
+    Every adapter MUST raise this only for a failed read before attempting any
+    order-creating request. Errors from issuing or parsing a write are ambiguous
+    unless there is separate confirmed venue evidence; do not use this exception
+    for them. The runtime may release the reservation on this proof.
+    """
+
+    def __init__(self, stage: Literal["account", "asset", "clock", "position"]):
+        if stage not in ("account", "asset", "clock", "position"):
+            raise ValueError("Invalid submission preflight stage")
+        self.stage = stage
+        super().__init__(f"Paper submission {stage} preflight failed before POST")
+
+
 class VenueOrderReportUnusable(VenueUnavailable):
     """A pinned paper account returned the exact requested ID, but no usable order snapshot."""
 

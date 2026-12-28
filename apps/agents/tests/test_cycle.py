@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from apps.agents.cycle import DecisionInput, PaperBalances, RiskLimits, run_cycle
 from apps.agents.paper import Bar, Proposal
-from apps.agents.runtime import GuardError, Lease, LeaseLost
+from apps.agents.runtime import GuardError, Lease, LeaseLost, ModelStopReason
 from apps.agents.venue_contract import OrderIntent
 
 
@@ -188,10 +188,36 @@ class CycleTests(TestCase):
         def lease_lost(*_args):
             raise LeaseLost
 
-        self.runtime.reserve_model_call = lease_lost
+        self.runtime.reserve_model_call_with_reason = lease_lost
         with self.assertRaises(LeaseLost):
             self.run_with(Gateway())
         self.assertFalse(self.runtime.decisions)
+
+    def test_typed_model_admission_denial_records_hold_without_attempting_provider(self):
+        calls = []
+
+        class Gateway:
+            persistent_budget = ("a" * 64, 10, 10, 100)
+
+            def decide(self, snapshot):
+                calls.append(snapshot)
+                raise AssertionError("model called after a denied reservation")
+
+        for denial in (*ModelStopReason, "not_eligible"):
+            with self.subTest(denial=denial):
+                self.runtime = FakeRuntime()
+                self.runtime.reserve_model_call_with_reason = lambda *_args, denial=denial: denial
+                self.runtime.record_model_receipt = self.fail
+                result = self.run_with(Gateway())
+                self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))
+                _, _, intent = next(iter(self.runtime.decisions.values()))
+                self.assertTrue(intent["provider_budget_denied"])
+                if isinstance(denial, ModelStopReason):
+                    self.assertEqual(intent["model_stop_reason"], denial.value)
+                else:
+                    self.assertNotIn("model_stop_reason", intent)
+                self.assertFalse(self.runtime.sent)
+        self.assertFalse(calls)
 
     def test_guarded_receipt_failure_always_records_hold_instead_of_proposal(self):
         class Gateway:
@@ -207,7 +233,7 @@ class CycleTests(TestCase):
                                ("usage_unknown", "provider_failure"), ("not_sent", "provider_failure")):
             with self.subTest(status=status):
                 self.runtime = FakeRuntime()
-                self.runtime.reserve_model_call = lambda *args: True
+                self.runtime.reserve_model_call_with_reason = lambda *_args: None
                 self.runtime.record_model_receipt = lambda *args, status=status: status
                 result = self.run_with(Gateway())
                 self.assertEqual((result.state, result.reason), ("hold", reason))
@@ -222,7 +248,7 @@ class CycleTests(TestCase):
             def decide(self, snapshot):
                 raise ValueError("private")
 
-        self.runtime.reserve_model_call = lambda *args: True
+        self.runtime.reserve_model_call_with_reason = lambda *_args: None
         self.runtime.record_model_receipt = self.fail
         result = self.run_with(Gateway())
         self.assertEqual((result.state, result.reason), ("hold", "provider_failure"))

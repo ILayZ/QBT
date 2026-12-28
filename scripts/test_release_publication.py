@@ -81,6 +81,8 @@ class PublicationTests(unittest.TestCase):
                                   "GITHUB_SHA": SOURCE, "IMAGE": IMAGE}).start()
 
     def invoke(self, step, *args):
+        if step == "image" and "--expected-image-id" not in args:
+            args += ("--expected-image-id", LOCAL)
         out, err = io.StringIO(), io.StringIO()
         with patch("sys.argv", ["release_publication.py", step, *args]):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -100,6 +102,12 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("Reusing previously published image", err)
         self.assertEqual(self.remote.calls.count(("docker", "push", TAG)), 1)
         self.assertEqual(self.invoke("verify", "--digest", REMOTE)[0], 0)
+
+    def test_loaded_image_must_match_smoke_receipt_before_registry_access(self):
+        code, _, error = self.invoke("image", "--archive", "tested.tar.gz", "--expected-image-id", OTHER)
+        self.assertEqual(code, 1)
+        self.assertIn("smoke-tested image", error)
+        self.assertFalse(any(call[:2] in {("docker", "buildx"), ("docker", "push")} for call in self.remote.calls))
 
     def test_existing_draft_on_second_page_or_published_release_never_pushes(self):
         for draft in (True, False):
