@@ -1,0 +1,26 @@
+{
+  "version": "qbt-rx-eur-v1",
+  "snapshot_utc_day": "2027-01-01",
+  "cutoff_source": "balance.metadata.timestamp",
+  "report_currency": "EUR",
+  "valuation": "causal-mid",
+  "funding_modes": ["eur-equivalent", "common-in-kind"],
+  "clock": {"bar_seconds": 3600, "decision_hour_utc": 0, "max_deferral_bars": 2, "proposal_lag_bars": 1},
+  "matched": {"symbol": "BTC/EUR", "daily_cap_eur": "5", "action_fraction": ["0", "1"]},
+  "cohorts": ["full-cash-until-listed", "common-restart", "matched-btc"],
+  "endpoints": {
+    "primary": "terminal-marked-eur",
+    "secondary": ["liquidation-eur", "excess-vs-cash", "excess-vs-actual", "excess-vs-btc-on-receipt"]
+  },
+  "seeds": [1, 2, 3, 4, 5],
+  "fold_edges_utc": [
+    "2024-01-01T00:00:00Z",
+    "2025-01-01T00:00:00Z",
+    "2025-07-01T00:00:00Z",
+    "2026-01-01T00:00:00Z",
+    "2026-07-01T00:00:00Z",
+    "2027-01-01T00:00:00Z"
+  ],
+  "cost_multipliers": {"zero": 0, "base": 1, "stress": 2},
+  "quality": {"max_mark_age_seconds": 3600, "max_missing_required_marks": 0, "max_unexplained_eur": "0.01"}
+}
