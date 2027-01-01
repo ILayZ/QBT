@@ -37,8 +37,10 @@ checkpoint lineage externally. Each RL export covers precisely the selected
 slice, including idle rows. The feed ID must match literally. For validation
 and test the dates must match the specified protocol fold. A forward window
 must begin at or after its test end. Use the same absolute daily funding phase
-as forward replay when generating RL schedule state. If that cannot be
-demonstrated, exclude the comparison from prospective evidence.
+as forward replay. The current RL environment starts its calendar at zero,
+so this adapter rejects windows whose first absolute slot is not divisible
+by 24, including [40,104). Both supported forward templates require this
+check because current gate reports use aligned scheduling.
 
 Coverage records the absolute slot, UTC bar open, observation hash, two raw
 proposals and local application index. Each initial action defaults to defer.

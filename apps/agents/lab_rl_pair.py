@@ -67,6 +67,7 @@ def check_forward(folder, pins, lab):
     idx = pins["holdout"]
     require(type(idx) is int and 0 <= idx < len(gate["holdouts"]), "invalid holdout")
     a, b = gate["holdouts"][idx]
+    require(a % lab["every_bars"] == 0, "funding phase differs from the local RL schedule")
     return plan, bars[a:b], rows[a:b], actions[a:b], a
 
 

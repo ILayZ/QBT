@@ -19,7 +19,7 @@ from apps.agents.paper import load_json, read_bars
 SPEC = Path(__file__).resolve().parents[1] / "examples" / "agent-lab" / "rl-protocol.json"
 
 
-def fixture(root: Path):
+def fixture(root: Path, first=24):
     root.mkdir(parents=True)
     spec = load_json(SPEC.read_text())
     start = timestamp("2030-01-01T00:00:00Z")
@@ -28,7 +28,7 @@ def fixture(root: Path):
         **identity, "version": 1, "engine_git_sha": "b" * 40, "start": utc(start),
         "end": utc(start + 72 * HOUR), "bar_seconds": 3600,
         "gate": {
-            "version": 1, "lab_spec": spec["lab"], "train": [0, 24], "holdouts": [[24, 48], [48, 72]],
+            "version": 1, "lab_spec": spec["lab"], "train": [0, first], "holdouts": [[first, 48], [48, 72]],
             "thresholds": {"min_bars": 4, "min_return_advantage": "0.01", "min_drawdown_reduction": "0.01",
                            "max_return_shortfall": "0.01"},
         },
@@ -45,14 +45,14 @@ def fixture(root: Path):
             for name in ("comparison-spec.json", "shadow-spec.json", "bars.csv", "evidence.json"):
                 (root / name).write_bytes(archive.read(name))
     evidence = load_json((root / "evidence.json").read_text())
-    bars = read_bars(root / "bars.csv")[0][24:48]
+    bars = read_bars(root / "bars.csv")[0][first:48]
     policy = {
         "version": "qbt-rl-proposals-v1", "split": "forward", "fold": 0, "feed_id": identity["feed_id"],
         "symbol": "BTC/USD", "algorithm": "finrl-ppo", "seed": 1, "checkpoint_sha256": "c" * 64,
         "protocol_sha256": protocol_digest(spec), "bars_sha256": digest(bars_csv(bars)),
         "features_sha256": "d" * 64, "training_end_exclusive": spec["folds"][0]["validation_start"],
         "rows": [{"timestamp": b.time, "proposal": "defer" if i == 0 else "buy",
-                  "applied_bar": i + 1 if i < 23 else None} for i, b in enumerate(bars)],
+                  "applied_bar": i + 1 if i + 1 < len(bars) else None} for i, b in enumerate(bars)],
     }
     pins = {
         "registration_sha256": evidence["registration_sha256"], "journal_head_sha256": evidence["journal_head_sha256"],
@@ -148,6 +148,13 @@ class PairTests(unittest.TestCase):
         self.rl["rows"][0]["proposal"] = "buy"
         with self.assertRaisesRegex(ValueError, "raw RL digest"):
             self.run_pair()
+
+    def test_non_aligned_absolute_phase(self):
+        folder = Path(self.tmp.name) / "misaligned"
+        fixture(folder, first=16)
+        pins = load_json((folder / "pins.json").read_text())
+        with self.assertRaisesRegex(ValueError, "funding phase"):
+            pair(folder, (folder / "rl.json").read_bytes(), self.spec, pins)
 
     def test_cli_exclusion_only(self):
         out = Path(self.tmp.name) / "excluded"
