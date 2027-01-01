@@ -78,3 +78,15 @@ class ReplayProtocolTest(unittest.TestCase):
                 window(invalid)
         with self.assertRaises(ValueError):
             window(row(SLOT), end=SLOT)
+
+    def test_exact_funding_across_large_balances_and_dust(self):
+        amount = "123456789012345678901234.567891234567891234567891"
+        dust = "0.000000000000000000000001"
+        replay = window(
+            row(START, amount, "opening", "X"),
+            row(SLOT, dust),
+            row(END, amount, "withdrawal", "X"),
+            quote=lambda _, at: (Decimal("1.25"), at),
+        )
+        self.assertEqual(replay.flows[0].eur, Decimal("154320986265432098626543.20986404320986404320986375"))
+        self.assertEqual(cash_at(replay, replay.cutoff), Decimal(dust))
