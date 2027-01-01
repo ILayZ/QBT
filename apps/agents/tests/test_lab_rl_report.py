@@ -87,14 +87,14 @@ class ReportTests(unittest.TestCase):
             markers.write_bytes(canonical([valuation_hour]))
             marker_sha = digest(markers.read_bytes())
             plan.update(version="qbt-lab-rl-v2", valuation_only_sha256=marker_sha)
-            manifest.update(version="qbt-lab-rl-data-v2", protocol_sha256=protocol_digest(plan))
+            manifest.update(version="qbt-lab-rl-data-v2", protocol_sha256=digest(canonical(plan)))
             manifest["provenance"]["valuation_only_sha256"] = marker_sha
         manifest_path = build_dir / "manifest.json"
         manifest_path.write_bytes(canonical(manifest))
         score = copy.deepcopy(self.fixture)
         score.update(status="historical", matched={"status": "unavailable"})
         score["inputs"] = {
-            "manifest": digest(manifest_path.read_bytes()), "protocol": protocol_digest(plan), "ledgers": []
+            "manifest": digest(manifest_path.read_bytes()), "protocol": digest(canonical(plan)), "ledgers": []
         }
         models = root / "models"
         for i, fold in enumerate(manifest["folds"]):
@@ -147,11 +147,15 @@ class ReportTests(unittest.TestCase):
                 generate_historical(root / "failed", score_path, digest(score_path.read_bytes()), *args[2:])
             self.assertFalse((root / "failed").exists())
 
-    @unittest.skipUnless(hasattr(lab_rl_data, "load_valuation_only"), "requires the v2 evaluator")
     def test_guarded_historical_ingest_checks_valuation_only_sidecar(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, args = self.historical_bundle(root, valuation_hour="2024-01-11T12:00:00Z")
+            if not hasattr(lab_rl_data, "load_valuation_only"):
+                with self.assertRaisesRegex(ValueError, "v2 evaluator required"):
+                    generate_historical(root / "failed", *args)
+                self.assertFalse((root / "failed").exists())
+                return
             generate_historical(root / "report", *args)
             report = load_json((root / "report" / "report.json").read_text())
             markers = args[3] / "valuation-only.json"
@@ -161,12 +165,13 @@ class ReportTests(unittest.TestCase):
                 generate_historical(root / "failed", *args)
             self.assertFalse((root / "failed").exists())
 
-    @unittest.skipUnless(hasattr(lab_rl_data, "load_valuation_only"), "requires the v2 evaluator")
     def test_guarded_historical_ingest_rejects_contribution_on_pinned_valuation_hour(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, args = self.historical_bundle(root, valuation_hour="2024-01-11T00:00:00Z")
-            with self.assertRaisesRegex(ValueError, "overlaps a valuation-only hour"):
+            expected = ("overlaps a valuation-only hour" if hasattr(lab_rl_data, "load_valuation_only")
+                        else "v2 evaluator required")
+            with self.assertRaisesRegex(ValueError, expected):
                 generate_historical(root / "failed", *args)
             self.assertFalse((root / "failed").exists())
 

@@ -6,6 +6,7 @@ import tempfile
 from fractions import Fraction
 from pathlib import Path
 
+from . import lab_rl_data
 from .finrl_cpu.evaluate import locked
 from .finrl_cpu.train import verified
 from .lab_prereg import canonical, digest, hex_digest
@@ -52,16 +53,17 @@ def replay(document, plan, manifest, build_dir):
 
 
 def replay_metrics(document, plan, manifest, build_dir):
+    guarded = plan["version"] == GUARDED_PROTOCOL
+    loader = getattr(lab_rl_data, "load_valuation_only", None)
+    require(not guarded or callable(loader), "v2 evaluator required for valuation-only replay")
     require(document["inputs"]["protocol"] == protocol_digest(plan), "protocol mismatch")
     require(document["inputs"]["manifest"] == digest(canonical(manifest)), "manifest mismatch")
     require(len(document["folds"]) == len(manifest["folds"]) == len(plan["folds"])
             == len(document["attempts"]) == len(document["selections"])
             == len(document["inputs"]["ledgers"]), "fold count mismatch")
     panel_options = {}
-    if plan["version"] == GUARDED_PROTOCOL:
-        from .lab_rl_data import load_valuation_only
-
-        panel_options["valuation_only"] = load_valuation_only(plan, manifest, build_dir)
+    if guarded:
+        panel_options["valuation_only"] = loader(plan, manifest, build_dir)
     results = []
     for i, (fold, entry, bounds) in enumerate(zip(document["folds"], manifest["folds"], plan["folds"], strict=True)):
         require(fold["fold"] == i and fold["inputs"] == entry["test"], "fold identity mismatch")
