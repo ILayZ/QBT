@@ -1,0 +1,80 @@
+{
+  "version": "qbt-lab-rl-v1",
+  "bars_sha256": "3521db6922307215f14fc49379935e2bd76161a536eb013a27177c892e35fe70",
+  "folds": [
+    {
+      "train_start": "2024-01-01T00:00:00Z",
+      "validation_start": "2024-01-01T04:00:00Z",
+      "test_start": "2024-01-01T08:00:00Z",
+      "test_end": "2024-01-01T12:00:00Z"
+    }
+  ],
+  "lab": {
+    "version": 1,
+    "symbol": "BTC/USD",
+    "initial_cash": "1000",
+    "contribution": "100",
+    "every_bars": 24,
+    "max_deferral_bars": 2,
+    "fee_fraction": "0.001",
+    "slippage_fraction": "0.0005",
+    "rule_dip_fraction": "0.025"
+  },
+  "clock": {
+    "bar_seconds": 3600,
+    "apply_lag": 1,
+    "fill_lag_after_application": 1,
+    "first": "defer"
+  },
+  "search": {
+    "algorithms": [
+      "finrl-ppo",
+      "finrl-a2c",
+      "sb3-dqn"
+    ],
+    "selection": "max-validation-btc-per-usd-mean-over-seeds-then-earliest-checkpoint",
+    "features": [
+      "return-1h",
+      "return-24h",
+      "volatility-24h",
+      "candle-return",
+      "schedule"
+    ],
+    "failed_trial": "record-and-invalidate-family",
+    "seeds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "trials_per_algorithm_per_fold": 5,
+    "steps_per_trial": 100000
+  },
+  "analysis": {
+    "primary": "historical-paired-btc-per-contributed-usd-vs-dca-after-execution-costs",
+    "exploratory": [
+      "native-dip",
+      "lagged-always-buy",
+      "matched-llm"
+    ],
+    "diagnostics": [
+      "residual-usd",
+      "terminal-usd",
+      "twr",
+      "drawdown",
+      "exposure",
+      "forced",
+      "inference-usd"
+    ],
+    "missing_slot": "invalidate-affected-panel",
+    "insufficient": "inconclusive",
+    "minimum_relative_bps": 5,
+    "minimum_complete_blocks": 20,
+    "block_days": 7,
+    "method": "paired-nonoverlapping-block-bootstrap-bonferroni-three-two-sided",
+    "family_alpha": "0.05",
+    "resamples": 20000,
+    "bootstrap_seed": 444
+  }
+}
