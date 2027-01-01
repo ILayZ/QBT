@@ -39,3 +39,12 @@ jobs:
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
             env FINRL_ARCHIVE="$RUNNER_TEMP/finrl.tar.gz" \
             "$RUNNER_TEMP/finrl/bin/python" -m unittest apps.agents.finrl_cpu.check_training -v
+      - name: Replay frozen report after bounded training smoke without network
+        run: |
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            "$RUNNER_TEMP/finrl/bin/python" -m apps.agents.lab_rl_report --out "$out/replay"
+          for file in protocol.json manifest.json report.json; do
+            cmp "$out/replay/$file" "apps/agents/examples/agent-lab/rl-report/$file"
+          done
