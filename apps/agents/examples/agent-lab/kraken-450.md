@@ -23,7 +23,9 @@ Missing UTC hour opens, with inclusive ranges:
 - 2025-08-28 09:00
 - 2025-11-01 16:00–20:00
 
-The importer rejected the source at row 3046 with `duplicate, unordered or missing hour`. The official 1-, 5- and 15-minute archive members contain zero candles in all 21 gaps. For each missing hour, the [Kraken Trades API](https://docs.kraken.com/exchange/guides/general/historical-data) was queried with `since` set to one nanosecond before the hour and `count=1`. All 21 returned the first trade at or after the following hour. There were no traded opens or closes to reconstruct.
+All 21 missing hours open between 04:00 and 20:00 UTC. The v1 contribution at 00:00 UTC and possible fill hours at 01:00–03:00 UTC each have observed bars in every test day. The gaps still invalidate the contiguous-hour input contract and affect hourly observation and feature clocks.
+
+The importer rejected the source at row 3046 with `duplicate, unordered or missing hour`. The official 1-, 5- and 15-minute archive members contain zero candles in all 21 gaps. For each missing hour, the [Kraken Trades API](https://docs.kraken.com/exchange/guides/general/historical-data) was queried with `since` set to one nanosecond before the hour and `count=1`. All 21 returned the first trade at or after the following hour. There were no traded opens or closes to reconstruct. The SHA-256 of the local timestamp-and-ID verification record is `63e9b4f0338bd9c86b4dc256f07b3eed78d1765b624649498694b8e2a4a3fdbb`.
 
 | CRC-verified archive member | SHA-256 |
 | --- | --- |
