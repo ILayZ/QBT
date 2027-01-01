@@ -71,3 +71,5 @@ To capture timestamped proposals on future bars, see [forward shadow capture](RE
 
 The [paper MVP](README-mvp.md) tests broker integration and restart behavior
 separately. The seven-day external paper soak remains tracked in #215.
+
+The [offline RL benchmark report and replay runbook](README-lab-rl-report.md) summarize synthetic evidence and open research gaps.

@@ -76,6 +76,16 @@ jobs:
       - name: Test exact release artifact smoke
         run: python -m unittest discover -s scripts -p 'test_release_artifact_smoke.py'
 
+      - name: Replay frozen synthetic RL benchmark
+        run: |
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          python -m apps.agents.lab_rl_report --out "$out/replay"
+          for file in protocol.json manifest.json report.json; do
+            cmp "$out/replay/$file" "apps/agents/examples/agent-lab/rl-report/$file"
+          done
+          python -m unittest apps.agents.tests.test_lab_rl_report -v
+
       - name: Test offline agent replay
         run: |
           python -m unittest discover -s apps/agents/tests -v

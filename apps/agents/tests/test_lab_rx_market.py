@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -99,6 +100,20 @@ class TestMarket(unittest.TestCase):
             path.write_bytes(json_bytes(source))
             with self.assertRaises(InvalidInput):
                 MarketData.load(path)
+
+    def test_equal_freshness_uses_stable_source_identity(self):
+        source = json.loads(MARKET.read_bytes())
+        alternate = copy.deepcopy(source["series"][1])
+        alternate["source"] = "zzz-synthetic-alternate"
+        alternate["rows"][1]["mid"] = "13"
+        source["series"].append(alternate)
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "fixture.json"
+            for later_mid in ("14", "15", "16", "17"):
+                alternate["rows"][2]["mid"] = later_mid
+                path.write_bytes(json_bytes(source))
+                market = MarketData.load(path)
+                self.assertEqual(market.quote("BTC", at(10, 5)), (Decimal(13), at(10)))
 
     def test_expired_history_uses_assumption_and_reject_is_explicit(self):
         source = json.loads(MARKET.read_bytes())

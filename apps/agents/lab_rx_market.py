@@ -87,6 +87,10 @@ class Series:
     published: tuple[datetime, ...]
     fingerprint: str
 
+    @property
+    def identity(self) -> tuple[str, ...]:
+        return self.asset, self.quote, self.venue, self.source, self.convention, self.kind
+
     def lookup(self, at: datetime, max_age: timedelta, *, opening: bool) -> Observation | None:
         if (opening and self.convention != "hourly_open") or (not opening and self.convention == "hourly_open"):
             return None
@@ -259,7 +263,7 @@ class MarketData:
     ) -> None:
         if max_age <= timedelta(0):
             raise InvalidInput("max market age must be positive")
-        series_keys = {(s.asset, s.quote, s.venue, s.source, s.convention, s.kind) for s in series}
+        series_keys = {dataset.identity for dataset in series}
         schedule_keys = {(s.asset, s.quote, s.venue, s.basis, s.effective, s.available) for s in schedules}
         if len(series_keys) != len(series) or len(schedule_keys) != len(schedules):
             raise InvalidInput("ambiguous market series or execution schedule")
@@ -327,7 +331,7 @@ class MarketData:
         # Direct exact outranks exact crosses, followed by proxy paths. Ties use freshness and stable metadata.
         best = min((p.coverage == "proxy", len(p.legs)) for p in candidates)
         eligible = [p for p in candidates if (p.coverage == "proxy", len(p.legs)) == best]
-        return max(eligible, key=lambda p: (p.timestamp, tuple(leg.series.fingerprint for leg in p.legs)))
+        return max(eligible, key=lambda p: (p.timestamp, tuple(leg.series.identity for leg in p.legs)))
 
     def mark(self, asset: str, at: datetime) -> Price | None:
         return self._price(asset, at, opening=False)
