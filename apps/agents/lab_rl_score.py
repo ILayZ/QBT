@@ -122,5 +122,6 @@ def costs(reported, cpu_inference, cpu_training, gross_usd):
     return {
         "billed_usd": None, "reported_llm_estimate_usd": estimate,
         "estimated_cpu_inference_usd": cpu_inference, "amortized_training_usd": cpu_training,
-        "estimated_net_rl_vs_llm_usd": gross_usd + estimate - cpu_inference - cpu_training if known else None,
+        "verified_net_rl_vs_llm_usd": None, "receipts": "unverified",
+        "hypothetical_net_rl_vs_llm_usd": gross_usd + estimate - cpu_inference - cpu_training if known else None,
     }
