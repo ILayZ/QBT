@@ -45,12 +45,19 @@ The authorized v2 study keeps the original folds and fills the calendar with 21 
 
 All boundaries are at midnight UTC. Template v1 sets five seeds and 100,000 steps per trial for each of PPO, A2C and DQN, with selection at 50,000 or 100,000 steps using validation only. Each arm uses a $100 daily contribution, two-hour deferral, 0.001 fee and 0.0005 slippage. LLM evidence is outside this run. Operating costs remain unknown.
 
-Run the preparation tool from a clean checkout after authorizing and verifying the complete dataset. The input format is the standard `timestamp,open,close` CSV and the [RL data](../../lab_rl_data.py) source JSON. Set venue to `Kraken` and retain raw acquisition and conversion provenance separately.
+From a clean checkout, use the verified Kraken archive member and checked-in study metadata to reproduce the input. The public Kraken download supplies a split ZIP archive. Assemble its parts in numeric order before extracting `XBTUSD_60.csv`, or extract only its ZIP member via byte ranges with CRC verification. Keep the member local.
+
+```bash
+PYTHONPATH=. python apps/agents/examples/agent-lab/canonicalize_kraken_450.py \
+  --member "$work/XBTUSD_60.csv" --out "$work/input"
+```
+
+The canonicalizer verifies the exact archive member, then emits the standard `timestamp,open,close` CSV and the [RL data](../../lab_rl_data.py) source JSON. Verify the resulting input hashes by running the preparation tool.
 
 ```bash
 PYTHONPATH=. python apps/agents/examples/agent-lab/prepare_kraken_450.py \
-  --bars "$work/kraken-bars.csv" --source "$work/source.json" \
-  --valuation-only "$work/valuation-only.json" --out "$work/prepared"
+  --bars "$work/input/bars.csv" --source "$work/input/source.json" \
+  --valuation-only "$work/input/valuation-only.json" --out "$work/prepared"
 ```
 
 Record the resulting canonical protocol and input hashes externally before training. Run the existing [CPU training and scoring procedure](../../README-lab-rl-score.md), using one clean output directory for each fold and recording the ordered training-ledger hashes externally before scoring. The externally recorded [input pins](kraken-450/inputs.json) bind the [protocol](kraken-450/protocol.json), [manifest](kraken-450/manifest.json) and [valuation-only hours](kraken-450/valuation-only.json). The [acquisition provenance](kraken-450/provenance.json) distinguishes the marks from trades.
