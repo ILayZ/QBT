@@ -23,7 +23,15 @@ Missing UTC hour opens, with inclusive ranges:
 - 2025-08-28 09:00
 - 2025-11-01 16:00–20:00
 
-The importer rejected the source at row 3046 with `duplicate, unordered or missing hour`. Further source checks must establish exact actual trade-derived opens and closes before using any additional rows.
+The importer rejected the source at row 3046 with `duplicate, unordered or missing hour`. The official 1-, 5- and 15-minute archive members contain zero candles in all 21 gaps. For each missing hour, the [Kraken Trades API](https://docs.kraken.com/exchange/guides/general/historical-data) was queried with `since` set to one nanosecond before the hour and `count=1`. All 21 returned the first trade at or after the following hour. There were no traded opens or closes to reconstruct.
+
+| CRC-verified archive member | SHA-256 |
+| --- | --- |
+| `XBTUSD_1.csv` | `4e4f3fea9de2655e8da4751efbbf72c4c319447c337adf079c1bcd70a0c91e17` |
+| `XBTUSD_5.csv` | `f97bed90bb2361fb2199abf3697304979489e49ae07c7aeccd4f48dc0a7bfdc6` |
+| `XBTUSD_15.csv` | `4cbb39ef577e383b13cbff81ee2973a38eed4b6d5d250c0388300bcf1e05a9f9` |
+
+Training and historical scoring are blocked. The longest contiguous segment spans 286 days and six hours before warm-up and splitting. Using it would require new folds under an amended preregistration. Keeping the original calendar span would require a separately preregistered method for handling absent trade hours and an audit of features, contribution timing and execution. Both would answer a different study design.
 
 ## Requested protocol
 
