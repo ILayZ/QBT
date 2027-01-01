@@ -108,7 +108,8 @@ def validate_spec(raw: object, size: int) -> dict:
 
 
 def _simulate(
-    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool, valuation_only: frozenset[str],
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *,
+    audit_idle: bool, valuation_only: frozenset[str],
 ) -> dict:
     frames = policy_frames(bars, spec, schedule, policy, audit_idle=audit_idle, valuation_only=valuation_only)
     events = []
@@ -120,7 +121,8 @@ def _simulate(
 
 
 def policy_frames(
-    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool, valuation_only: frozenset[str] = frozenset(),
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *,
+    audit_idle: bool, valuation_only: frozenset[str] = frozenset(),
 ) -> Generator[list[dict], None, dict]:
     """Advance a validated simulation one bar per next(), returning final metrics on exhaustion.
 

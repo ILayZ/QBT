@@ -8,7 +8,6 @@ from apps.agents.lab_rl_data import build, ingest
 from apps.agents.lab_rl_protocol import VALUATION_VERSION, protocol_digest
 from apps.agents.paper import load_json
 
-
 START = "2023-01-01T00:00:00Z"
 END = "2026-07-01T00:00:00Z"
 ROWS = 30648
