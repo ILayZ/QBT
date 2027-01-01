@@ -33,7 +33,7 @@ The importer rejected the source at row 3046 with `duplicate, unordered or missi
 | `XBTUSD_5.csv` | `f97bed90bb2361fb2199abf3697304979489e49ae07c7aeccd4f48dc0a7bfdc6` |
 | `XBTUSD_15.csv` | `4cbb39ef577e383b13cbff81ee2973a38eed4b6d5d250c0388300bcf1e05a9f9` |
 
-Training and historical scoring are blocked. The longest contiguous segment spans 286 days and six hours before warm-up and splitting. Using it would require new folds under an amended preregistration. Keeping the original calendar span would require a separately preregistered method for handling absent trade hours and an audit of features, contribution timing and execution. Both would answer a different study design.
+The authorized v2 study keeps the original folds and fills the calendar with 21 explicitly marked valuation-only rows. Each marker uses the prior traded close for both open and close, including during causal feature computation. The simulator rejects any contribution or potential fill window that overlaps a marker, and rejects any queued fill on a marked hour in every policy. A marked row may contribute to valuation and feature clocks.
 
 ## Requested protocol
 
@@ -49,9 +49,10 @@ Run the preparation tool from a clean checkout after authorizing and verifying t
 
 ```bash
 PYTHONPATH=. python apps/agents/examples/agent-lab/prepare_kraken_450.py \
-  --bars "$work/kraken-bars.csv" --source "$work/source.json" --out "$work/prepared"
+  --bars "$work/kraken-bars.csv" --source "$work/source.json" \
+  --valuation-only "$work/valuation-only.json" --out "$work/prepared"
 ```
 
-Record the resulting canonical protocol and input hashes externally before training. Run the existing [CPU training and scoring procedure](../../README-lab-rl-score.md), using one clean output directory for each fold and recording the ordered training-ledger hashes externally before scoring. The preregistered real run produces no verified pins until exact input coverage passes.
+Record the resulting canonical protocol and input hashes externally before training. Run the existing [CPU training and scoring procedure](../../README-lab-rl-score.md), using one clean output directory for each fold and recording the ordered training-ledger hashes externally before scoring. The externally recorded [input pins](kraken-450/inputs.json) bind the [protocol](kraken-450/protocol.json), [manifest](kraken-450/manifest.json) and [valuation-only hours](kraken-450/valuation-only.json). The [acquisition provenance](kraken-450/provenance.json) distinguishes the marks from trades.
 
 The clean CPU environment passed the 32-step compatibility smoke for all three backends. FinRL source revision is `be9fca7f592fabada1efce64ffeb013b07a5c453` and the downloaded source SHA-256 is `51805e0f3f88131fac26a8ae284985e0df0b1699f27ecde1c2fcfb4eb8d7a6e7`. Keep raw bars and checkpoint archives outside Git.
