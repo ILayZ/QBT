@@ -30,3 +30,12 @@ jobs:
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
             "$RUNNER_TEMP/finrl/bin/python" -I smoke.py "$RUNNER_TEMP/finrl.tar.gz"
+      - name: Verify Gymnasium and Agent Lab parity without network
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            "$RUNNER_TEMP/finrl/bin/python" -m unittest apps.agents.finrl_cpu.check_env -v
+      - name: Train and reload six synthetic validation checkpoints
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env FINRL_ARCHIVE="$RUNNER_TEMP/finrl.tar.gz" \
+            "$RUNNER_TEMP/finrl/bin/python" -m unittest apps.agents.finrl_cpu.check_training -v

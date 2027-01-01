@@ -3,6 +3,7 @@
 import argparse
 import csv
 import re
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import (
@@ -57,6 +58,10 @@ class Contribution:
 def validate_bars(bars: list[Bar], data_sha: str) -> None:
     if not isinstance(data_sha, str) or re.fullmatch(r"[a-f0-9]{64}", data_sha) is None:
         raise InvalidInput("data fingerprint must be SHA-256")
+    validate_bar_values(bars)
+
+
+def validate_bar_values(bars: list[Bar]) -> None:
     if not 2 <= len(bars) <= MAX_BARS:
         raise InvalidInput(f"comparison requires between 2 and {MAX_BARS} bars")
     prior = None
@@ -105,6 +110,23 @@ def validate_spec(raw: object, size: int) -> dict:
 def _simulate(
     bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool,
 ) -> dict:
+    frames = policy_frames(bars, spec, schedule, policy, audit_idle=audit_idle)
+    events = []
+    while True:
+        try:
+            events.extend(next(frames))
+        except StopIteration as done:
+            return {"metrics": done.value, "events": events}
+
+
+def policy_frames(
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool,
+) -> Generator[list[dict], None, dict]:
+    """Advance a validated simulation one bar per next(), returning final metrics on exhaustion.
+
+    The agent reads only the current action slot at each close. The caller can
+    fill it just before advancing. Never suspend inside the decimal context.
+    """
     n = len(bars)
     cash = Decimal(spec["initial_cash"])
     contribution = Decimal(spec["contribution"])
@@ -117,16 +139,17 @@ def _simulate(
     starts = {item.start: item for item in schedule}
     pending: list[Contribution] = []
     queued: list[Contribution] = []
-    events: list[dict] = []
     fill_count = forced_count = dust_count = 0
 
     def emit(idx: int, kind: str, **fields: object) -> None:
         events.append({"bar": idx, "timestamp": bars[idx].time, "event": kind, **fields})
 
-    with localcontext(Context(
+    arithmetic = Context(
         prec=64, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow],
-    )):
-        for i, bar in enumerate(bars):
+    )
+    for i, bar in enumerate(bars):
+        events: list[dict] = []
+        with localcontext(arithmetic):
             # External contributions arrive at the open. Isolate the previous-close
             # to current-open return before introducing the external cash.
             open_equity = cash + quantity * bar.open
@@ -193,7 +216,9 @@ def _simulate(
                 else:
                     held.append(item)
             pending = held
+        yield events
 
+    with localcontext(arithmetic):
         if pending or queued:
             raise RuntimeError("comparison left an unresolved contribution")
         metrics = {
@@ -209,7 +234,7 @@ def _simulate(
             "forced": forced_count,
             "dust": dust_count,
         }
-    return {"metrics": metrics, "events": events}
+    return metrics
 
 
 def contribution_schedule(size: int, spec: dict, start_bar: int) -> tuple[Contribution, ...]:
@@ -221,6 +246,18 @@ def contribution_schedule(size: int, spec: dict, start_bar: int) -> tuple[Contri
     return tuple(Contribution(i, i + horizon) for i in range(first, last_possible + 1, every))
 
 
+def checked_schedule(size: int, spec: dict, start_bar: int) -> tuple[Contribution, ...]:
+    """Apply the comparator's capacity limits to a validated spec."""
+    if type(start_bar) is not int or not 0 <= start_bar <= MAX_BARS - size:
+        raise InvalidInput("start_bar must fit the bounded source bar indices")
+    scheduled = contribution_schedule(size, spec, start_bar)
+    if not scheduled:
+        raise InvalidInput("window contains no aligned contribution with a complete deferral cycle")
+    if len(scheduled) * (spec["max_deferral_bars"] + 1) > MAX_DECISIONS_PER_POLICY:
+        raise InvalidInput(f"comparison may exceed {MAX_DECISIONS_PER_POLICY} decisions per policy")
+    return scheduled
+
+
 def compare(bars: list[Bar], data_sha: str, spec: dict, *, start_bar: int = 0) -> dict:
     """Compare three isolated policies, returning a versioned offline artifact."""
     return _compare(bars, data_sha, spec, SCHEMA_VERSION, start_bar)
@@ -228,14 +265,8 @@ def compare(bars: list[Bar], data_sha: str, spec: dict, *, start_bar: int = 0) -
 
 def _compare(bars: list[Bar], data_sha: str, spec: dict, schema_version: int, start_bar: int) -> dict:
     validate_bars(bars, data_sha)
-    if type(start_bar) is not int or not 0 <= start_bar <= MAX_BARS - len(bars):
-        raise InvalidInput("start_bar must fit the bounded source bar indices")
     spec = validate_spec(spec, len(bars))
-    scheduled = contribution_schedule(len(bars), spec, start_bar)
-    if not scheduled:
-        raise InvalidInput("window contains no aligned contribution with a complete deferral cycle")
-    if len(scheduled) * (spec["max_deferral_bars"] + 1) > MAX_DECISIONS_PER_POLICY:
-        raise InvalidInput(f"comparison may exceed {MAX_DECISIONS_PER_POLICY} decisions per policy")
+    scheduled = checked_schedule(len(bars), spec, start_bar)
     return {
         "schema_version": schema_version,
         "kind": COMPARISON_KIND,
