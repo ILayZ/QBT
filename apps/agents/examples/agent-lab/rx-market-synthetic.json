@@ -1,0 +1,298 @@
+{
+  "schema": "qbt.rx.market.v1",
+  "series": [
+    {
+      "asset": "EUR",
+      "quote": "USD",
+      "convention": "snapshot",
+      "rows": [
+        {
+          "at": "2026-02-01T09:30:00Z",
+          "available": "2026-02-01T09:30:00Z",
+          "mid": "1.25",
+          "bid": "1.24",
+          "ask": "1.26"
+        },
+        {
+          "at": "2026-02-01T10:30:00Z",
+          "available": "2026-02-01T10:30:00Z",
+          "mid": "1.24",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T08:00:00Z",
+      "delisted": null,
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "BTC",
+      "quote": "EUR",
+      "convention": "hourly_close",
+      "rows": [
+        {
+          "at": "2026-02-01T09:00:00Z",
+          "available": "2026-02-01T09:00:00Z",
+          "mid": "10",
+          "bid": null,
+          "ask": null
+        },
+        {
+          "at": "2026-02-01T10:00:00Z",
+          "available": "2026-02-01T10:05:00Z",
+          "mid": "12",
+          "bid": null,
+          "ask": null
+        },
+        {
+          "at": "2026-02-01T11:00:00Z",
+          "available": "2026-02-01T11:00:00Z",
+          "mid": "13",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T08:00:00Z",
+      "delisted": null,
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "BTC",
+      "quote": "EUR",
+      "convention": "hourly_open",
+      "rows": [
+        {
+          "at": "2026-02-01T10:00:00Z",
+          "available": "2026-02-01T10:00:00Z",
+          "mid": "11",
+          "bid": "10.9",
+          "ask": "11.1"
+        },
+        {
+          "at": "2026-02-01T11:00:00Z",
+          "available": "2026-02-01T11:00:00Z",
+          "mid": "12",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T08:00:00Z",
+      "delisted": null,
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "SYN",
+      "quote": "USD",
+      "convention": "hourly_close",
+      "rows": [
+        {
+          "at": "2026-02-01T10:00:00Z",
+          "available": "2026-02-01T10:00:00Z",
+          "mid": "5",
+          "bid": null,
+          "ask": null
+        },
+        {
+          "at": "2026-02-01T11:00:00Z",
+          "available": "2026-02-01T11:00:00Z",
+          "mid": "6",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T10:00:00Z",
+      "delisted": null,
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "SYN",
+      "quote": "USD",
+      "convention": "hourly_open",
+      "rows": [
+        {
+          "at": "2026-02-01T10:00:00Z",
+          "available": "2026-02-01T10:00:00Z",
+          "mid": "5",
+          "bid": null,
+          "ask": null
+        },
+        {
+          "at": "2026-02-01T11:00:00Z",
+          "available": "2026-02-01T11:00:00Z",
+          "mid": "6",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T10:00:00Z",
+      "delisted": null,
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "STK",
+      "quote": "EUR",
+      "convention": "snapshot",
+      "rows": [
+        {
+          "at": "2026-02-01T09:40:00Z",
+          "available": "2026-02-01T09:40:00Z",
+          "mid": "7",
+          "bid": null,
+          "ask": null
+        },
+        {
+          "at": "2026-02-01T11:00:00Z",
+          "available": "2026-02-01T11:00:00Z",
+          "mid": "8",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "proxy",
+      "listed": "2026-02-01T08:00:00Z",
+      "delisted": null,
+      "outages": [
+        {
+          "start": "2026-02-01T10:10:00Z",
+          "end": "2026-02-01T10:50:00Z"
+        }
+      ],
+      "venue": "fiction-index",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    },
+    {
+      "asset": "OLD",
+      "quote": "EUR",
+      "convention": "hourly_close",
+      "rows": [
+        {
+          "at": "2026-02-01T09:00:00Z",
+          "available": "2026-02-01T09:00:00Z",
+          "mid": "2",
+          "bid": null,
+          "ask": null
+        }
+      ],
+      "kind": "venue",
+      "listed": "2026-02-01T08:00:00Z",
+      "delisted": "2026-02-01T10:00:00Z",
+      "outages": [],
+      "venue": "fiction-exchange",
+      "source": "synthetic",
+      "license": "synthetic fixture for tests",
+      "precision": 4,
+      "cadence": 3600
+    }
+  ],
+  "schedules": [
+    {
+      "asset": "BTC",
+      "quote": "EUR",
+      "venue": "fiction-exchange",
+      "version": "historical-v1",
+      "effective": "2026-02-01T08:00:00Z",
+      "available": "2026-02-01T08:00:00Z",
+      "expires": null,
+      "basis": "historical",
+      "maker_bps": "5",
+      "taker_bps": "10",
+      "minimum": "1",
+      "step": "0.001",
+      "half_spread_bps": "20",
+      "slippage_bps": "30",
+      "fx_bps": "40",
+      "fee_currency": "base",
+      "reject": false
+    },
+    {
+      "asset": "BTC",
+      "quote": "EUR",
+      "venue": "fiction-exchange",
+      "version": "current-assumption",
+      "effective": "2026-02-01T09:00:00Z",
+      "available": "2026-02-01T09:00:00Z",
+      "expires": null,
+      "basis": "assumed",
+      "maker_bps": "5",
+      "taker_bps": "100",
+      "minimum": "1",
+      "step": "0.001",
+      "half_spread_bps": "20",
+      "slippage_bps": "30",
+      "fx_bps": "40",
+      "fee_currency": "base",
+      "reject": false
+    },
+    {
+      "asset": "BTC",
+      "quote": "EUR",
+      "venue": "fiction-exchange",
+      "version": "future-observation",
+      "effective": "2026-02-01T09:00:00Z",
+      "available": "2026-02-01T12:00:00Z",
+      "expires": null,
+      "basis": "historical",
+      "maker_bps": "5",
+      "taker_bps": "200",
+      "minimum": "1",
+      "step": "0.001",
+      "half_spread_bps": "20",
+      "slippage_bps": "30",
+      "fx_bps": "40",
+      "fee_currency": "base",
+      "reject": false
+    },
+    {
+      "asset": "SYN",
+      "quote": "USD",
+      "venue": "fiction-exchange",
+      "version": "historical-v1",
+      "effective": "2026-02-01T08:00:00Z",
+      "available": "2026-02-01T08:00:00Z",
+      "expires": null,
+      "basis": "historical",
+      "maker_bps": "5",
+      "taker_bps": "10",
+      "minimum": "1",
+      "step": "0.001",
+      "half_spread_bps": "20",
+      "slippage_bps": "30",
+      "fx_bps": "40",
+      "fee_currency": "quote",
+      "reject": false
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "qbt.rx.market.inventory.v1",
+  "assets": [
+    {
+      "asset": "EUR",
+      "full_execution": false
+    },
+    {
+      "asset": "BTC",
+      "full_execution": true
+    },
+    {
+      "asset": "USD",
+      "full_execution": false
+    },
+    {
+      "asset": "SYN",
+      "full_execution": true
+    },
+    {
+      "asset": "STK",
+      "full_execution": false
+    },
+    {
+      "asset": "OLD",
+      "full_execution": false
+    },
+    {
+      "asset": "NONE",
+      "full_execution": false
+    }
+  ],
+  "times": [
+    {
+      "at": "2026-02-01T09:00:00Z",
+      "matched_funded": false,
+      "positions": {
+        "EUR": "material",
+        "BTC": "none",
+        "USD": "dust",
+        "SYN": "none",
+        "STK": "dust",
+        "OLD": "material",
+        "NONE": "none"
+      }
+    },
+    {
+      "at": "2026-02-01T10:00:00Z",
+      "matched_funded": true,
+      "positions": {
+        "EUR": "material",
+        "BTC": "none",
+        "USD": "dust",
+        "SYN": "material",
+        "STK": "dust",
+        "OLD": "none",
+        "NONE": "material"
+      }
+    },
+    {
+      "at": "2026-02-01T11:00:00Z",
+      "matched_funded": true,
+      "positions": {
+        "EUR": "material",
+        "BTC": "none",
+        "USD": "dust",
+        "SYN": "material",
+        "STK": "dust",
+        "OLD": "none",
+        "NONE": "none"
+      }
+    },
+    {
+      "at": "2026-02-01T12:00:00Z",
+      "matched_funded": true,
+      "positions": {
+        "EUR": "material",
+        "BTC": "none",
+        "USD": "dust",
+        "SYN": "material",
+        "STK": "dust",
+        "OLD": "none",
+        "NONE": "none"
+      }
+    }
+  ]
+}
