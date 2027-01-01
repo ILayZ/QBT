@@ -1,4 +1,4 @@
-"""Reproduce the synthetic #471 benchmark from frozen proposals without ML dependencies."""
+"""Replay frozen synthetic or verified historical RL evidence without ML dependencies."""
 
 import argparse
 import runpy
@@ -6,8 +6,10 @@ import tempfile
 from fractions import Fraction
 from pathlib import Path
 
+from .finrl_cpu.evaluate import locked
+from .finrl_cpu.train import verified
 from .lab_prereg import canonical, digest, hex_digest
-from .lab_rl_data import build
+from .lab_rl_data import HOUR, build, utc
 from .lab_rl_protocol import protocol_digest
 from .lab_rl_score import ALGORITHMS, aggregate, costs, panel
 from .paper import load_json, read_bars
@@ -45,6 +47,10 @@ def replay(document, plan, manifest, build_dir):
     """Check fold identities and recompute all account and aggregate metrics."""
     require(document["status"] == "synthetic" and document["version"] == "qbt-rl-score-v1", "not synthetic")
     require(manifest["provenance"]["source"]["venue"] == "synthetic", "not synthetic data")
+    return replay_metrics(document, plan, manifest, build_dir)
+
+
+def replay_metrics(document, plan, manifest, build_dir):
     require(document["inputs"]["protocol"] == protocol_digest(plan), "protocol mismatch")
     require(document["inputs"]["manifest"] == digest(canonical(manifest)), "manifest mismatch")
     require(len(document["folds"]) == len(manifest["folds"]) == len(plan["folds"])
@@ -56,8 +62,14 @@ def replay(document, plan, manifest, build_dir):
         require(entry["test"]["start"] == bounds["test_start"] and
                 entry["test"]["end_exclusive"] == bounds["test_end"], "fold boundaries mismatch")
         verify_trials(document["attempts"][i], document["selections"][i], plan)
-        bars, sha = read_bars(build_dir / f"fold-{i}" / "test" / "bars.csv")
+        source = build_dir / f"fold-{i}" / "test"
+        bars, sha = read_bars(source / "bars.csv")
         require(sha == entry["test"]["bars_sha256"], "fold bars mismatch")
+        if document["status"] == "historical":
+            verified(source / "features.csv", entry["test"]["features_sha256"])
+            require(len(bars) == entry["test"]["rows"] and bars[0].time == entry["test"]["start"]
+                    and utc(bars[-1].timestamp + HOUR) == entry["test"]["end_exclusive"],
+                    "unexpected test content")
         streams = fold["raw_proposals"]
         require(set(streams) == set(ALGORITHMS) and all(len(streams[n]) == len(plan["search"]["seeds"])
                                                        for n in ALGORITHMS), "proposal roster mismatch")
@@ -74,8 +86,9 @@ def replay(document, plan, manifest, build_dir):
         results.append(result)
     summary = aggregate(results)
     # #471 suppresses all synthetic verdicts even when an interval could be computed.
-    for interval in summary["intervals"].values():
-        interval["verdict"] = "inconclusive"
+    if document["status"] == "synthetic":
+        for interval in summary["intervals"].values():
+            interval["verdict"] = "inconclusive"
     require(summary == document["aggregate"], "aggregate mismatch")
     return summary
 
@@ -93,10 +106,15 @@ def generate(out, fixture=FIXTURE):
         manifest = build((demo / "bars.csv").read_bytes(), load_json((demo / "source.json").read_text()),
                          root / "build", plan, protocol_digest(plan))
         summary = replay(document, plan, manifest, root / "build")
+    report = make_report(document, plan, summary, FIXTURE_SHA256)
+    return write_report(out, plan, manifest, report)
+
+
+def make_report(document, plan, summary, score_sha):
     report = {
         "version": "qbt-rl-report-v1",
         "evidence": {"synthetic": "replayed", "historical": "unavailable", "matched": "unavailable"},
-        "sources": {"score": FIXTURE_SHA256, "protocol": document["inputs"]["protocol"],
+        "sources": {"score": score_sha, "protocol": document["inputs"]["protocol"],
                     "manifest": document["inputs"]["manifest"], "ledgers": document["inputs"]["ledgers"]},
         "research_question": "Do locked RL policies improve BTC per contributed USD over DCA after execution costs?",
         "clock": plan["clock"], "search": plan["search"], "analysis": plan["analysis"],
@@ -112,6 +130,10 @@ def generate(out, fixture=FIXTURE):
                         "Policy hashes are pinned as fixture records; model weights are not present for verification.",
                         "Operating costs and verified billing receipts are unknown."],
     }
+    return report
+
+
+def write_report(out, plan, manifest, report):
     out.mkdir(parents=True, exist_ok=False)
     (out / "protocol.json").write_bytes(canonical(plan))
     (out / "manifest.json").write_bytes(canonical(manifest))
@@ -119,14 +141,60 @@ def generate(out, fixture=FIXTURE):
     return digest(canonical(report))
 
 
+
+def generate_historical(out, score_path, score_sha, protocol_path, build_dir, models_dir):
+    document = load_json(verified(score_path, score_sha).decode())
+    require(document["version"] == "qbt-rl-score-v1" and document["status"] == "historical",
+            "expected completed historical evaluation")
+    require(document["matched"] == {"status": "unavailable"}, "expected historical-only evaluator output")
+    pins = document["inputs"]
+    require(set(pins) == {"protocol", "manifest", "ledgers"}, "expected historical-only pins without cost estimates")
+    plan = load_json(protocol_path.read_text())
+    manifest_path = build_dir / "manifest.json"
+    manifest = load_json(verified(manifest_path, pins["manifest"]).decode())
+    source = manifest["provenance"]["source"]
+    require(manifest["version"] == "qbt-lab-rl-data-v1" and source["venue"].lower() != "synthetic"
+            and manifest["protocol_sha256"] == pins["protocol"]
+            and manifest["provenance"]["bars_sha256"] == plan["bars_sha256"], "wrong historical manifest")
+    summary = replay_metrics(document, plan, manifest, build_dir)
+    for i, (fold, ledger_sha) in enumerate(zip(manifest["folds"], pins["ledgers"], strict=True)):
+        ledger = load_json(verified(models_dir / f"fold-{i}" / "ledger.json", ledger_sha).decode())
+        require(locked(ledger, plan, pins, fold, i) == document["selections"][i], "locked selection mismatch")
+        require(ledger["trials"] == document["attempts"][i], "ledger attempts mismatch")
+
+    report = make_report(document, plan, summary, score_sha)
+    report["evidence"] = {"synthetic": "separate fixture", "historical": "replayed", "matched": "unavailable"}
+    report["coverage"] = manifest["provenance"]
+    report["decision"]["exceeded"] = [
+        name for name, interval in summary["intervals"].items() if interval["verdict"] == "useful"
+    ]
+    report["limitations"] = [
+        "Paired complete time blocks are the inference units. Seeds are averaged within each market period.",
+        "Replay verifies recorded proposals and scorer arithmetic against pinned inputs. It does not load checkpoints.",
+        "No matched LLM evidence was supplied. The LLM comparison is inconclusive.",
+        "Operating costs and verified billing receipts are unknown.",
+    ]
+    report["blockers"] = document["blockers"]
+    return write_report(out, plan, manifest, report)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
-    parser.add_argument("--fixture", type=Path, default=FIXTURE)
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--historical-score", type=Path)
+    parser.add_argument("--score-sha256")
+    parser.add_argument("--protocol", type=Path)
+    parser.add_argument("--build", type=Path)
+    parser.add_argument("--models", type=Path)
     args = parser.parse_args()
     try:
-        print(generate(args.out, args.fixture))
-    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        historical = (args.historical_score, args.score_sha256, args.protocol, args.build, args.models)
+        if any(value is not None for value in historical):
+            require(all(historical) and args.fixture is None, "historical replay requires all historical arguments")
+            print(generate_historical(args.out, *historical))
+        else:
+            print(generate(args.out, args.fixture or FIXTURE))
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError) as exc:
         parser.exit(2, f"{exc}\n")
 
 
