@@ -16,6 +16,7 @@ from .paper import load_json, read_bars
 
 EXAMPLES = Path(__file__).parent / "examples" / "agent-lab"
 FIXTURE = EXAMPLES / "rl-score-synthetic.json"
+GUARDED_PROTOCOL = "qbt-lab-rl-v2"
 FIXTURE_SHA256 = "9b9b755ee764768cc3aee59652f8f8153b08f55d1ff0fff1afcac01d1e03d0ad"
 
 
@@ -56,6 +57,11 @@ def replay_metrics(document, plan, manifest, build_dir):
     require(len(document["folds"]) == len(manifest["folds"]) == len(plan["folds"])
             == len(document["attempts"]) == len(document["selections"])
             == len(document["inputs"]["ledgers"]), "fold count mismatch")
+    panel_options = {}
+    if plan["version"] == GUARDED_PROTOCOL:
+        from .lab_rl_data import load_valuation_only
+
+        panel_options["valuation_only"] = load_valuation_only(plan, manifest, build_dir)
     results = []
     for i, (fold, entry, bounds) in enumerate(zip(document["folds"], manifest["folds"], plan["folds"], strict=True)):
         require(fold["fold"] == i and fold["inputs"] == entry["test"], "fold identity mismatch")
@@ -73,7 +79,7 @@ def replay_metrics(document, plan, manifest, build_dir):
         streams = fold["raw_proposals"]
         require(set(streams) == set(ALGORITHMS) and all(len(streams[n]) == len(plan["search"]["seeds"])
                                                        for n in ALGORITHMS), "proposal roster mismatch")
-        result = panel(bars, sha, plan["lab"], streams)
+        result = panel(bars, sha, plan["lab"], streams, **panel_options)
         for name in ALGORITHMS:
             arm = result["arms"][name]
             arm["costs"] = costs([], None, None, arm["gross_vs_dca_usd"])
@@ -81,7 +87,7 @@ def replay_metrics(document, plan, manifest, build_dir):
         for key in ("arms", "tranches", "mark_usd"):
             require(result[key] == fold[key], f"fold {i} {key} mismatch")
         zero = dict(plan["lab"], fee_fraction="0", slippage_fraction="0")
-        require(panel(bars, sha, zero, streams)["arms"] == fold["zero_execution_cost"],
+        require(panel(bars, sha, zero, streams, **panel_options)["arms"] == fold["zero_execution_cost"],
                 f"fold {i} cost sensitivity mismatch")
         results.append(result)
     summary = aggregate(results)
@@ -153,7 +159,8 @@ def generate_historical(out, score_path, score_sha, protocol_path, build_dir, mo
     manifest_path = build_dir / "manifest.json"
     manifest = load_json(verified(manifest_path, pins["manifest"]).decode())
     source = manifest["provenance"]["source"]
-    require(manifest["version"] == "qbt-lab-rl-data-v1" and source["venue"].lower() != "synthetic"
+    manifest_version = "qbt-lab-rl-data-v2" if plan["version"] == GUARDED_PROTOCOL else "qbt-lab-rl-data-v1"
+    require(manifest["version"] == manifest_version and source["venue"].lower() != "synthetic"
             and manifest["protocol_sha256"] == pins["protocol"]
             and manifest["provenance"]["bars_sha256"] == plan["bars_sha256"], "wrong historical manifest")
     summary = replay_metrics(document, plan, manifest, build_dir)
@@ -174,8 +181,12 @@ def generate_historical(out, score_path, score_sha, protocol_path, build_dir, mo
         "No matched LLM evidence was supplied. The LLM comparison is inconclusive.",
         "Operating costs and verified billing receipts are unknown.",
     ]
+    if plan["version"] == GUARDED_PROTOCOL:
+        report["sources"]["valuation_only"] = plan["valuation_only_sha256"]
+        report["limitations"].append("Valuation-only hours are included as marks. Execution guards apply to every arm.")
     report["blockers"] = document["blockers"]
     return write_report(out, plan, manifest, report)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -61,7 +61,10 @@ Use the approved local output of the #450 evaluator and keep its inputs outside 
 Record the printed SHA-256 from the successful evaluator run separately from its
 `result.json`. Use the original frozen protocol and the build and model directories
 from that run. Replay uses only their manifest, test bars and features, and training
-ledgers. The model weights are needed only for the earlier evaluator run.
+ledgers. With the v2 evaluator, keep the build's `valuation-only.json` sidecar in
+place. Replay verifies its hash and applies the same execution safeguards in
+both the primary and zero-execution-cost panels. Use the v2 evaluator code to
+replay a v2 study. The model weights are needed only for the earlier evaluator run.
 
 ```bash
 python -m apps.agents.lab_rl_report --out "$work/historical-report" \

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from apps.agents import lab_rl_data
 from apps.agents.finrl_cpu.train import select
 from apps.agents.lab_prereg import canonical, digest
 from apps.agents.lab_rl_data import build
@@ -74,47 +75,60 @@ class ReportTests(unittest.TestCase):
                 replay(self.fixture, self.plan, self.manifest, root)
 
 
-    def test_historical_ingest_with_mock_provenance(self):
+    def historical_bundle(self, root, *, valuation_hour=None):
         # Exercise the historical input contract entirely with invented data and frozen proposals.
+        build_dir = root / "build"
+        shutil.copytree(self.root / "build", build_dir)
+        manifest = copy.deepcopy(self.manifest)
+        manifest["provenance"]["source"]["venue"] = "mock-historical"
+        plan = copy.deepcopy(self.plan)
+        if valuation_hour is not None:
+            markers = build_dir / "valuation-only.json"
+            markers.write_bytes(canonical([valuation_hour]))
+            marker_sha = digest(markers.read_bytes())
+            plan.update(version="qbt-lab-rl-v2", valuation_only_sha256=marker_sha)
+            manifest.update(version="qbt-lab-rl-data-v2", protocol_sha256=protocol_digest(plan))
+            manifest["provenance"]["valuation_only_sha256"] = marker_sha
+        manifest_path = build_dir / "manifest.json"
+        manifest_path.write_bytes(canonical(manifest))
+        score = copy.deepcopy(self.fixture)
+        score.update(status="historical", matched={"status": "unavailable"})
+        score["inputs"] = {
+            "manifest": digest(manifest_path.read_bytes()), "protocol": protocol_digest(plan), "ledgers": []
+        }
+        models = root / "models"
+        for i, fold in enumerate(manifest["folds"]):
+            trials = score["attempts"][i]
+            ledger = {
+                "status": "passed", "mode": "research",
+                "manifest_sha256": score["inputs"]["manifest"],
+                "fit": fold["fit"], "train": fold["train"], "trials": trials,
+                "validation": {
+                    "fold": i, "protocol_sha256": score["inputs"]["protocol"], "split": "validation",
+                    **{k: fold["validation"][k] for k in ("bars_sha256", "features_sha256")},
+                },
+                "selection": {
+                    name: select([t for t in trials if t["algorithm"] == name])
+                    for name in score["selections"][i]
+                },
+            }
+            ledger_path = models / f"fold-{i}" / "ledger.json"
+            ledger_path.parent.mkdir(parents=True)
+            ledger_path.write_bytes(canonical(ledger))
+            score["inputs"]["ledgers"].append(digest(ledger_path.read_bytes()))
+        plan_path = root / "protocol.json"
+        plan_path.write_bytes(canonical(plan))
+        score_path = root / "result.json"
+        score_path.write_bytes(canonical(score))
+        args = (score_path, digest(score_path.read_bytes()), plan_path, build_dir, models)
+        return score, args
+
+    def test_historical_ingest_with_mock_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            build_dir = root / "build"
-            shutil.copytree(self.root / "build", build_dir)
-            manifest = copy.deepcopy(self.manifest)
-            manifest["provenance"]["source"]["venue"] = "mock-historical"
-            manifest_path = build_dir / "manifest.json"
-            manifest_path.write_bytes(canonical(manifest))
-            score = copy.deepcopy(self.fixture)
-            score.update(status="historical", matched={"status": "unavailable"})
-            score["inputs"]["manifest"] = digest(manifest_path.read_bytes())
-            score["inputs"]["ledgers"] = []
-            models = root / "models"
-            for i, fold in enumerate(manifest["folds"]):
-                trials = score["attempts"][i]
-                ledger = {
-                    "status": "passed", "mode": "research",
-                    "manifest_sha256": score["inputs"]["manifest"],
-                    "fit": fold["fit"], "train": fold["train"], "trials": trials,
-                    "validation": {
-                        "fold": i, "protocol_sha256": score["inputs"]["protocol"], "split": "validation",
-                        **{k: fold["validation"][k] for k in ("bars_sha256", "features_sha256")},
-                    },
-                    "selection": {
-                        name: select([t for t in trials if t["algorithm"] == name])
-                        for name in score["selections"][i]
-                    },
-                }
-                ledger_path = models / f"fold-{i}" / "ledger.json"
-                ledger_path.parent.mkdir(parents=True)
-                ledger_path.write_bytes(canonical(ledger))
-                score["inputs"]["ledgers"].append(digest(ledger_path.read_bytes()))
-            plan_path = root / "protocol.json"
-            plan_path.write_bytes(canonical(self.plan))
-            score_path = root / "result.json"
-            score_path.write_bytes(canonical(score))
-            pin = digest(score_path.read_bytes())
+            score, args = self.historical_bundle(root)
+            score_path = args[0]
             out = root / "report"
-            args = (score_path, pin, plan_path, build_dir, models)
             generate_historical(out, *args)
             report = load_json((out / "report.json").read_text())
             self.assertEqual(report["evidence"]["historical"], "replayed")
@@ -131,6 +145,29 @@ class ReportTests(unittest.TestCase):
             score_path.write_bytes(canonical(self.fixture))
             with self.assertRaisesRegex(ValueError, "expected completed historical evaluation"):
                 generate_historical(root / "failed", score_path, digest(score_path.read_bytes()), *args[2:])
+            self.assertFalse((root / "failed").exists())
+
+    @unittest.skipUnless(hasattr(lab_rl_data, "load_valuation_only"), "requires the v2 evaluator")
+    def test_guarded_historical_ingest_checks_valuation_only_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, args = self.historical_bundle(root, valuation_hour="2024-01-11T12:00:00Z")
+            generate_historical(root / "report", *args)
+            report = load_json((root / "report" / "report.json").read_text())
+            markers = args[3] / "valuation-only.json"
+            self.assertEqual(report["sources"]["valuation_only"], digest(markers.read_bytes()))
+            markers.write_bytes(canonical(["2024-01-11T00:00:00Z"]))
+            with self.assertRaisesRegex(ValueError, "valuation-only digest mismatch"):
+                generate_historical(root / "failed", *args)
+            self.assertFalse((root / "failed").exists())
+
+    @unittest.skipUnless(hasattr(lab_rl_data, "load_valuation_only"), "requires the v2 evaluator")
+    def test_guarded_historical_ingest_rejects_contribution_on_pinned_valuation_hour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, args = self.historical_bundle(root, valuation_hour="2024-01-11T00:00:00Z")
+            with self.assertRaisesRegex(ValueError, "overlaps a valuation-only hour"):
+                generate_historical(root / "failed", *args)
             self.assertFalse((root / "failed").exists())
 
 
