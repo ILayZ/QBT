@@ -5,7 +5,7 @@ from pathlib import Path
 
 from apps.agents.lab_prereg import canonical, digest
 from apps.agents.lab_rl_data import build, ingest
-from apps.agents.lab_rl_protocol import protocol_digest
+from apps.agents.lab_rl_protocol import VALUATION_VERSION, protocol_digest
 from apps.agents.paper import load_json
 
 
@@ -24,6 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bars", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--valuation-only", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     raw = args.bars.read_bytes()
@@ -35,14 +36,17 @@ def main():
         if (provenance["start"], provenance["end_exclusive"], provenance["rows"]) != (START, END, ROWS):
             raise ValueError("expected the exact Kraken study interval and row count")
         plan = load_json(TEMPLATE.read_text(encoding="utf-8"))
+        valuation_raw = args.valuation_only.read_bytes()
+        plan["version"] = VALUATION_VERSION
         plan["bars_sha256"] = provenance["bars_sha256"]
+        plan["valuation_only_sha256"] = digest(valuation_raw)
         keys = ("train_start", "validation_start", "test_start", "test_end")
         plan["folds"] = [
             dict(zip(keys, (day + "T00:00:00Z" for day in ("2023-01-02", *fold)), strict=True))
             for fold in FOLDS
         ]
         expected = protocol_digest(plan)
-        build(raw, source, args.out / "build", plan, expected)
+        build(raw, source, args.out / "build", plan, expected, valuation_raw=valuation_raw)
         (args.out / "protocol.json").write_bytes(canonical(plan))
         pins = {"protocol": expected, "manifest": digest((args.out / "build/manifest.json").read_bytes())}
         (args.out / "inputs.json").write_bytes(canonical(pins))

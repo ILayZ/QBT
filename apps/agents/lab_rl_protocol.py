@@ -9,6 +9,7 @@ from .lab_prereg import canonical, digest, file_digest, hex_digest, timestamp
 from .paper import MAX_BARS, load_json
 
 VERSION = "qbt-lab-rl-v1"
+VALUATION_VERSION = "qbt-lab-rl-v2"
 CLOCK = {"bar_seconds": 3600, "apply_lag": 1, "fill_lag_after_application": 1, "first": "defer"}
 SEARCH = {
     "algorithms": ["finrl-ppo", "finrl-a2c", "sb3-dqn"],
@@ -57,8 +58,13 @@ def validate_folds(folds: list) -> None:
 
 
 def protocol_digest(spec: dict) -> str:
-    fields(spec, {"version", "bars_sha256", "folds", "lab", "clock", "search", "analysis"})
-    if spec["version"] != VERSION or not hex_digest(spec["bars_sha256"]):
+    names = {"version", "bars_sha256", "folds", "lab", "clock", "search", "analysis"}
+    if isinstance(spec, dict) and spec.get("version") == VALUATION_VERSION:
+        names.add("valuation_only_sha256")
+        if not hex_digest(spec.get("valuation_only_sha256")):
+            raise ValueError("invalid valuation-only fingerprint")
+    fields(spec, names)
+    if spec["version"] not in (VERSION, VALUATION_VERSION) or not hex_digest(spec["bars_sha256"]):
         raise ValueError("invalid version or bars fingerprint")
     validate_folds(spec["folds"])
     lab = spec["lab"]
