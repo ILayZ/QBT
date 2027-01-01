@@ -360,7 +360,8 @@ def _replay(bundle, evidence, market):
                 row, annotation, state, market, at, bridge, delayed,
             )
             audit.update(fees=fee_rows, unknown_fee=unknown, pre_event_eur=text(before), post_event_eur=text(after),
-                         external_flow_eur=text(flow), known_cost_eur=text(costs), net_settlement_effect_eur=text(effect))
+                         external_flow_eur=text(flow), known_cost_eur=text(costs),
+                         net_settlement_effect_eur=text(effect))
             if row["classification"] in ("deposit", "withdrawal"):
                 flow_nav.append({"at": iso(at), "pre_flow_eur": text(before),
                                  "flow_eur": text(flow), "post_flow_eur": text(total((before, flow))),
@@ -381,7 +382,8 @@ def _replay(bundle, evidence, market):
             if ZERO < quantity <= thresholds.get(asset, ZERO)}
     residuals, gap, verified = reconcile_snapshot(actual, evidence, market, cutoff, tolerance)
     mark_comparison = source_valuation(actual, evidence, market, cutoff)
-    bridge_totals = {name: total(bridge[name]) for name in ("marks", "external_flows", "trade_settlement", "costs", "rewards")}
+    bridge_fields = ("marks", "external_flows", "trade_settlement", "costs", "rewards")
+    bridge_totals = {name: total(bridge[name]) for name in bridge_fields}
     calculated = total((opening_value, *bridge_totals.values()))
     bridge_residual = calculated - previous if calculated is not None and previous is not None else None
     fill_verified = fill_gap is not None and fill_gap <= tolerance
@@ -389,11 +391,12 @@ def _replay(bundle, evidence, market):
                             and bridge_residual == 0) else "unverified"
     known_fees = sum(bool(item.get("fees")) for item in history)
     unknown_fees = sum(bool(item.get("unknown_fee")) for item in history)
+    unverified_controls = sum(row["residual"] is None for row in funding_reconciliation)
     return {
         "schema": "qbt.rx.actual.v1", "status": status, "start": iso(start), "cutoff": iso(cutoff),
         "reconciliation": {"absolute_gap_eur": text(gap), "tolerance_eur": text(tolerance), "assets": residuals,
                            "negative_buckets": sorted(state.overdrawn), "missing_mark_checkpoints": missing,
-                           "unverified_funding_controls": sum(row["residual"] is None for row in funding_reconciliation)},
+                           "unverified_funding_controls": unverified_controls},
         "bridge": {"opening": text(opening_value), **{name: text(value) for name, value in bridge_totals.items()},
                    "ending": text(previous), "residual": text(bridge_residual)},
         "nav": nav, "flow_nav": flow_nav, "events": history, "execution": execution,
