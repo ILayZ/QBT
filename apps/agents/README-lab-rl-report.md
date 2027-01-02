@@ -4,7 +4,7 @@ The research question is whether locked PPO, A2C or DQN policies improve BTC per
 
 ## Evidence and decision
 
-**Synthetic evidence only.** The [frozen score and proposals](examples/agent-lab/rl-score-synthetic.json) are from #471. The [reconstructed manifest](examples/agent-lab/rl-report/manifest.json), [protocol](examples/agent-lab/rl-report/protocol.json) and [canonical report](examples/agent-lab/rl-report/report.json) carry the source hashes. The tables below summarize those artifacts. Historical and matched LLM evidence are unavailable. Keep #450 and #451 open for authorized real evidence. No policy exceeded a supported preregistered threshold. The LLM comparison is inconclusive.
+**Bundled synthetic evidence.** The [frozen score and proposals](examples/agent-lab/rl-score-synthetic.json) are from #471. The [reconstructed manifest](examples/agent-lab/rl-report/manifest.json), [protocol](examples/agent-lab/rl-report/protocol.json) and [canonical report](examples/agent-lab/rl-report/report.json) carry the source hashes. The tables below summarize those artifacts. The bundled replay has no historical or matched LLM inputs. See the historical replay command below for a separate historical report. No policy exceeded a supported preregistered threshold. The LLM comparison is inconclusive.
 
 The generated dataset contains 312 invented hourly bars. Two disjoint 36-hour test folds admit two daily contributions each. Each algorithm has five seeds per fold, 32 training steps per trial and checkpoints at steps 16 and 32. The 30 trials are correlated within market periods. There are zero complete seven-day blocks against a minimum of 20, so intervals and effective market sample size are unavailable for inference. The count of complete blocks is a proxy, not a guarantee of independence.
 
@@ -54,6 +54,44 @@ python -m unittest apps.agents.tests.test_lab_rl_report -v
 ```
 
 The report SHA-256 is `3933a7c2369a4c3f9918b65655db5b122d560dd82f1b8cf3d8fcc4e6ea9a7711`. Replay reconstructs the synthetic dataset and manifest, checks the pinned score digest and fold identities, recomputes policy selection and all account metrics, and compares aggregate results. Changed fixture bytes, including policy hashes, fail the pin. No model weights are distributed, so replay cannot independently authenticate the recorded weight hashes. The tests also reject changed bars and swapped folds.
+
+## Replay a historical-only evaluation
+
+Use the approved local output of the #450 evaluator and keep its inputs outside Git.
+Record the printed SHA-256 from the successful evaluator run separately from its
+`result.json`. Use the original frozen protocol and the build and model directories
+from that run. Replay uses only their manifest, test bars and features, and training
+ledgers. With the v2 evaluator, keep the build's `valuation-only.json` sidecar in
+place. Replay verifies its hash and applies the same execution safeguards in
+both the primary and zero-execution-cost panels. Use the v2 evaluator code to
+replay a v2 study. The model weights are needed only for the earlier evaluator run.
+
+```bash
+python -m apps.agents.lab_rl_report --out "$work/historical-report" \
+  --historical-score "$evaluation/result.json" --score-sha256 "$score_sha256" \
+  --protocol "$protocol" --build "$build" --models "$models"
+```
+
+The command creates `report.json`, `manifest.json` and `protocol.json` in the
+new output directory. The report's `sources` identifies the evaluator result,
+bundle manifest, frozen protocol and per-fold training ledgers by SHA-256. Each
+fold's `inputs` identifies its exact test window and source artifacts. Consult
+`coverage` for source provenance, `clock` for execution timing, `search` for
+training budgets, and each fold's `arms` for account metrics and operating costs.
+`aggregate.complete_blocks` is the count of disjoint complete seven-day blocks
+available for paired inference. The aggregate also records relative confidence
+intervals when estimable, incomplete tails and the DCA-relative verdict. Inspect
+`decision.exceeded` for algorithms whose interval cleared the preregistered
+threshold. Historical samples below the block minimum and the unavailable
+matched panel are inconclusive.
+
+Historical replay uses the independent score digest to pin frozen proposals and
+checks the linked files, recorded checkpoint and policy hashes, fold mapping,
+validation-based selections, and recomputed account and aggregate metrics. It
+does not rerun inference. A failed evaluator run stays a blocked evaluation and
+its failure details remain in the local evaluator output. This entry point
+accepts completed historical-only output with unknown operating costs, including
+the public historical study without a matched LLM window.
 
 ## Further research
 
