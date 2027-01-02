@@ -1,0 +1,47 @@
+{
+  "archive_manifest": {
+    "columns": [
+      "timestamp",
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "trades"
+    ],
+    "coverage": {
+      "end": "2026-09-30",
+      "start": "2013-09-11"
+    },
+    "files": 12350,
+    "generated": "2026-10-01",
+    "has_header": false,
+    "pairs": 1760,
+    "product": "ohlcvt",
+    "release": "r1",
+    "rows": 598910464,
+    "schema_version": 1
+  },
+  "archive_member": "XBTUSD_60.csv",
+  "archive_member_crc32": "5be90e27",
+  "archive_member_sha256": "8e223ba40708314039ed95dfdff9c833d8f5341b43b59a95d73bc8aba132baed",
+  "archive_part": "https://assets.kraken.com/marketing/institutions/Kraken_OHLCVT_Full.zip.part04",
+  "archive_support": "https://support.kraken.com/articles/360047124832-downloadable-historical-ohlcvt-open-high-low-close-volume-trades-data",
+  "artifacts_sha256": {
+    "bars.csv": "164675caa5f1b68243943a853078fae7db3fd6a303f8c47f53e3950a1820a3bc",
+    "no_trade_hours.json": "bad4658a3fb54aa98f92d6f5e807a9af599e59cf99057d21acfe57355d27b9b8",
+    "source.json": "da2ad43b7d5519d93514136fa9ced251494595dc6e4b4ebeff393354a4c9db99",
+    "trade_time_audit.json": "63e9b4f0338bd9c86b4dc256f07b3eed78d1765b624649498694b8e2a4a3fdbb"
+  },
+  "lower_intervals_zero_matches_each_gap": {
+    "XBTUSD_1.csv": "4e4f3fea9de2655e8da4751efbbf72c4c319447c337adf079c1bcd70a0c91e17",
+    "XBTUSD_15.csv": "4cbb39ef577e383b13cbff81ee2973a38eed4b6d5d250c0388300bcf1e05a9f9",
+    "XBTUSD_5.csv": "f97bed90bb2361fb2199abf3697304979489e49ae07c7aeccd4f48dc0a7bfdc6"
+  },
+  "original_rows": 30627,
+  "policy": "For each verified no-trade hour, set open and close marks to the latest earlier traded close. The sidecar marks the hour as non-executable. These rows have no trade price and must not be used for fills.",
+  "selected_original_rows_sha256": "6e401c01a0460135ddbd36b0a8cb64463178003038c3665afea8ea5077b72405",
+  "total_rows": 30648,
+  "trades_api_documentation": "https://docs.kraken.com/exchange/guides/general/historical-data",
+  "valuation_only_rows": 21
+}

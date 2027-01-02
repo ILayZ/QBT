@@ -5,9 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from apps.agents.lab import compare
-from apps.agents.lab_prereg import digest, file_digest, timestamp
-from apps.agents.lab_rl_data import HOUR, bars_csv, build, ingest, observations, utc
-from apps.agents.lab_rl_protocol import protocol_digest
+from apps.agents.lab_prereg import canonical, digest, file_digest, timestamp
+from apps.agents.lab_rl_data import HOUR, bars_csv, build, ingest, load_valuation_only, observations, utc
+from apps.agents.lab_rl_protocol import VALUATION_VERSION, protocol_digest
 from apps.agents.paper import MAX_BARS, load_json, read_bars
 
 GENERATOR = Path(__file__).resolve().parents[1] / "examples" / "agent-lab" / "make_rl_history.py"
@@ -74,6 +74,42 @@ class DatasetTest(unittest.TestCase):
                 self.assertEqual(comparison["schedule"][0], {"bar": 0, "due_bar": 3})
                 self.assertLess(comparison["schedule"][-1]["due_bar"], len(bars))
                 self.assertEqual(entry["excluded_proposal_rows"], 2)
+
+    def test_valuation_only_marks_are_pinned_and_non_executable(self):
+        def mark_at(hour, *, carry=True):
+            rows = self.raw.splitlines()
+            index = hour + 1
+            date, _, _ = rows[index].split(b",")
+            if carry:
+                close = rows[index - 1].split(b",")[2]
+                rows[index] = b",".join([date, close, close])
+            raw = b"\n".join(rows) + b"\n"
+            sidecar = canonical([date.decode()])
+            plan = dict(self.plan, version=VALUATION_VERSION, bars_sha256=digest(raw),
+                        valuation_only_sha256=digest(sidecar))
+            return raw, plan, sidecar
+
+        raw, plan, sidecar = mark_at(245)
+        target = self.root / "v2"
+        report = build(raw, self.source, target, plan, protocol_digest(plan), valuation_raw=sidecar)
+        markers = load_valuation_only(plan, report, target)
+        bars, sha = read_bars(target / "fold-0/test/bars.csv")
+        spec = dict(plan["lab"], agent_actions=["defer"] * len(bars))
+        result = compare(bars, sha, spec, valuation_only=markers)
+        for participant in result["participants"].values():
+            self.assertTrue(all(event["timestamp"] not in markers for event in participant["events"]
+                                if event["event"] == "fill"))
+        (target / "valuation-only.json").write_bytes(sidecar + b" ")
+        with self.assertRaisesRegex(ValueError, "valuation-only digest mismatch"):
+            load_valuation_only(plan, report, target)
+
+        for hour, carry, error in (
+            (243, True, "overlaps a valuation-only hour"),
+            (245, False, "carry forward the previous close"),
+        ):
+            raw, plan, sidecar = mark_at(hour, carry=carry)
+            with self.subTest(hour=hour, carry=carry), self.assertRaisesRegex(ValueError, error):
+                build(raw, self.source, self.root / "rejected", plan, protocol_digest(plan), valuation_raw=sidecar)
 
     def test_purge_short_tail(self):
         self.plan["folds"][0]["test_end"] = "2024-01-12T03:00:00Z"

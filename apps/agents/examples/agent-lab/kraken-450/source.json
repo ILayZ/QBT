@@ -1,0 +1,7 @@
+{
+  "as_of": "2026-07-01T00:00:00Z",
+  "convention": "utc-hour-open",
+  "rights": "Kraken publicly downloadable XBTUSD OHLCVT archive, with verified no-trade-hour carry-forward marks for offline paper research.",
+  "symbol": "BTC/USD",
+  "venue": "Kraken"
+}
