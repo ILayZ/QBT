@@ -305,13 +305,13 @@ class MarketData:
                     legs.append(Leg(series, obs, inverse))
         return legs
 
-    def _price(self, asset: str, at: datetime, *, opening: bool) -> Price | None:
+    def _price(self, asset: str, at: datetime, *, opening: bool, direct_eur: bool = False) -> Price | None:
         utc_time(at)
         if asset == "EUR":
             return None if opening else Price((), at)
         candidates = []
         for series in self._assets.get(asset, ()):
-            if opening and series.kind != "venue":
+            if (opening and series.kind != "venue") or (direct_eur and series.quote != "EUR"):
                 continue
             obs = series.lookup(at, self.max_age, opening=opening)
             if obs is None:
@@ -322,7 +322,7 @@ class MarketData:
             else:
                 for fx in self._fx(series.quote, at, venue=series.venue if opening else None):
                     candidates.append(Price((leg, fx), at))
-        if not opening:
+        if not opening and not direct_eur:
             for fx in self._fx(asset, at):
                 if fx.inverse:
                     candidates.append(Price((fx,), at))
@@ -340,8 +340,8 @@ class MarketData:
         mark = self.mark(asset, at)
         return (mark.eur_mid, mark.timestamp) if mark is not None else None
 
-    def opening(self, asset: str, at: datetime) -> Price | None:
-        return self._price(asset, at, opening=True)
+    def opening(self, asset: str, at: datetime, *, direct_eur: bool = False) -> Price | None:
+        return self._price(asset, at, opening=True, direct_eur=direct_eur)
 
     def schedule(self, price: Price) -> Schedule | None:
         series = price.legs[0].series
@@ -353,14 +353,14 @@ class MarketData:
 
     def trade(
         self, asset: str, at: datetime, amount: Decimal, *, side: str = "buy", liquidity: str = "taker",
-        scenario: str = "base",
+        scenario: str = "base", direct_eur: bool = False,
     ) -> Fill:
         """Estimate one fill; amount is a EUR buy budget or base-inventory sell cap."""
         if side not in ("buy", "sell") or liquidity not in ("maker", "taker") or scenario not in SCENARIOS:
             raise InvalidInput("invalid execution request")
         if not amount.is_finite() or amount < 0:
             raise InvalidInput("invalid execution amount")
-        price = self.opening(asset, at)
+        price = self.opening(asset, at, direct_eur=True) if direct_eur else self.opening(asset, at)
         if price is None:
             return Fill("no_open")
         schedule = self.schedule(price)
