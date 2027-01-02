@@ -1,0 +1,19 @@
+{
+  "schema": "qbt.rx.grid.policy.v1",
+  "basis": "training_proxy",
+  "source": "synthetic-prelisting-plan",
+  "frozen_at": "2027-01-01T09:00:00Z",
+  "training_end": "2027-01-01T08:00:00Z",
+  "lower": "7",
+  "upper": "13",
+  "spacing": "1",
+  "tick": "0.1",
+  "quantity": "2",
+  "initial_inventory_fraction": "0.5",
+  "latency_seconds": 1,
+  "backoff_seconds": 2,
+  "quote_age_seconds": 60,
+  "retry_budget": 1,
+  "circuit_breaker": 6,
+  "bar_half_spread": "0.1"
+}

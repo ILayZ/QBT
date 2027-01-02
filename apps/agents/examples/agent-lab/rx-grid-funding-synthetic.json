@@ -1,0 +1,15 @@
+{
+  "schema": "qbt.rx.grid.funding.v1",
+  "earliest_event": "2027-01-01T09:59:50Z",
+  "balance_metadata": {
+    "timestamp": "2027-01-01T10:00:08Z"
+  },
+  "flows": [
+    {
+      "available_at": "2027-01-01T09:59:50Z",
+      "kind": "opening",
+      "currency": "EUR",
+      "amount": "121.2"
+    }
+  ]
+}

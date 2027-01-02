@@ -1,0 +1,68 @@
+{
+  "schema": "qbt.rx.grid.observed.v1",
+  "burst_seconds": 4,
+  "orders": [
+    {
+      "id": "synthetic-order-0",
+      "symbol": "SUI/EUR",
+      "at": "2027-01-01T10:00:00Z",
+      "side": "buy",
+      "price": "9",
+      "quantity": "3",
+      "status": "rejected",
+      "immediate_match": true,
+      "fills": []
+    },
+    {
+      "id": "synthetic-order-2",
+      "symbol": "SUI/EUR",
+      "at": "2027-01-01T10:00:02Z",
+      "side": "buy",
+      "price": "9",
+      "quantity": "3",
+      "status": "rejected",
+      "immediate_match": true,
+      "fills": []
+    },
+    {
+      "id": "synthetic-order-4",
+      "symbol": "SUI/EUR",
+      "at": "2027-01-01T10:00:04Z",
+      "side": "buy",
+      "price": "9",
+      "quantity": "3",
+      "status": "cancelled",
+      "immediate_match": false,
+      "fills": [
+        {
+          "id": "synthetic-fill-1",
+          "at": "2027-01-01T10:00:05Z",
+          "quantity": "1",
+          "fees": [
+            {
+              "currency": "EUR",
+              "amount": "0.01"
+            }
+          ]
+        },
+        {
+          "id": "synthetic-fill-2",
+          "at": "2027-01-01T10:00:06Z",
+          "quantity": "1",
+          "fees": null
+        }
+      ]
+    },
+    {
+      "id": "synthetic-order-12",
+      "symbol": "SUI/EUR",
+      "at": "2027-01-01T10:00:12Z",
+      "side": "buy",
+      "price": "9",
+      "quantity": "3",
+      "status": "rejected",
+      "immediate_match": true,
+      "fills": []
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "asset": "SUI",
+  "quote": "EUR",
+  "venue": "synthetic",
+  "version": "synthetic-zero-v1",
+  "effective": "2027-01-01T09:00:00Z",
+  "available": "2027-01-01T09:00:00Z",
+  "expires": null,
+  "basis": "assumed",
+  "maker_bps": "0",
+  "taker_bps": "0",
+  "minimum": "1",
+  "step": "1",
+  "half_spread_bps": "0",
+  "slippage_bps": "0",
+  "fx_bps": "0",
+  "fee_currency": "quote",
+  "reject": false
+}

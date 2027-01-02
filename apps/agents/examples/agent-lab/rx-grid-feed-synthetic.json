@@ -1,0 +1,60 @@
+{
+  "schema": "qbt.rx.grid.feed.v1",
+  "kind": "trades",
+  "reliability": "proxy",
+  "venue": "synthetic",
+  "source": "synthetic-l2-tape",
+  "listed_at": "2027-01-01T10:00:00Z",
+  "delisted_at": null,
+  "rows": [
+    {
+      "type": "quote",
+      "at": "2027-01-01T10:00:00Z",
+      "observed_at": "2027-01-01T10:00:00Z",
+      "bid": "9.9",
+      "ask": "10.1"
+    },
+    {
+      "type": "quote",
+      "at": "2027-01-01T10:00:02Z",
+      "observed_at": "2027-01-01T10:00:02Z",
+      "bid": "9.9",
+      "ask": "10.1"
+    },
+    {
+      "type": "quote",
+      "at": "2027-01-01T10:00:04Z",
+      "observed_at": "2027-01-01T10:00:04Z",
+      "bid": "9.9",
+      "ask": "10.1"
+    },
+    {
+      "type": "trade",
+      "at": "2027-01-01T10:00:05Z",
+      "aggressor": "sell",
+      "price": "8.5",
+      "quantity": "1"
+    },
+    {
+      "type": "trade",
+      "at": "2027-01-01T10:00:06Z",
+      "aggressor": "sell",
+      "price": "8",
+      "quantity": "3"
+    },
+    {
+      "type": "trade",
+      "at": "2027-01-01T10:00:07Z",
+      "aggressor": "buy",
+      "price": "11.5",
+      "quantity": "1"
+    },
+    {
+      "type": "quote",
+      "at": "2027-01-01T10:00:08Z",
+      "observed_at": "2027-01-01T10:00:08Z",
+      "bid": "10.9",
+      "ask": "11.1"
+    }
+  ]
+}
