@@ -108,9 +108,10 @@ def validate_spec(raw: object, size: int) -> dict:
 
 
 def _simulate(
-    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool,
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *,
+    audit_idle: bool, valuation_only: frozenset[str],
 ) -> dict:
-    frames = policy_frames(bars, spec, schedule, policy, audit_idle=audit_idle)
+    frames = policy_frames(bars, spec, schedule, policy, audit_idle=audit_idle, valuation_only=valuation_only)
     events = []
     while True:
         try:
@@ -120,7 +121,8 @@ def _simulate(
 
 
 def policy_frames(
-    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *, audit_idle: bool,
+    bars: list[Bar], spec: dict, schedule: tuple[Contribution, ...], policy: str, *,
+    audit_idle: bool, valuation_only: frozenset[str] = frozenset(),
 ) -> Generator[list[dict], None, dict]:
     """Advance a validated simulation one bar per next(), returning final metrics on exhaustion.
 
@@ -161,6 +163,8 @@ def policy_frames(
                 emit(i, "contribution", amount=decimal_text(flow), contribution_bar=i,
                      due_bar=part.due_at_close + 1)
 
+            if queued and bar.time in valuation_only:
+                raise RuntimeError("attempted fill on a valuation-only hour")
             for item in queued:
                 price = bar.open * (ONE + slippage_fraction)
                 unit_total = price * (ONE + fee_fraction)
@@ -258,15 +262,28 @@ def checked_schedule(size: int, spec: dict, start_bar: int) -> tuple[Contributio
     return scheduled
 
 
-def compare(bars: list[Bar], data_sha: str, spec: dict, *, start_bar: int = 0) -> dict:
+def check_valuation_windows(bars: list[Bar], schedule: tuple[Contribution, ...],
+                            valuation_only: frozenset[str]) -> None:
+    if valuation_only and any(
+        bars[i].time in valuation_only
+        for item in schedule
+        for i in range(item.start, item.due_at_close + 2)
+    ):
+        raise InvalidInput("a contribution or possible execution overlaps a valuation-only hour")
+
+
+def compare(bars: list[Bar], data_sha: str, spec: dict, *, start_bar: int = 0,
+            valuation_only: frozenset[str] = frozenset()) -> dict:
     """Compare three isolated policies, returning a versioned offline artifact."""
-    return _compare(bars, data_sha, spec, SCHEMA_VERSION, start_bar)
+    return _compare(bars, data_sha, spec, SCHEMA_VERSION, start_bar, valuation_only)
 
 
-def _compare(bars: list[Bar], data_sha: str, spec: dict, schema_version: int, start_bar: int) -> dict:
+def _compare(bars: list[Bar], data_sha: str, spec: dict, schema_version: int, start_bar: int,
+             valuation_only: frozenset[str] = frozenset()) -> dict:
     validate_bars(bars, data_sha)
     spec = validate_spec(spec, len(bars))
     scheduled = checked_schedule(len(bars), spec, start_bar)
+    check_valuation_windows(bars, scheduled, valuation_only)
     return {
         "schema_version": schema_version,
         "kind": COMPARISON_KIND,
@@ -277,7 +294,8 @@ def _compare(bars: list[Bar], data_sha: str, spec: dict, schema_version: int, st
         },
         "schedule": [{"bar": p.start, "due_bar": p.due_at_close + 1} for p in scheduled],
         "participants": {
-            policy: _simulate(bars, spec, scheduled, policy, audit_idle=schema_version >= 2)
+            policy: _simulate(bars, spec, scheduled, policy, audit_idle=schema_version >= 2,
+                              valuation_only=valuation_only)
             for policy in ("dca", "rule", "agent")
         },
     }

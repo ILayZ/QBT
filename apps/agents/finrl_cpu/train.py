@@ -13,7 +13,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from apps.agents.lab_prereg import canonical, digest, timestamp
-from apps.agents.lab_rl_data import FEATURES, HOUR
+from apps.agents.lab_rl_data import FEATURES, HOUR, load_valuation_only
 from apps.agents.lab_rl_protocol import protocol_digest
 from apps.agents.paper import load_json
 
@@ -41,7 +41,7 @@ def inputs(args, scratch):
     manifest = load_json(verified(root / "manifest.json", args.manifest_sha256).decode("utf-8"))
     provenance = manifest["provenance"]
     if (
-        root.is_symlink() or manifest["version"] != "qbt-lab-rl-data-v1"
+        root.is_symlink()
         or manifest["protocol_sha256"] != args.protocol_sha256
         or provenance["bars_sha256"] != plan["bars_sha256"]
         or provenance["source"]["symbol"] != plan["lab"]["symbol"]
@@ -50,6 +50,7 @@ def inputs(args, scratch):
         or not 0 <= args.fold < len(plan["folds"])
     ):
         raise ValueError("dataset does not match frozen benchmark")
+    valuation_only = load_valuation_only(plan, manifest, root)
     if args.smoke and (args.protocol_sha256 != DEMO or provenance["source"]["venue"] != "synthetic"):
         raise ValueError("smoke requires the synthetic demo")
     fold = manifest["folds"][args.fold]
@@ -75,8 +76,8 @@ def inputs(args, scratch):
             raw = verified(source / split / f"{name}.csv", entry[f"{name}_sha256"])
             (folder / f"{name}.csv").write_bytes(raw)
         files = (folder / "bars.csv", folder / "features.csv", plan["lab"])
-        episodes = (list(QbtDcaEnv.training_episodes(*files)) if split == "train"
-                    else [QbtDcaEnv.from_csv(*files)])
+        episodes = (list(QbtDcaEnv.training_episodes(*files, valuation_only=valuation_only)) if split == "train"
+                    else [QbtDcaEnv.from_csv(*files, valuation_only=valuation_only)])
         if (
             episodes[0]._bars[0].time != start_time
             or sum(len(e._bars) for e in episodes) != entry["rows"]

@@ -44,7 +44,7 @@ def locked(ledger, protocol, pins, fold, index):
 
 def historical(args, plan, pins, report):
     import torch
-    from apps.agents.lab_rl_data import HOUR, utc
+    from apps.agents.lab_rl_data import HOUR, load_valuation_only, utc
     from stable_baselines3 import A2C, DQN, PPO
 
     from .dca_env import QbtDcaEnv
@@ -56,6 +56,7 @@ def historical(args, plan, pins, report):
     manifest = load_json(verified(args.build / "manifest.json", pins["manifest"]).decode())
     require(manifest["protocol_sha256"] == pins["protocol"]
             and manifest["provenance"]["bars_sha256"] == plan["bars_sha256"], "wrong manifest")
+    valuation_only = load_valuation_only(plan, manifest, args.build)
     synthetic = manifest["provenance"]["source"]["venue"] == "synthetic"
     folders = list(zip(plan["folds"], manifest["folds"], pins["ledgers"], strict=True))
     # Verify all selections before reading any scoring prices.
@@ -72,7 +73,8 @@ def historical(args, plan, pins, report):
             for key in ("bars", "features"):
                 raw = verified(source / f"{key}.csv", entry[f"{key}_sha256"])
                 (Path(tmp) / f"{key}.csv").write_bytes(raw)
-            env = QbtDcaEnv.from_csv(Path(tmp) / "bars.csv", Path(tmp) / "features.csv", plan["lab"])
+            env = QbtDcaEnv.from_csv(Path(tmp) / "bars.csv", Path(tmp) / "features.csv", plan["lab"],
+                                     valuation_only=valuation_only)
 
         require(env._bars[0].time == entry["start"] and utc(env._bars[-1].timestamp + HOUR) == entry["end_exclusive"],
                 "unexpected test content")
@@ -87,10 +89,12 @@ def historical(args, plan, pins, report):
             require(policy_hash(model) == point["policy_sha256"], "wrong policy weights")
             rows, _ = validate(model, env)
             streams[name].append([r["proposal"] for r in rows])
-        result = panel(env._bars, entry["bars_sha256"], plan["lab"], streams)
+        result = panel(env._bars, entry["bars_sha256"], plan["lab"], streams, valuation_only=valuation_only)
         result.update(fold=i, inputs=entry, raw_proposals=streams)
         no_cost = dict(plan["lab"], fee_fraction="0", slippage_fraction="0")
-        result["zero_execution_cost"] = panel(env._bars, entry["bars_sha256"], no_cost, streams)["arms"]
+        result["zero_execution_cost"] = panel(
+            env._bars, entry["bars_sha256"], no_cost, streams, valuation_only=valuation_only
+        )["arms"]
         for name in ALGORITHMS:
             arm = result["arms"][name]
             estimates = pins.get("cpu_usd", {}).get(str(i), {}).get(name, {})
