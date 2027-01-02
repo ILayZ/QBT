@@ -129,7 +129,6 @@ def run(args, scratch, started):
     sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     if subprocess.check_output([*git, "status", "--porcelain", "--", ".."]):
         raise ValueError("use a clean agents checkout")
-    args.out.mkdir(mode=0o700, parents=True)
     metadata = {
         "version": "qbt-rl-proposals-v1", "split": "validation", "fold": args.fold,
         "feed_id": feed, "symbol": plan["lab"]["symbol"], "protocol_sha256": args.protocol_sha256,
@@ -150,8 +149,35 @@ def run(args, scratch, started):
         "threads": 1, "device": "cpu", "seconds_limit": args.seconds, "steps_per_trial": steps,
         "checkpoints": [steps // 2, steps], "trials": trials, "selection": {},
     }
+    if args.resume_ledger_sha256:
+        old = load_json(verified(args.out / "ledger.json", args.resume_ledger_sha256).decode())
+        saved = old["trials"]
+        identities = ("algorithm", "seed")
+        if (
+            not args.one_trial or old["status"] != "paused"
+            or any(old[key] != value for key, value in report.items() if key not in {"status", "trials"})
+            or [tuple(t[k] for k in identities) for t in saved] != [tuple(t[k] for k in identities) for t in trials]
+        ):
+            raise ValueError("resume ledger does not match the frozen run")
+        pending = False
+        for trial in saved:
+            if trial["status"] == "pending" and not trial["curve"]:
+                pending = True
+                continue
+            if pending or trial["status"] != "passed" or [p["step"] for p in trial["curve"]] != report["checkpoints"]:
+                raise ValueError("resume ledger does not contain a complete trial prefix")
+            root = args.out / trial["algorithm"] / str(trial["seed"])
+            for point in trial["curve"]:
+                checkpoint = root / str(point["step"])
+                verified(checkpoint / "policy.zip", point["checkpoint_sha256"])
+                verified(checkpoint / "proposals.json", point["proposals_sha256"])
+        report["trials"] = trials = saved
+    else:
+        args.out.mkdir(mode=0o700, parents=True)
     write(args.out, report)
     for trial in trials:
+        if trial["status"] == "passed":
+            continue
         start = time.monotonic()
         name, seed = trial["algorithm"], trial["seed"]
         if start - started >= args.seconds:
@@ -169,6 +195,14 @@ def run(args, scratch, started):
             trial["error"] = f"{type(exc).__name__}: {exc}"
         trial["wall_seconds"] = round(time.monotonic() - start, 3)
         trial["process_peak_rss_mib"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        if args.one_trial and trial["status"] != "passed":
+            report["status"] = "failed"
+            write(args.out, report)
+            return 1
+        if args.one_trial and any(t["status"] == "pending" for t in trials):
+            report["status"] = "paused"
+            write(args.out, report)
+            return 0
         write(args.out, report)
     report["selection"] = {
         name: select([t for t in trials if t["algorithm"] == name]) for name in search["algorithms"]
@@ -187,11 +221,15 @@ def main():
     parser.add_argument("--protocol-sha256", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--fold", type=int, required=True)
+    parser.add_argument("--one-trial", action="store_true", help="stop after one completed trial")
+    parser.add_argument("--resume-ledger-sha256", help="verified paused ledger digest from the saved checkpoint")
     parser.add_argument("--seconds", type=int, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke", action="store_true")
     mode.add_argument("--research", action="store_true")
     args = parser.parse_args()
+    if args.resume_ledger_sha256 and not args.one_trial:
+        parser.error("--resume-ledger-sha256 requires --one-trial")
     if not 1 <= args.seconds <= (300 if args.smoke else 7200):
         parser.error("wall limit must be positive and within the mode budget")
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
