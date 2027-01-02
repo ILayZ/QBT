@@ -46,17 +46,17 @@ class QbtDcaEnv(gym.Env):
     """Emit a raw proposal at each close, including the unused final slot."""
 
     @classmethod
-    def from_csv(cls, bars_path: Path, features_path: Path, spec: dict):
+    def from_csv(cls, bars_path: Path, features_path: Path, spec: dict, *, valuation_only=frozenset()):
         bars, features = [], []
         for bar, row in _aligned_rows(bars_path, features_path):
             if len(bars) >= MAX_BARS:
                 raise InvalidInput("slice exceeds comparator capacity")
             bars.append(bar)
             features.append(row)
-        return cls(bars, features, spec)
+        return cls(bars, features, spec, valuation_only=valuation_only)
 
     @classmethod
-    def training_episodes(cls, bars_path: Path, features_path: Path, spec: dict):
+    def training_episodes(cls, bars_path: Path, features_path: Path, spec: dict, *, valuation_only=frozenset()):
         """Stream long training histories without splitting any daily tranche."""
         if (spec.get("every_bars"), spec.get("max_deferral_bars")) != (24, 2):
             raise InvalidInput("training chunks require the v1 daily schedule")
@@ -66,11 +66,11 @@ class QbtDcaEnv(gym.Env):
             bars.append(bar)
             features.append(row)
             if len(bars) > MAX_BARS:
-                yield cls(bars[:chunk], features[:chunk], spec)
+                yield cls(bars[:chunk], features[:chunk], spec, valuation_only=valuation_only)
                 bars, features = bars[chunk:], features[chunk:]
-        yield cls(bars, features, spec)
+        yield cls(bars, features, spec, valuation_only=valuation_only)
 
-    def __init__(self, bars: list[Bar], features, spec: dict):
+    def __init__(self, bars: list[Bar], features, spec: dict, *, valuation_only=frozenset()):
         super().__init__()
         lab.validate_bar_values(bars)
         if any(b.timestamp.minute or b.timestamp.second or b.timestamp.microsecond for b in bars) or any(
@@ -82,6 +82,8 @@ class QbtDcaEnv(gym.Env):
         self._bars = list(bars)
         self._settings = lab.validate_spec({**spec, "agent_actions": ["defer"] * len(bars)}, len(bars))
         self._schedule = lab.checked_schedule(len(bars), self._settings, 0)
+        lab.check_valuation_windows(self._bars, self._schedule, valuation_only)
+        self._valuation_only = valuation_only
         self._features = np.array(features, dtype=np.float32, copy=True)
         if self._features.shape != (len(bars), len(FEATURES)) or not np.isfinite(self._features).all():
             raise InvalidInput("expected four finite features per bar")
@@ -97,7 +99,8 @@ class QbtDcaEnv(gym.Env):
         self._actions = ["defer"] * len(self._bars)
         spec = {**self._settings, "agent_actions": self._actions}
         self._frames = {
-            policy: lab.policy_frames(self._bars, spec, self._schedule, policy, audit_idle=True)
+            policy: lab.policy_frames(self._bars, spec, self._schedule, policy, audit_idle=True,
+                                      valuation_only=self._valuation_only)
             for policy in ("agent", "dca")
         }
         obs, _, info = self._advance()

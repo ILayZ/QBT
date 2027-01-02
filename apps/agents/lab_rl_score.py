@@ -74,7 +74,7 @@ def series(participant, deposit):
     return quantities, metrics
 
 
-def panel(bars, sha, spec, streams):
+def panel(bars, sha, spec, streams, *, valuation_only=frozenset()):
     """The comparator owns funding, deadlines and execution. Streams here are raw proposals."""
     participants = {}
     for name, variants in {"lagged": [["buy"] * len(bars)], **streams}.items():
@@ -83,7 +83,8 @@ def panel(bars, sha, spec, streams):
             if len(raw) != len(bars) or any(action not in ("buy", "defer") for action in raw):
                 raise ValueError("invalid or missing proposal")
             shifted = ["defer", *raw[:-1]]
-            result = compare(bars, sha, dict(spec, agent_actions=shifted))["participants"]
+            result = compare(bars, sha, dict(spec, agent_actions=shifted),
+                             valuation_only=valuation_only)["participants"]
             for key in ("dca", "rule"):
                 participants.setdefault(key, [result[key]])
             participants[name].append(result["agent"])
